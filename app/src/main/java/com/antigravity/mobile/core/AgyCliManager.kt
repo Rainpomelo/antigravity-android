@@ -1,0 +1,887 @@
+package com.antigravity.mobile.core
+
+import android.content.Context
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+data class CustomModelEntry(
+    val key: String,
+    val label: String,
+    val modelName: String,
+    val maxTokens: Int = 128000
+)
+
+data class CliSettingsModel(
+    val agentMode: String = "auto",
+    val toolPermission: String = "always-proceed",
+    val allowNonWorkspaceAccess: Boolean = true,
+    val enableTerminalSandbox: Boolean = false,
+    val artifactReviewPolicy: String = "asks-for-review",
+    val queuedMessages: String = "queue",
+    val verbosity: String = "medium",
+    val model: String = "",
+    val modelProvider: String = "",
+    val useG1Credits: Boolean = false,
+    val notifications: Boolean = false,
+    val historySize: Int = 2000,
+    val allowRules: List<String> = emptyList(),
+    val askRules: List<String> = emptyList(),
+    val denyRules: List<String> = emptyList(),
+    val trustedWorkspaces: List<String> = emptyList(),
+    val customModels: List<CustomModelEntry> = emptyList(),
+    val remoteHostname: String = ""
+)
+
+data class PluginItem(
+    val name: String,
+    val version: String = "",
+    val description: String = "",
+    val enabled: Boolean = true,
+    val source: String = ""
+)
+
+data class McpServerItem(
+    val name: String,
+    val type: String,
+    val enabled: Boolean,
+    val target: String
+)
+
+data class ModelOption(
+    val id: String,
+    val label: String
+)
+
+data class AgentOption(
+    val name: String,
+    val description: String = ""
+)
+
+data class SkillItem(
+    val name: String,
+    val description: String,
+    val enabled: Boolean,
+    val content: String
+)
+
+class AgyCliManager(private val context: Context) {
+
+    private fun shellEscape(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+
+    private fun ensureCertFile(): File {
+        val certFile = File(context.filesDir, "cacert.pem")
+        if (!certFile.exists() || certFile.length() == 0L) {
+            context.assets.open("cacert.pem").use { input ->
+                certFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        return certFile
+    }
+
+    private fun homePath(mode: ExecutionMode): String {
+        return if (mode == ExecutionMode.ROOT) {
+            "/data/adb/agy-root"
+        } else {
+            File(context.filesDir, "home").apply { mkdirs() }.absolutePath
+        }
+    }
+
+    private fun stripInitBanner(raw: String): String {
+        return raw.lineSequence()
+            .filterNot { it.startsWith("ERROR: logging before google.Init:") }
+            .joinToString("\n")
+            .trim()
+    }
+
+    suspend fun runCli(
+        mode: ExecutionMode,
+        args: List<String>,
+        proxyUrl: String = "",
+        apiKey: String = "",
+        timeoutSec: Long = 25
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binSpec = AgyBinaryResolver.resolve(context)
+            val certFile = ensureCertFile()
+            val proc = if (mode == ExecutionMode.ROOT) {
+                val execCmd = binSpec.commandPrefix.joinToString(" ") { shellEscape(it) }
+                val joinedArgs = args.joinToString(" ") { shellEscape(it) }
+                val cmd = buildString {
+                    append("mkdir -p /data/adb/agy-root/bin /data/adb/agy-root/tmp /data/adb/agy-root/.gemini/config /data/adb/agy-root/.gemini/antigravity-cli && ")
+                    append(BundledTools.rootToolsInitShellSnippet(context, ::shellEscape)).append(" && ")
+                    append("export HOME=/data/adb/agy-root TMPDIR=/data/adb/agy-root/tmp ")
+                    append("SHELL=/data/adb/agy-root/bin/bash ")
+                    append("PATH=/data/adb/agy-root/bin:/data/adb/ksu/bin:/product/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin ")
+                    append("TERM=xterm-256color LANG=en_US.UTF-8 ")
+                    append("SSL_CERT_FILE=").append(shellEscape(certFile.absolutePath)).append(" ")
+                    if (proxyUrl.isNotBlank()) {
+                        val p = shellEscape(proxyUrl)
+                        append("HTTP_PROXY=").append(p).append(" HTTPS_PROXY=").append(p).append(" ALL_PROXY=").append(p).append(" ")
+                    }
+                    if (apiKey.isNotBlank()) {
+                        append("GEMINI_API_KEY=").append(shellEscape(apiKey)).append(" ")
+                    }
+                    append("; exec ").append(execCmd).append(" ").append(joinedArgs)
+                }
+                ProcessBuilder("/system/bin/su", "-M", "-c", cmd).start()
+            } else {
+                val home = homePath(ExecutionMode.NORMAL)
+                val binDir = BundledTools.ensureNormalToolsBin(context, File(home))
+                val tmpDir = File(context.cacheDir, "tmp").apply { mkdirs() }
+                ProcessBuilder(binSpec.commandPrefix + args).apply {
+                    val env = environment()
+                    env["HOME"] = home
+                    env["TMPDIR"] = tmpDir.absolutePath
+                    env["SSL_CERT_FILE"] = certFile.absolutePath
+                    env["SHELL"] = File(binDir, "bash").absolutePath
+                    env["PATH"] = "${binDir.absolutePath}:/product/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin"
+                    env["TERM"] = "xterm-256color"
+                    env["LANG"] = "en_US.UTF-8"
+                    env["AGY_PHONE_CTL_EP"] = File(context.cacheDir, "phone_ctl_endpoint.json").absolutePath
+                    env["AGY_BASH"] = File(binDir, "bash").absolutePath
+                    env["AGY_JQ"] = File(binDir, "jq").absolutePath
+                    env["AGY_PHONE_CTL_SCRIPT"] = File(binDir, "phone-ctl.sh").absolutePath
+                    if (proxyUrl.isNotBlank()) {
+                        env["HTTP_PROXY"] = proxyUrl
+                        env["HTTPS_PROXY"] = proxyUrl
+                        env["ALL_PROXY"] = proxyUrl
+                    }
+                    if (apiKey.isNotBlank()) {
+                        env["GEMINI_API_KEY"] = apiKey
+                    }
+                }.start()
+            }
+
+            runCatching { proc.outputStream.close() }
+            val (stdoutRaw, stderrRaw, finished) = coroutineScope {
+                val outDeferred = async(Dispatchers.IO) {
+                    runCatching { proc.inputStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+                }
+                val errDeferred = async(Dispatchers.IO) {
+                    runCatching { proc.errorStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+                }
+                val ok = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+                if (!ok) {
+                    proc.destroyForcibly()
+                    outDeferred.cancel()
+                    errDeferred.cancel()
+                    Triple("", "", false)
+                } else {
+                    Triple(outDeferred.await(), errDeferred.await(), true)
+                }
+            }
+            if (!finished) {
+                error("命令执行超时 (${timeoutSec}s)")
+            }
+            val stdout = stripInitBanner(stdoutRaw)
+            val stderr = stripInitBanner(stderrRaw)
+            val rc = proc.exitValue()
+            if (rc != 0) {
+                error(stderr.ifBlank { stdout.ifBlank { "执行失败 (exit=$rc)" } })
+            }
+            stdout.ifBlank { stderr }
+        }
+    }
+
+    private suspend fun readTextFile(mode: ExecutionMode, relativeUnderHome: String): String {
+        return withContext(Dispatchers.IO) {
+            if (mode == ExecutionMode.NORMAL) {
+                val f = File(homePath(ExecutionMode.NORMAL), relativeUnderHome)
+                if (f.exists()) f.readText() else ""
+            } else {
+                val fullPath = "/data/adb/agy-root/$relativeUnderHome"
+                val p = ProcessBuilder(
+                    "/system/bin/su", "-c",
+                    "if [ -f ${shellEscape(fullPath)} ]; then cat ${shellEscape(fullPath)}; fi"
+                ).start()
+                val txt = p.inputStream.bufferedReader().readText()
+                p.waitFor(8, TimeUnit.SECONDS)
+                txt
+            }
+        }
+    }
+
+    private suspend fun writeTextFile(mode: ExecutionMode, relativeUnderHome: String, content: String): Result<Unit> {
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                if (mode == ExecutionMode.NORMAL) {
+                    val f = File(homePath(ExecutionMode.NORMAL), relativeUnderHome)
+                    f.parentFile?.mkdirs()
+                    f.writeText(content)
+                } else {
+                    val fullPath = "/data/adb/agy-root/$relativeUnderHome"
+                    val parent = File(fullPath).parent ?: "/data/adb/agy-root"
+                    val b64 = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    val script = "mkdir -p ${shellEscape(parent)} && echo ${shellEscape(b64)} | base64 -d > ${shellEscape(fullPath)} && chown 0:0 ${shellEscape(fullPath)}"
+                    val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+                    val out = p.inputStream.bufferedReader().readText()
+                    val rc = p.waitFor()
+                    if (rc != 0) error(out.ifBlank { "Root 写入失败 (exit=$rc)" })
+                }
+            }
+        }
+    }
+
+    suspend fun loadCliSettings(mode: ExecutionMode): Result<CliSettingsModel> = runCatching {
+        val (settingsRaw, configRaw) = if (mode == ExecutionMode.ROOT) {
+            withContext(Dispatchers.IO) {
+                val sentinel = "___AGY_CFG_SPLIT___"
+                val sPath = "/data/adb/agy-root/.gemini/antigravity-cli/settings.json"
+                val cPath = "/data/adb/agy-root/.gemini/config/config.json"
+                val script = "cat ${shellEscape(sPath)} 2>/dev/null; printf '\\n$sentinel\\n'; cat ${shellEscape(cPath)} 2>/dev/null"
+                val p = ProcessBuilder("/system/bin/su", "-c", script).start()
+                val raw = p.inputStream.bufferedReader().use { it.readText() }
+                p.waitFor(8, TimeUnit.SECONDS)
+                val idx = raw.indexOf(sentinel)
+                if (idx >= 0) {
+                    raw.substring(0, idx).trim() to raw.substring(idx + sentinel.length).trim()
+                } else {
+                    raw.trim() to ""
+                }
+            }
+        } else {
+            readTextFile(mode, ".gemini/antigravity-cli/settings.json").trim() to
+                readTextFile(mode, ".gemini/config/config.json").trim()
+        }
+
+        val sJson = if (settingsRaw.startsWith("{")) JSONObject(settingsRaw) else JSONObject()
+        val cJson = if (configRaw.startsWith("{")) JSONObject(configRaw) else JSONObject()
+        val perms = sJson.optJSONObject("permissions") ?: JSONObject()
+
+        fun JSONArray?.toList(): List<String> {
+            if (this == null) return emptyList()
+            return List(length()) { i -> optString(i) }.filter { it.isNotBlank() }
+        }
+
+        val defaultHostname = if (mode == ExecutionMode.ROOT) "Redmi-M098FE-root" else "Redmi-M098FE-app"
+        val hostname = cJson.optJSONObject("userSettings")?.optString("cliRemoteControlHostname")
+            ?.takeIf { it.isNotBlank() } ?: defaultHostname
+
+        val cmObj = sJson.optJSONObject("customModelsConfig")?.optJSONObject("customModels")
+        val customModelsList = mutableListOf<CustomModelEntry>()
+        if (cmObj != null) {
+            val keys = cmObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val item = cmObj.optJSONObject(k) ?: continue
+                val mName = item.optString("modelName", "")
+                if (mName.isNotBlank()) {
+                    customModelsList.add(
+                        CustomModelEntry(
+                            key = k,
+                            label = item.optString("label", k),
+                            modelName = mName,
+                            maxTokens = item.optInt("maxTokens", 128000)
+                        )
+                    )
+                }
+            }
+        }
+
+        CliSettingsModel(
+            agentMode = if (sJson.has("agentMode")) sJson.optString("agentMode", "") else "auto",
+            toolPermission = sJson.optString("toolPermission", "always-proceed"),
+            allowNonWorkspaceAccess = sJson.optBoolean("allowNonWorkspaceAccess", true),
+            enableTerminalSandbox = sJson.optBoolean("enableTerminalSandbox", false),
+            artifactReviewPolicy = sJson.optString("artifactReviewPolicy", "asks-for-review"),
+            queuedMessages = sJson.optString("queuedMessages", "queue"),
+            verbosity = sJson.optString("verbosity", "medium"),
+            model = sJson.optString("model", ""),
+            modelProvider = sJson.optString("modelProvider", ""),
+            useG1Credits = sJson.optBoolean("useG1Credits", false),
+            notifications = sJson.optBoolean("notifications", false),
+            historySize = sJson.optInt("historySize", 2000),
+            allowRules = perms.optJSONArray("allow").toList(),
+            askRules = perms.optJSONArray("ask").toList(),
+            denyRules = perms.optJSONArray("deny").toList(),
+            trustedWorkspaces = sJson.optJSONArray("trustedWorkspaces").toList(),
+            customModels = customModelsList,
+            remoteHostname = hostname
+        )
+    }
+
+    suspend fun saveCliSettings(mode: ExecutionMode, model: CliSettingsModel): Result<Unit> = runCatching {
+        val settingsRaw = readTextFile(mode, ".gemini/antigravity-cli/settings.json").trim()
+        val sJson = if (settingsRaw.startsWith("{")) JSONObject(settingsRaw) else JSONObject()
+
+        sJson.put("agentMode", model.agentMode)
+        sJson.put("toolPermission", model.toolPermission)
+        sJson.put("allowNonWorkspaceAccess", model.allowNonWorkspaceAccess)
+        sJson.put("enableTerminalSandbox", model.enableTerminalSandbox)
+        sJson.put("artifactReviewPolicy", model.artifactReviewPolicy)
+        if (model.model.isNotBlank()) sJson.put("model", model.model) else sJson.remove("model")
+        if (model.modelProvider.isNotBlank()) sJson.put("modelProvider", model.modelProvider) else sJson.remove("modelProvider")
+        sJson.put("useG1Credits", model.useG1Credits)
+
+        val perms = JSONObject()
+        if (model.allowRules.isNotEmpty()) perms.put("allow", JSONArray(model.allowRules))
+        if (model.askRules.isNotEmpty()) perms.put("ask", JSONArray(model.askRules))
+        if (model.denyRules.isNotEmpty()) perms.put("deny", JSONArray(model.denyRules))
+        if (perms.length() > 0) sJson.put("permissions", perms) else sJson.remove("permissions")
+
+        if (model.trustedWorkspaces.isNotEmpty()) {
+            sJson.put("trustedWorkspaces", JSONArray(model.trustedWorkspaces))
+        } else {
+            sJson.remove("trustedWorkspaces")
+        }
+
+        if (model.customModels.isNotEmpty()) {
+            val prevMap = sJson.optJSONObject("customModelsConfig")?.optJSONObject("customModels")
+            val newMap = JSONObject()
+            model.customModels.forEach { entry ->
+                val obj = prevMap?.optJSONObject(entry.key)?.let { JSONObject(it.toString()) } ?: JSONObject()
+                obj.put("modelName", entry.modelName)
+                if (entry.label.isNotBlank()) obj.put("label", entry.label)
+                if (entry.maxTokens > 0) obj.put("maxTokens", entry.maxTokens)
+                newMap.put(entry.key, obj)
+            }
+            val cfgObj = sJson.optJSONObject("customModelsConfig") ?: JSONObject()
+            cfgObj.put("customModels", newMap)
+            sJson.put("customModelsConfig", cfgObj)
+        } else {
+            sJson.remove("customModelsConfig")
+        }
+
+        writeTextFile(mode, ".gemini/antigravity-cli/settings.json", sJson.toString(2) + "\n").getOrThrow()
+
+        if (model.remoteHostname.isNotBlank()) {
+            val configRaw = readTextFile(mode, ".gemini/config/config.json").trim()
+            val cJson = if (configRaw.startsWith("{")) JSONObject(configRaw) else JSONObject()
+            cJson.remove("cliRemoteControlHostname")
+            val us = cJson.optJSONObject("userSettings") ?: JSONObject()
+            us.put("cliRemoteControlHostname", model.remoteHostname.trim())
+            cJson.put("userSettings", us)
+            writeTextFile(mode, ".gemini/config/config.json", cJson.toString(2) + "\n").getOrThrow()
+        }
+    }
+
+    suspend fun readRawJson(mode: ExecutionMode, isConfigJson: Boolean): String {
+        val rel = if (isConfigJson) ".gemini/config/config.json" else ".gemini/antigravity-cli/settings.json"
+        val txt = readTextFile(mode, rel).trim()
+        return txt.ifEmpty { "{}" }
+    }
+
+    suspend fun saveRawJson(mode: ExecutionMode, isConfigJson: Boolean, raw: String): Result<Unit> = runCatching {
+        val parsed = JSONObject(raw)
+        val rel = if (isConfigJson) ".gemini/config/config.json" else ".gemini/antigravity-cli/settings.json"
+        writeTextFile(mode, rel, parsed.toString(2) + "\n").getOrThrow()
+    }
+
+    suspend fun listModels(mode: ExecutionMode, proxyUrl: String, apiKey: String): Result<List<ModelOption>> =
+        runCli(mode, listOf("models"), proxyUrl, apiKey, timeoutSec = 25).map { out ->
+            out.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("Fetching") && it.contains('\t') }
+                .map { line ->
+                    val parts = line.split('\t', limit = 2)
+                    ModelOption(parts[0].trim(), parts.getOrElse(1) { parts[0] }.trim())
+                }
+                .toList()
+        }
+
+    suspend fun listAgents(mode: ExecutionMode, proxyUrl: String, apiKey: String): Result<List<AgentOption>> =
+        runCli(mode, listOf("agents"), proxyUrl, apiKey, timeoutSec = 20).map { out ->
+            out.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("No ") }
+                .map { line ->
+                    val parts = line.split(Regex("\\s{2,}|\t"), limit = 2)
+                    AgentOption(parts[0].trim(), parts.getOrElse(1) { "" }.trim())
+                }
+                .toList()
+        }
+
+    suspend fun listPlugins(mode: ExecutionMode, proxyUrl: String, apiKey: String): Result<List<PluginItem>> =
+        runCli(mode, listOf("plugin", "list", "--json"), proxyUrl, apiKey, timeoutSec = 20).map { out ->
+            val trimmed = out.trim()
+            val arrStart = trimmed.indexOf('[')
+            if (arrStart >= 0) {
+                val arr = JSONArray(trimmed.substring(arrStart))
+                List(arr.length()) { i ->
+                    val o = arr.optJSONObject(i) ?: JSONObject()
+                    PluginItem(
+                        name = o.optString("name", o.optString("id", "unknown")),
+                        version = o.optString("version", ""),
+                        description = o.optString("description", ""),
+                        enabled = o.optBoolean("enabled", !o.optBoolean("disabled", false)),
+                        source = o.optString("source", o.optString("marketplace", ""))
+                    )
+                }
+            } else {
+                emptyList()
+            }
+        }
+
+    suspend fun togglePlugin(mode: ExecutionMode, name: String, enable: Boolean, proxyUrl: String, apiKey: String): Result<String> {
+        val sub = if (enable) "enable" else "disable"
+        return runCli(mode, listOf("plugin", sub, name), proxyUrl, apiKey)
+    }
+
+    suspend fun installPlugin(mode: ExecutionMode, target: String, proxyUrl: String, apiKey: String): Result<String> {
+        return runCli(mode, listOf("plugin", "install", target.trim()), proxyUrl, apiKey, timeoutSec = 60)
+    }
+
+    suspend fun uninstallPlugin(mode: ExecutionMode, name: String, proxyUrl: String, apiKey: String): Result<String> {
+        return runCli(mode, listOf("plugin", "uninstall", name), proxyUrl, apiKey)
+    }
+
+    suspend fun importPlugins(mode: ExecutionMode, source: String, proxyUrl: String, apiKey: String): Result<String> {
+        val args = if (source.isBlank()) listOf("plugin", "import") else listOf("plugin", "import", source.trim())
+        return runCli(mode, args, proxyUrl, apiKey, timeoutSec = 30)
+    }
+
+    suspend fun validatePlugin(mode: ExecutionMode, target: String, proxyUrl: String, apiKey: String): Result<String> {
+        return runCli(mode, listOf("plugin", "validate", target.trim()), proxyUrl, apiKey, timeoutSec = 30)
+    }
+
+    suspend fun getChangelog(mode: ExecutionMode, proxyUrl: String, apiKey: String): Result<String> {
+        return runCli(mode, listOf("changelog"), proxyUrl, apiKey, timeoutSec = 25)
+    }
+
+    suspend fun readHooksJson(mode: ExecutionMode): String {
+        val txt = readTextFile(mode, ".gemini/config/hooks.json").trim()
+        return txt.ifEmpty { "{}" }
+    }
+
+    suspend fun saveHooksJson(mode: ExecutionMode, raw: String): Result<Unit> = runCatching {
+        val parsed = JSONObject(raw)
+        writeTextFile(mode, ".gemini/config/hooks.json", parsed.toString(2) + "\n").getOrThrow()
+    }
+
+    suspend fun listMcpServers(mode: ExecutionMode, proxyUrl: String, apiKey: String): Result<List<McpServerItem>> =
+        runCli(mode, listOf("mcp", "list"), proxyUrl, apiKey, timeoutSec = 20).map { out ->
+            out.lineSequence()
+                .map { it.trim() }
+                .filter { line ->
+                    line.isNotEmpty() &&
+                        !line.startsWith("NAME") &&
+                        !line.startsWith("No MCP", ignoreCase = true) &&
+                        !line.startsWith("---")
+                }
+                .mapNotNull { line ->
+                    val cols = line.split(Regex("\\s{2,}|\t"), limit = 4)
+                    if (cols.size >= 3) {
+                        McpServerItem(
+                            name = cols[0].trim(),
+                            type = cols[1].trim(),
+                            enabled = cols[2].trim().equals("enabled", ignoreCase = true),
+                            target = cols.getOrElse(3) { "" }.trim()
+                        )
+                    } else null
+                }
+                .toList()
+        }
+
+    suspend fun addMcpServer(
+        mode: ExecutionMode,
+        name: String,
+        type: String,
+        target: String,
+        argsLine: String,
+        envLines: String,
+        headerLines: String,
+        proxyUrl: String,
+        apiKey: String
+    ): Result<String> {
+        val cmd = mutableListOf("mcp", "add", "--type", type)
+        envLines.lineSequence().map { it.trim() }.filter { it.contains('=') }.forEach {
+            cmd.add("--env")
+            cmd.add(it)
+        }
+        headerLines.lineSequence().map { it.trim() }.filter { it.contains(':') }.forEach {
+            cmd.add("--header")
+            cmd.add(it)
+        }
+        cmd.add(name.trim())
+        cmd.add(target.trim())
+        if (type == "stdio" && argsLine.isNotBlank()) {
+            argsLine.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.forEach { cmd.add(it) }
+        }
+        return runCli(mode, cmd, proxyUrl, apiKey)
+    }
+
+    suspend fun toggleMcpServer(mode: ExecutionMode, name: String, enable: Boolean, proxyUrl: String, apiKey: String): Result<String> {
+        val sub = if (enable) "enable" else "disable"
+        return runCli(mode, listOf("mcp", sub, name), proxyUrl, apiKey)
+    }
+
+    suspend fun removeMcpServer(mode: ExecutionMode, name: String, proxyUrl: String, apiKey: String): Result<String> {
+        return runCli(mode, listOf("mcp", "remove", name), proxyUrl, apiKey)
+    }
+
+    suspend fun readGlobalRules(mode: ExecutionMode): String {
+        val primary = readTextFile(mode, ".gemini/AGENTS.md")
+        if (primary.isNotBlank()) return primary
+        return readTextFile(mode, ".gemini/config/AGENTS.md")
+    }
+
+    suspend fun saveGlobalRules(mode: ExecutionMode, content: String): Result<Unit> {
+        return writeTextFile(mode, ".gemini/AGENTS.md", content)
+    }
+
+    private fun parseSkillDescription(md: String): String {
+        val lines = md.lines()
+        if (lines.firstOrNull()?.trim() == "---") {
+            for (i in 1 until minOf(lines.size, 30)) {
+                val ln = lines[i].trim()
+                if (ln == "---") break
+                if (ln.startsWith("description:", ignoreCase = true)) {
+                    return ln.substringAfter(':').trim().trim('"', '\'')
+                }
+            }
+        }
+        return lines.firstOrNull { it.isNotBlank() && !it.startsWith("---") && !it.startsWith("#") }?.take(80) ?: ""
+    }
+
+    suspend fun listSkills(mode: ExecutionMode): Result<List<SkillItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val result = mutableListOf<SkillItem>()
+            if (mode == ExecutionMode.NORMAL) {
+                val cfg = File(homePath(ExecutionMode.NORMAL), ".gemini/config")
+                listOf("skills" to true, "skills-disabled" to false).forEach { (dirName, enabled) ->
+                    val dir = File(cfg, dirName)
+                    dir.listFiles()?.filter { it.isDirectory }?.forEach { sub ->
+                        val skillFile = File(sub, "SKILL.md")
+                        if (skillFile.exists()) {
+                            val txt = skillFile.readText()
+                            result.add(SkillItem(sub.name, parseSkillDescription(txt), enabled, txt))
+                        }
+                    }
+                }
+            } else {
+                val script = """
+                    BASE=/data/adb/agy-root/.gemini/config
+                    for state in skills skills-disabled; do
+                      [ -d "${'$'}BASE/${'$'}state" ] || continue
+                      for d in "${'$'}BASE/${'$'}state"/*; do
+                        [ -f "${'$'}d/SKILL.md" ] || continue
+                        name=${'$'}(basename "${'$'}d")
+                        b64=${'$'}(base64 -w 0 "${'$'}d/SKILL.md" 2>/dev/null || base64 "${'$'}d/SKILL.md" | tr -d '\n')
+                        echo "${'$'}state|${'$'}name|${'$'}b64"
+                      done
+                    done
+                """.trimIndent()
+                val p = ProcessBuilder("/system/bin/su", "-c", script).start()
+                val out = p.inputStream.bufferedReader().readText()
+                p.waitFor(10, TimeUnit.SECONDS)
+                out.lineSequence().filter { it.contains('|') }.forEach { row ->
+                    val parts = row.split('|', limit = 3)
+                    if (parts.size == 3) {
+                        val enabled = parts[0] == "skills"
+                        val name = parts[1]
+                        val txt = String(Base64.decode(parts[2], Base64.DEFAULT), Charsets.UTF_8)
+                        result.add(SkillItem(name, parseSkillDescription(txt), enabled, txt))
+                    }
+                }
+            }
+            result.sortedBy { it.name.lowercase() }
+        }
+    }
+
+    suspend fun toggleSkill(mode: ExecutionMode, name: String, enable: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val fromDir = if (enable) "skills-disabled" else "skills"
+            val toDir = if (enable) "skills" else "skills-disabled"
+            if (mode == ExecutionMode.NORMAL) {
+                val cfg = File(homePath(ExecutionMode.NORMAL), ".gemini/config")
+                val src = File(cfg, "$fromDir/$name")
+                val dstParent = File(cfg, toDir).apply { mkdirs() }
+                val dst = File(dstParent, name)
+                if (src.exists() && !src.renameTo(dst)) {
+                    src.copyRecursively(dst, overwrite = true)
+                    src.deleteRecursively()
+                }
+            } else {
+                val base = "/data/adb/agy-root/.gemini/config"
+                val script = "mkdir -p ${shellEscape("$base/$toDir")} && mv ${shellEscape("$base/$fromDir/$name")} ${shellEscape("$base/$toDir/$name")}"
+                val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader().readText()
+                if (p.waitFor() != 0) error(out.ifBlank { "切换技能状态失败" })
+            }
+        }
+    }
+
+    suspend fun saveSkill(mode: ExecutionMode, name: String, content: String, enabled: Boolean): Result<Unit> {
+        val dir = if (enabled) "skills" else "skills-disabled"
+        val cleanName = name.trim().replace(Regex("[^A-Za-z0-9_.-]"), "-")
+        return writeTextFile(mode, ".gemini/config/$dir/$cleanName/SKILL.md", content)
+    }
+
+    suspend fun deleteSkill(mode: ExecutionMode, name: String, enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = if (enabled) "skills" else "skills-disabled"
+            if (mode == ExecutionMode.NORMAL) {
+                File(homePath(ExecutionMode.NORMAL), ".gemini/config/$dir/$name").deleteRecursively()
+            } else {
+                val target = "/data/adb/agy-root/.gemini/config/$dir/$name"
+                ProcessBuilder("/system/bin/su", "-c", "rm -rf ${shellEscape(target)}").start().waitFor()
+            }
+            Unit
+        }
+    }
+
+    private fun openHttpConnection(urlStr: String, proxyUrl: String): java.net.HttpURLConnection {
+        val url = java.net.URL(urlStr)
+        val trimmedProxy = proxyUrl.trim()
+        val conn = if (trimmedProxy.isNotEmpty()) {
+            val uri = runCatching { java.net.URI(trimmedProxy) }.getOrNull()
+            val host = uri?.host
+            val port = uri?.port ?: -1
+            if (!host.isNullOrBlank() && port > 0) {
+                val pType = if (uri.scheme?.startsWith("socks", ignoreCase = true) == true) {
+                    java.net.Proxy.Type.SOCKS
+                } else {
+                    java.net.Proxy.Type.HTTP
+                }
+                url.openConnection(java.net.Proxy(pType, java.net.InetSocketAddress(host, port)))
+            } else {
+                url.openConnection()
+            }
+        } else {
+            url.openConnection()
+        }
+        return (conn as java.net.HttpURLConnection).apply {
+            connectTimeout = 8000
+            readTimeout = 8000
+            instanceFollowRedirects = true
+        }
+    }
+
+    suspend fun fetchQuotaSummary(
+        mode: ExecutionMode,
+        proxyUrl: String,
+        apiKey: String
+    ): Result<QuotaSummary> = runCatching {
+        val (usageRaw, creditsRaw) = coroutineScope {
+            val usageDef = async { runCli(mode, listOf("-p", "/usage"), proxyUrl, apiKey, timeoutSec = 25) }
+            val creditsDef = async { runCli(mode, listOf("-p", "/credits"), proxyUrl, apiKey, timeoutSec = 15) }
+            usageDef.await().getOrThrow() to creditsDef.await().getOrNull()
+        }
+        val groupsMap = linkedMapOf<String, MutableList<QuotaBucket>>()
+        usageRaw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.contains('\t') }
+            .forEach { line ->
+                val parts = line.split('\t')
+                if (parts.size >= 3) {
+                    val groupName = parts[0].trim()
+                    val windowRaw = parts[1].trim()
+                    val pct = parts[2].trim().removeSuffix("%").toIntOrNull()?.coerceIn(0, 100) ?: return@forEach
+                    val resetIso = parts.getOrElse(3) { "" }.trim()
+                    val wLower = windowRaw.lowercase()
+                    val (wType, label) = when {
+                        wLower.contains("five hour") || wLower.contains("5 hour") || wLower.contains("5h") ->
+                            "five_hour" to "每5小时剩余"
+                        wLower.contains("weekly") || wLower.contains("week") ->
+                            "weekly" to "每周剩余"
+                        else -> "other" to windowRaw
+                    }
+                    groupsMap.getOrPut(groupName) { mutableListOf() }
+                        .add(QuotaBucket(wType, label, pct, resetIso))
+                }
+            }
+
+        val groups = groupsMap.entries.map { (groupName, buckets) ->
+            val display = when (groupName.trim().lowercase()) {
+                "gemini models" -> "Gemini 模型"
+                "claude and gpt models" -> "Claude / GPT 模型"
+                else -> groupName
+            }
+            val five = buckets.firstOrNull { it.windowType == "five_hour" }
+            val week = buckets.firstOrNull { it.windowType == "weekly" }
+            val extra = buckets.filter { it.windowType == "other" }
+            ModelQuotaGroup(
+                groupName = groupName,
+                displayName = display,
+                fiveHour = five,
+                weekly = week,
+                extraBuckets = extra
+            )
+        }
+
+        val credits = creditsRaw
+            ?.lineSequence()
+            ?.firstOrNull { it.contains("Remaining credits", ignoreCase = true) }
+            ?.substringAfter('\t')
+            ?.trim()
+            ?.toLongOrNull()
+
+        QuotaSummary(
+            groups = groups,
+            remainingCredits = credits,
+            updatedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun fetchAccountProfile(
+        mode: ExecutionMode,
+        proxyUrl: String,
+        tierName: String,
+        cachedAvatarUrl: String = "",
+        cachedAvatarBytes: ByteArray? = null
+    ): Result<AccountProfile> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = readTextFile(mode, ".gemini/antigravity-cli/antigravity-oauth-token").trim()
+            if (raw.isEmpty() || !raw.startsWith("{")) {
+                return@runCatching AccountProfile(tierName = tierName)
+            }
+            val json = JSONObject(raw)
+            val idEmail = json.optString("id_token_email", "").trim()
+            val authMethod = json.optString("auth_method", "").trim()
+            val accessToken = json.optJSONObject("token")?.optString("access_token", "")?.trim().orEmpty()
+
+            var name = ""
+            var email = idEmail
+            var picture = ""
+            var avatarBytes: ByteArray? = null
+
+            if (accessToken.isNotBlank()) {
+                runCatching {
+                    val conn = openHttpConnection("https://www.googleapis.com/oauth2/v2/userinfo", proxyUrl)
+                    conn.setRequestProperty("Authorization", "Bearer $accessToken")
+                    try {
+                        if (conn.responseCode in 200..299) {
+                            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                            val u = JSONObject(body)
+                            val uName = u.optString("name", "").trim()
+                            val uEmail = u.optString("email", "").trim()
+                            val uPic = u.optString("picture", "").trim()
+                            if (uName.isNotEmpty()) name = uName
+                            if (uEmail.isNotEmpty()) email = uEmail
+                            if (uPic.isNotEmpty()) picture = uPic
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+
+            if (picture.isNotBlank()) {
+                if (picture == cachedAvatarUrl && cachedAvatarBytes != null) {
+                    avatarBytes = cachedAvatarBytes
+                } else {
+                    runCatching {
+                        val conn = openHttpConnection(picture, proxyUrl)
+                        try {
+                            if (conn.responseCode in 200..299) {
+                                val bytes = conn.inputStream.readBytes()
+                                if (bytes.isNotEmpty() && bytes.size <= 2 * 1024 * 1024) {
+                                    avatarBytes = bytes
+                                }
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }
+                }
+            }
+
+            val fallbackName = email.substringBefore("@").takeIf { it.isNotBlank() }.orEmpty()
+            AccountProfile(
+                displayName = name.ifBlank { fallbackName },
+                email = email,
+                avatarUrl = picture,
+                avatarBytes = avatarBytes,
+                tierName = tierName,
+                authMethod = authMethod
+            )
+        }
+    }
+
+    class SessionTurnMedia(
+        val userText: String,
+        val images: List<ByteArray>
+    )
+
+    class SessionTranscriptMeta(
+        val turns: List<SessionTurnMedia>,
+        val lastModel: String?
+    )
+
+    suspend fun loadSessionTranscriptMeta(
+        mode: ExecutionMode,
+        sessionId: String
+    ): SessionTranscriptMeta = withContext(Dispatchers.IO) {
+        val cleanId = sessionId.trim()
+        if (!Regex("^[A-Za-z0-9_-]{4,80}$").matches(cleanId)) {
+            return@withContext SessionTranscriptMeta(emptyList(), null)
+        }
+        val relLog = ".gemini/antigravity-cli/brain/$cleanId/.system_generated/logs/transcript.jsonl"
+        val raw = runCatching { readTextFile(mode, relLog) }.getOrDefault("")
+        if (raw.isBlank()) {
+            return@withContext SessionTranscriptMeta(emptyList(), null)
+        }
+
+        val home = homePath(mode)
+        val allowedPrefix = "$home/.gemini/antigravity-cli/brain/$cleanId/"
+        val turns = mutableListOf<SessionTurnMedia>()
+        var lastModel: String? = null
+
+        raw.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || !trimmed.startsWith("{")) return@forEach
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@forEach
+            val entryType = obj.optString("type")
+            if (entryType == "PLANNER_RESPONSE") {
+                val model = obj.optString("model", "").trim()
+                if (model.isNotEmpty()) lastModel = model
+                return@forEach
+            }
+            if (entryType != "USER_INPUT") return@forEach
+            val source = obj.optString("source", "")
+            if (source.isNotBlank() && source != "USER_EXPLICIT") return@forEach
+
+            val content = obj.optString("content", "")
+            val reqStart = content.indexOf("<USER_REQUEST>")
+            val reqEnd = content.indexOf("</USER_REQUEST>")
+            val reqText = if (reqStart >= 0 && reqEnd > reqStart) {
+                content.substring(reqStart + "<USER_REQUEST>".length, reqEnd).trim()
+            } else {
+                content.trim()
+            }
+
+            val mediaArr = obj.optJSONArray("media")
+            val imgs = mutableListOf<ByteArray>()
+            if (mediaArr != null) {
+                for (i in 0 until mediaArr.length()) {
+                    val m = mediaArr.optJSONObject(i) ?: continue
+                    val mime = m.optString("mime_type", "").lowercase()
+                    val uri = m.optString("uri", "").removePrefix("file://").trim()
+                    val looksLikeImage = mime.startsWith("image/") ||
+                        uri.endsWith(".jpg", true) ||
+                        uri.endsWith(".jpeg", true) ||
+                        uri.endsWith(".png", true) ||
+                        uri.endsWith(".webp", true)
+                    if (!looksLikeImage || uri.isBlank() || uri.contains("..") || !uri.startsWith(allowedPrefix)) {
+                        continue
+                    }
+                    val bytes = if (mode == ExecutionMode.NORMAL) {
+                        runCatching {
+                            File(uri).takeIf { it.isFile && it.length() in 1L..(8L * 1024L * 1024L) }?.readBytes()
+                        }.getOrNull()
+                    } else {
+                        runCatching {
+                            val script = "if [ -f ${shellEscape(uri)} ]; then base64 ${shellEscape(uri)} 2>/dev/null; fi"
+                            val p = ProcessBuilder("/system/bin/su", "-c", script).start()
+                            val out = p.inputStream.bufferedReader().readText()
+                            p.waitFor(8, TimeUnit.SECONDS)
+                            if (out.isNotBlank()) Base64.decode(out, Base64.DEFAULT) else null
+                        }.getOrNull()
+                    }
+                    if (bytes != null && bytes.isNotEmpty() && bytes.size <= 8 * 1024 * 1024) {
+                        imgs.add(bytes)
+                    }
+                }
+            }
+            turns.add(SessionTurnMedia(userText = reqText, images = imgs))
+        }
+        SessionTranscriptMeta(turns = turns, lastModel = lastModel)
+    }
+}

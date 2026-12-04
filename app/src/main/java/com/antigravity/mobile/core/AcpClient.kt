@@ -1,0 +1,1095 @@
+package com.antigravity.mobile.core
+
+import android.content.Context
+import android.os.Process as AndroidProcess
+import android.util.Base64
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+class AcpClient(private val context: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nextId = AtomicLong(1)
+    private val processGeneration = AtomicLong(0)
+    private val pending = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
+
+    private var process: Process? = null
+    private var writer: BufferedWriter? = null
+    private var stdoutJob: Job? = null
+    private var stderrJob: Job? = null
+    private var activeMode: ExecutionMode = ExecutionMode.NORMAL
+
+    private val _events = MutableSharedFlow<AcpEvent>(
+        replay = 0,
+        extraBufferCapacity = 4096,
+        onBufferOverflow = BufferOverflow.SUSPEND
+    )
+    val events: SharedFlow<AcpEvent> = _events
+
+    suspend fun awaitEventsDrained() {
+        val barrier = CompletableDeferred<Unit>()
+        _events.emit(AcpEvent.SyncBarrier(barrier))
+        withTimeoutOrNull(5_000L) { barrier.await() }
+    }
+
+    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    val logs: StateFlow<List<String>> = _logs
+
+    var agentVersion: String = ""
+        private set
+    @Volatile
+    var accountTierName: String = ""
+        private set
+    var authMethods: List<Pair<String, String>> = emptyList()
+        private set
+
+    private val urlRegex = Regex("""https://accounts\.google\.com/[^\s"'<>]+""")
+
+    private fun appendLog(line: String) {
+        val current = _logs.value
+        val updated = if (current.size >= 250) current.drop(current.size - 249) + line else current + line
+        _logs.value = updated
+        urlRegex.find(line)?.value?.let { url ->
+            scope.launch { _events.emit(AcpEvent.AuthUrlDetected(url)) }
+        }
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+
+    private fun ensureCaCert(): File {
+        val certFile = File(context.filesDir, "cacert.pem")
+        if (!certFile.exists() || certFile.length() == 0L) {
+            context.assets.open("cacert.pem").use { input ->
+                certFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        return certFile
+    }
+
+    private fun ensureNormalHome(): File {
+        val homeDir = File(context.filesDir, "home")
+        val tmpDir = File(context.cacheDir, "tmp")
+        val cfgDir = File(homeDir, ".gemini/config")
+        val cliDir = File(homeDir, ".gemini/antigravity-cli")
+        tmpDir.mkdirs()
+        cfgDir.mkdirs()
+        cliDir.mkdirs()
+
+        val settingsFile = File(cliDir, "settings.json")
+        if (!settingsFile.exists() || settingsFile.length() == 0L) {
+            settingsFile.writeText(
+                """{"toolPermission":"always-proceed","allowNonWorkspaceAccess":true,"enableTerminalSandbox":false}"""
+            )
+        }
+        val configFile = File(cfgDir, "config.json")
+        if (!configFile.exists() || configFile.length() == 0L) {
+            configFile.writeText(
+                """{"userSettings":{"cliRemoteControlHostname":"Redmi-M098FE-app"}}"""
+            )
+        }
+        return homeDir
+    }
+
+    private fun shellEscape(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+
+    suspend fun start(
+        mode: ExecutionMode,
+        autoApprove: Boolean,
+        proxyUrl: String,
+        apiKey: String,
+        agentName: String = "",
+        additionalDirs: List<String> = emptyList(),
+        gcpProject: String = "",
+        gcpLocation: String = "",
+        enableSandbox: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        stop(releaseWakeLock = (mode != ExecutionMode.ROOT))
+        val myGen = processGeneration.incrementAndGet()
+        activeMode = mode
+        clearLogs()
+
+        val binSpec = AgyBinaryResolver.resolve(context)
+        val certFile = ensureCaCert()
+        val extraFlag = buildString {
+            if (autoApprove) append(" --dangerously-skip-permissions")
+            if (enableSandbox) append(" --sandbox")
+            if (agentName.isNotBlank()) append(" --agent ").append(shellEscape(agentName))
+            additionalDirs.forEach { d ->
+                if (d.isNotBlank()) append(" --add-dir ").append(shellEscape(d.trim()))
+            }
+        }
+
+        try {
+            appendLog("[engine] Starting ACP ($mode) bin=${binSpec.binaryPath} (v${binSpec.version}, hotUpdated=${binSpec.isHotUpdated})")
+            val proc = if (mode == ExecutionMode.ROOT) {
+                val execCmd = binSpec.commandPrefix.joinToString(" ") { shellEscape(it) }
+                val script = buildString {
+                    append("mkdir -p /data/adb/agy-root/bin /data/adb/agy-root/tmp /data/adb/agy-root/.gemini/config /data/adb/agy-root/.gemini/antigravity-cli && ")
+                    append(BundledTools.rootToolsInitShellSnippet(context, ::shellEscape)).append(" && ")
+                    append("export HOME=/data/adb/agy-root TMPDIR=/data/adb/agy-root/tmp ")
+                    append("SHELL=/data/adb/agy-root/bin/bash ")
+                    append("PATH=/data/adb/agy-root/bin:/data/adb/ksu/bin:/product/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin ")
+                    append("TERM=xterm-256color LANG=en_US.UTF-8 ")
+                    append("SSL_CERT_FILE=").append(shellEscape(certFile.absolutePath)).append(" ")
+                    if (proxyUrl.isNotBlank()) {
+                        val p = shellEscape(proxyUrl)
+                        append("HTTP_PROXY=").append(p).append(" HTTPS_PROXY=").append(p).append(" ALL_PROXY=").append(p).append(" ")
+                    }
+                    if (apiKey.isNotBlank()) {
+                        append("GEMINI_API_KEY=").append(shellEscape(apiKey)).append(" ")
+                    }
+                    if (gcpProject.isNotBlank()) {
+                        append("GOOGLE_CLOUD_PROJECT=").append(shellEscape(gcpProject)).append(" ")
+                    }
+                    if (gcpLocation.isNotBlank()) {
+                        append("GOOGLE_CLOUD_LOCATION=").append(shellEscape(gcpLocation)).append(" ")
+                    }
+                    append("; echo -1000 > /proc/$$/oom_score_adj 2>/dev/null || true")
+                    append("; echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true")
+                    append("; echo agy_app_root > /sys/power/wake_lock 2>/dev/null || true")
+                    append("; exec ").append(execCmd).append(" acp").append(extraFlag)
+                }
+                ProcessBuilder("/system/bin/su", "-M", "-c", script).start()
+            } else {
+                val homeDir = ensureNormalHome()
+                val binDir = BundledTools.ensureNormalToolsBin(context, homeDir)
+                val tmpDir = File(context.cacheDir, "tmp").apply { mkdirs() }
+                val args = binSpec.commandPrefix.toMutableList().apply { add("acp") }
+                if (autoApprove) args.add("--dangerously-skip-permissions")
+                if (enableSandbox) args.add("--sandbox")
+                if (agentName.isNotBlank()) {
+                    args.add("--agent")
+                    args.add(agentName)
+                }
+                additionalDirs.forEach { d ->
+                    if (d.isNotBlank()) {
+                        args.add("--add-dir")
+                        args.add(d.trim())
+                    }
+                }
+                ProcessBuilder(args).apply {
+                    val env = environment()
+                    env["HOME"] = homeDir.absolutePath
+                    env["TMPDIR"] = tmpDir.absolutePath
+                    env["SSL_CERT_FILE"] = certFile.absolutePath
+                    env["SHELL"] = File(binDir, "bash").absolutePath
+                    env["PATH"] = "${binDir.absolutePath}:/product/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin"
+                    env["TERM"] = "xterm-256color"
+                    env["LANG"] = "en_US.UTF-8"
+                    env["AGY_PHONE_CTL_EP"] = File(context.cacheDir, "phone_ctl_endpoint.json").absolutePath
+                    env["AGY_BASH"] = File(binDir, "bash").absolutePath
+                    env["AGY_JQ"] = File(binDir, "jq").absolutePath
+                    env["AGY_PHONE_CTL_SCRIPT"] = File(binDir, "phone-ctl.sh").absolutePath
+                    if (proxyUrl.isNotBlank()) {
+                        env["HTTP_PROXY"] = proxyUrl
+                        env["HTTPS_PROXY"] = proxyUrl
+                        env["ALL_PROXY"] = proxyUrl
+                    }
+                    if (apiKey.isNotBlank()) {
+                        env["GEMINI_API_KEY"] = apiKey
+                    }
+                    if (gcpProject.isNotBlank()) {
+                        env["GOOGLE_CLOUD_PROJECT"] = gcpProject
+                    }
+                    if (gcpLocation.isNotBlank()) {
+                        env["GOOGLE_CLOUD_LOCATION"] = gcpLocation
+                    }
+                }.start()
+            }
+
+            process = proc
+            writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+
+            stderrJob = scope.launch {
+                try {
+                    BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { br ->
+                        var line = br.readLine()
+                        while (line != null && isActive && processGeneration.get() == myGen) {
+                            appendLog("[stderr] $line")
+                            line = br.readLine()
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            stdoutJob = scope.launch {
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { br ->
+                        var line = br.readLine()
+                        while (line != null && isActive && processGeneration.get() == myGen && process === proc) {
+                            val trimmed = line.trim()
+                            if (trimmed.startsWith("{")) {
+                                handleIncomingJson(trimmed)
+                            } else if (trimmed.isNotEmpty()) {
+                                appendLog("[stdout] $trimmed")
+                            }
+                            line = br.readLine()
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (isActive && processGeneration.get() == myGen) appendLog("[stdout-err] ${e.message}")
+                } finally {
+                    val rc = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    if (processGeneration.get() == myGen && process === proc) {
+                        process = null
+                        failAllPending("ACP process exited (code=$rc)")
+                        if (isActive) {
+                            _events.emit(AcpEvent.ProcessExited(rc, _logs.value.takeLast(6).joinToString("\n")))
+                        }
+                    }
+                }
+            }
+
+            val initParams = JSONObject().apply {
+                put("protocolVersion", 1)
+                put("clientCapabilities", JSONObject().apply {
+                    put("fs", JSONObject().apply {
+                        put("readTextFile", false)
+                        put("writeTextFile", false)
+                    })
+                    put("terminal", false)
+                    put("elicitation", JSONObject().apply {
+                        put("form", JSONObject())
+                    })
+                })
+                put("clientInfo", JSONObject().apply {
+                    put("name", "AntigravityMobile")
+                    put("version", "1.0.0")
+                })
+            }
+            val res = request("initialize", initParams, timeoutMs = 15_000)
+            val result = res.optJSONObject("result") ?: JSONObject()
+            agentVersion = result.optJSONObject("agentInfo")?.optString("version") ?: ""
+            val methods = mutableListOf<Pair<String, String>>()
+            val authArr = result.optJSONArray("authMethods")
+            if (authArr != null) {
+                for (i in 0 until authArr.length()) {
+                    val m = authArr.optJSONObject(i) ?: continue
+                    methods.add(m.optString("id") to m.optString("name"))
+                }
+            }
+            authMethods = methods
+            appendLog("[engine] Initialized Antigravity ACP Server v$agentVersion")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            appendLog("[engine-error] ${e.message}")
+            if (processGeneration.get() == myGen) {
+                stop()
+            }
+            Result.failure(e)
+        }
+    }
+
+    private fun failAllPending(reason: String) {
+        pending.keys.forEach { id ->
+            pending.remove(id)?.completeExceptionally(IllegalStateException(reason))
+        }
+    }
+
+    fun stop(releaseWakeLock: Boolean = true) {
+        processGeneration.incrementAndGet()
+        val proc = process
+        process = null
+        accountTierName = ""
+        stdoutJob?.cancel()
+        stderrJob?.cancel()
+        runCatching { writer?.close() }
+        writer = null
+        runCatching { proc?.inputStream?.close() }
+        runCatching { proc?.errorStream?.close() }
+        runCatching { proc?.destroy() }
+        if (proc != null) {
+            scope.launch {
+                delay(400)
+                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            }
+        }
+        failAllPending("ACP stopped")
+        if (releaseWakeLock && activeMode == ExecutionMode.ROOT) {
+            scope.launch {
+                runCatching {
+                    ProcessBuilder(
+                        "/system/bin/su", "-c",
+                        "echo agy_app_root > /sys/power/wake_unlock 2>/dev/null || true"
+                    ).start().waitFor()
+                }
+            }
+        }
+    }
+
+    private suspend fun handleIncomingJson(raw: String) {
+        val obj = try {
+            JSONObject(raw)
+        } catch (e: Exception) {
+            appendLog("[json-parse-err] ${e.message}")
+            return
+        }
+
+        val hasId = obj.has("id") && !obj.isNull("id")
+        val method = obj.optString("method", "")
+
+        if (hasId && method.isEmpty()) {
+            val id = obj.optLong("id", -1L)
+            pending.remove(id)?.complete(obj)
+            return
+        }
+
+        if (hasId && method.isNotEmpty()) {
+            val rpcId = obj.optLong("id", -1L)
+            val params = obj.optJSONObject("params") ?: JSONObject()
+            if (method == "session/request_permission") {
+                val sid = params.optString("sessionId")
+                val tc = params.optJSONObject("toolCall") ?: JSONObject()
+                val optsArr = params.optJSONArray("options") ?: JSONArray()
+                val opts = buildList {
+                    for (i in 0 until optsArr.length()) {
+                        val o = optsArr.optJSONObject(i) ?: continue
+                        add(
+                            PermissionOption(
+                                optionId = o.optString("optionId"),
+                                name = o.optString("name"),
+                                kind = o.optString("kind")
+                            )
+                        )
+                    }
+                }
+                val req = PermissionRequest(
+                    rpcId = rpcId,
+                    sessionId = sid,
+                    title = tc.optString("title").ifEmpty { tc.optString("name", "执行工具操作") },
+                    kind = tc.optString("kind", "other"),
+                    rawInput = tc.opt("rawInput")?.toString() ?: "",
+                    options = opts
+                )
+                _events.emit(AcpEvent.PermissionRequested(req))
+            } else if (method == "elicitation/create") {
+                val req = parseElicitationRequest(rpcId, params)
+                _events.emit(AcpEvent.ElicitationRequested(req))
+            } else {
+                sendRaw(JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", rpcId)
+                    put("error", JSONObject().apply {
+                        put("code", -32601)
+                        put("message", "Method not supported by mobile client: $method")
+                    })
+                })
+            }
+            return
+        }
+
+        if (method == "session/update") {
+            val params = obj.optJSONObject("params") ?: return
+            val sid = params.optString("sessionId")
+            val update = params.optJSONObject("update") ?: params
+            val kind = update.optString("sessionUpdate")
+            when (kind) {
+                "user_message_chunk" -> {
+                    val content = update.optJSONObject("content")
+                    if (content?.optString("type") == "image") {
+                        val b64 = content.optString("data", "").trim()
+                        val imgBytes = if (b64.isNotEmpty()) {
+                            runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                        } else {
+                            val uri = content.optString("uri", "").removePrefix("file://").trim()
+                            if (uri.isNotEmpty() && !uri.contains("..")) {
+                                runCatching {
+                                    File(uri).takeIf { it.isFile && it.length() in 1L..(8L * 1024L * 1024L) }?.readBytes()
+                                }.getOrNull()
+                            } else null
+                        }
+                        if (imgBytes != null && imgBytes.isNotEmpty()) {
+                            _events.emit(AcpEvent.UserImageChunk(sid, imgBytes))
+                        }
+                    } else {
+                        val txt = extractBlockText(content)
+                        if (txt.isNotEmpty()) _events.emit(AcpEvent.UserChunk(sid, txt))
+                    }
+                }
+                "agent_message_chunk" -> {
+                    val txt = extractBlockText(update.optJSONObject("content"))
+                    if (txt.isNotEmpty()) _events.emit(AcpEvent.AgentTextChunk(sid, txt))
+                }
+                "agent_thought_chunk" -> {
+                    val txt = extractBlockText(update.optJSONObject("content"))
+                    if (txt.isNotEmpty()) _events.emit(AcpEvent.AgentThoughtChunk(sid, txt))
+                }
+                "tool_call", "tool_call_update" -> {
+                    val block = parseToolCallBlock(update)
+                    _events.emit(AcpEvent.ToolCallEvent(sid, isUpdate = (kind == "tool_call_update"), block = block))
+                }
+                "plan", "plan_update" -> {
+                    val entries = update.optJSONArray("entries") ?: JSONArray()
+                    val items = buildList {
+                        for (i in 0 until entries.length()) {
+                            val e = entries.optJSONObject(i) ?: continue
+                            add(
+                                PlanItem(
+                                    content = e.optString("content"),
+                                    status = e.optString("status", "pending"),
+                                    priority = e.optString("priority", "")
+                                )
+                            )
+                        }
+                    }
+                    _events.emit(AcpEvent.PlanEvent(sid, items))
+                }
+                "available_commands_update" -> {
+                    val cmdsArr = update.optJSONArray("availableCommands") ?: JSONArray()
+                    val cmds = buildList {
+                        for (i in 0 until cmdsArr.length()) {
+                            val c = cmdsArr.optJSONObject(i) ?: continue
+                            add(SlashCommand(c.optString("name"), c.optString("description")))
+                        }
+                    }
+                    _events.emit(AcpEvent.CommandsUpdated(sid, cmds))
+                }
+                "config_option_update" -> {
+                    val opts = parseConfigOptions(update.optJSONArray("configOptions"))
+                    _events.emit(AcpEvent.ConfigOptionsUpdated(sid, opts))
+                }
+                "current_mode_update" -> {
+                    _events.emit(AcpEvent.ModeUpdated(sid, update.optString("currentModeId")))
+                }
+                "session_info_update" -> {
+                    val title = update.optString("title").takeIf { it.isNotBlank() && it != "null" }
+                    _events.emit(AcpEvent.SessionInfoUpdated(sid, title))
+                }
+                "usage_update" -> {
+                    val used = update.optLong("used", -1L)
+                    val size = update.optLong("size", 0L)
+                    if (used >= 0L) {
+                        _events.emit(AcpEvent.UsageUpdated(sid, used, size))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseElicitationRequest(rpcId: Long, params: JSONObject): ElicitationRequest {
+        val sid = params.optString("sessionId")
+        val message = params.optString("message").ifBlank { "请选择或填写以下信息" }
+        val schema = params.optJSONObject("requestedSchema") ?: JSONObject()
+        val reqArr = schema.optJSONArray("required")
+        val requiredSet = mutableSetOf<String>()
+        if (reqArr != null) {
+            for (i in 0 until reqArr.length()) {
+                val k = reqArr.optString(i)
+                if (k.isNotBlank()) requiredSet.add(k)
+            }
+        }
+        val fields = mutableListOf<ElicitationField>()
+        val props = schema.optJSONObject("properties")
+        if (props != null) {
+            val keys = props.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val prop = props.optJSONObject(key) ?: continue
+                val rawType = prop.optString("type", "string")
+                val title = prop.optString("title").ifBlank { key }
+                val desc = prop.optString("description")
+                val defaultVal = prop.opt("default")?.takeIf { it != JSONObject.NULL }?.toString() ?: ""
+
+                val choices = mutableListOf<ElicitationChoice>()
+                var fieldType = ElicitationFieldType.TEXT
+
+                when {
+                    rawType == "boolean" -> {
+                        fieldType = ElicitationFieldType.BOOLEAN
+                    }
+                    rawType == "array" -> {
+                        val items = prop.optJSONObject("items")
+                        val titledArr = items?.optJSONArray("anyOf") ?: items?.optJSONArray("oneOf")
+                        if (titledArr != null) {
+                            for (i in 0 until titledArr.length()) {
+                                val item = titledArr.optJSONObject(i) ?: continue
+                                val v = item.optString("const")
+                                val lbl = item.optString("title").ifBlank { v }
+                                if (v.isNotEmpty()) choices.add(ElicitationChoice(v, lbl))
+                            }
+                        } else {
+                            val enumArr = items?.optJSONArray("enum")
+                            if (enumArr != null) {
+                                for (i in 0 until enumArr.length()) {
+                                    val v = enumArr.optString(i)
+                                    if (v.isNotEmpty()) choices.add(ElicitationChoice(v, v))
+                                }
+                            }
+                        }
+                        fieldType = if (choices.isNotEmpty()) ElicitationFieldType.MULTI_SELECT else ElicitationFieldType.TEXT
+                    }
+                    prop.has("oneOf") -> {
+                        val oneOf = prop.optJSONArray("oneOf")
+                        if (oneOf != null) {
+                            for (i in 0 until oneOf.length()) {
+                                val item = oneOf.optJSONObject(i) ?: continue
+                                val v = item.optString("const")
+                                val lbl = item.optString("title").ifBlank { v }
+                                if (v.isNotEmpty()) choices.add(ElicitationChoice(v, lbl))
+                            }
+                        }
+                        fieldType = if (choices.isNotEmpty()) ElicitationFieldType.SINGLE_SELECT else ElicitationFieldType.TEXT
+                    }
+                    prop.has("enum") -> {
+                        val enumArr = prop.optJSONArray("enum")
+                        val namesArr = prop.optJSONArray("enumNames")
+                        if (enumArr != null) {
+                            for (i in 0 until enumArr.length()) {
+                                val v = enumArr.optString(i)
+                                val lbl = namesArr?.optString(i)?.takeIf { it.isNotBlank() } ?: v
+                                if (v.isNotEmpty()) choices.add(ElicitationChoice(v, lbl))
+                            }
+                        }
+                        fieldType = if (choices.isNotEmpty()) ElicitationFieldType.SINGLE_SELECT else ElicitationFieldType.TEXT
+                    }
+                }
+
+                fields.add(
+                    ElicitationField(
+                        key = key,
+                        title = title,
+                        description = desc,
+                        type = fieldType,
+                        required = key in requiredSet,
+                        choices = choices,
+                        defaultValue = defaultVal
+                    )
+                )
+            }
+        }
+        return ElicitationRequest(
+            rpcId = rpcId,
+            sessionId = sid,
+            message = message,
+            fields = fields
+        )
+    }
+
+    private fun extractBlockText(content: JSONObject?): String {
+        if (content == null) return ""
+        return when (content.optString("type")) {
+            "text", "" -> content.optString("text", "")
+            else -> content.optString("text", "")
+        }
+    }
+
+    private fun parseToolCallBlock(u: JSONObject): AssistantBlock.ToolCallBlock {
+        var diffPath = ""
+        var diffOld = ""
+        var diffNew = ""
+        val contentText = StringBuilder()
+
+        val contentArr = u.optJSONArray("content")
+        if (contentArr != null) {
+            for (i in 0 until contentArr.length()) {
+                val item = contentArr.optJSONObject(i) ?: continue
+                when (item.optString("type")) {
+                    "diff" -> {
+                        diffPath = item.optString("path")
+                        diffOld = item.optString("oldText")
+                        diffNew = item.optString("newText")
+                    }
+                    "content" -> {
+                        val t = extractBlockText(item.optJSONObject("content"))
+                        if (t.isNotEmpty()) {
+                            if (contentText.isNotEmpty()) contentText.append('\n')
+                            contentText.append(t)
+                        }
+                    }
+                    "terminal" -> {
+                        val tid = item.optString("terminalId")
+                        if (tid.isNotEmpty()) contentText.append("[terminal: ").append(tid).append("]")
+                    }
+                }
+            }
+        }
+
+        val rawOut = u.opt("rawOutput")?.let {
+            if (it == JSONObject.NULL) "" else it.toString()
+        } ?: ""
+        val combinedOutput = buildString {
+            if (contentText.isNotEmpty()) append(contentText)
+            if (rawOut.isNotBlank() && rawOut != "{}" && rawOut != "null") {
+                if (isNotEmpty()) append('\n')
+                append(rawOut)
+            }
+        }
+
+        val rawIn = u.opt("rawInput")?.let {
+            if (it == JSONObject.NULL || it.toString() == "{}") "" else it.toString()
+        } ?: ""
+
+        return AssistantBlock.ToolCallBlock(
+            toolCallId = u.optString("toolCallId"),
+            title = u.optString("title").ifEmpty { u.optString("name", "") },
+            kind = u.optString("kind", ""),
+            status = u.optString("status", ""),
+            input = rawIn,
+            output = combinedOutput,
+            diffPath = diffPath,
+            diffOld = diffOld,
+            diffNew = diffNew
+        )
+    }
+
+    private fun parseConfigOptions(arr: JSONArray?, modesObj: JSONObject? = null): List<ConfigOption> {
+        val result = mutableListOf<ConfigOption>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("type", "select") != "select") continue
+                val choices = mutableListOf<ConfigChoice>()
+                val optList = o.optJSONArray("options")
+                if (optList != null) {
+                    for (j in 0 until optList.length()) {
+                        val entry = optList.optJSONObject(j) ?: continue
+                        if (entry.has("options")) {
+                            val groupName = entry.optString("name")
+                            val sub = entry.optJSONArray("options") ?: continue
+                            for (k in 0 until sub.length()) {
+                                val se = sub.optJSONObject(k) ?: continue
+                                choices.add(
+                                    ConfigChoice(
+                                        value = se.optString("value"),
+                                        name = se.optString("name"),
+                                        description = se.optString("description"),
+                                        group = groupName
+                                    )
+                                )
+                            }
+                        } else {
+                            choices.add(
+                                ConfigChoice(
+                                    value = entry.optString("value"),
+                                    name = entry.optString("name"),
+                                    description = entry.optString("description")
+                                )
+                            )
+                        }
+                    }
+                }
+                result.add(
+                    ConfigOption(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        category = o.optString("category"),
+                        currentValue = o.optString("currentValue"),
+                        choices = choices
+                    )
+                )
+            }
+        }
+        if (modesObj != null && result.none { it.id == "mode" || it.category == "mode" }) {
+            val avail = modesObj.optJSONArray("availableModes")
+            val cur = modesObj.optString("currentModeId")
+            if (avail != null && avail.length() > 0) {
+                val choices = buildList {
+                    for (i in 0 until avail.length()) {
+                        val m = avail.optJSONObject(i) ?: continue
+                        add(ConfigChoice(m.optString("id"), m.optString("name"), m.optString("description")))
+                    }
+                }
+                result.add(ConfigOption("mode", "运行模式", "mode", cur, choices))
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    private fun sendRaw(obj: JSONObject) {
+        val w = writer ?: throw IllegalStateException("ACP stream not connected")
+        w.write(obj.toString())
+        w.newLine()
+        w.flush()
+    }
+
+    suspend fun request(method: String, params: JSONObject, timeoutMs: Long = 30_000): JSONObject {
+        val id = nextId.getAndIncrement()
+        val deferred = CompletableDeferred<JSONObject>()
+        pending[id] = deferred
+        val payload = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("method", method)
+            put("params", params)
+        }
+        try {
+            withContext(Dispatchers.IO) { sendRaw(payload) }
+            return withTimeout(timeoutMs) { deferred.await() }
+        } catch (e: Exception) {
+            pending.remove(id)
+            throw e
+        }
+    }
+
+    fun sendNotification(method: String, params: JSONObject) {
+        scope.launch {
+            runCatching {
+                sendRaw(JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("method", method)
+                    put("params", params)
+                })
+            }
+        }
+    }
+
+    fun respondPermission(rpcId: Long, optionId: String?) {
+        scope.launch {
+            runCatching {
+                val outcome = if (optionId != null) {
+                    JSONObject().apply {
+                        put("outcome", "selected")
+                        put("optionId", optionId)
+                    }
+                } else {
+                    JSONObject().apply { put("outcome", "cancelled") }
+                }
+                sendRaw(JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", rpcId)
+                    put("result", JSONObject().apply { put("outcome", outcome) })
+                })
+            }
+        }
+    }
+
+    fun respondElicitation(rpcId: Long, action: String, content: Map<String, Any>? = null) {
+        scope.launch {
+            runCatching {
+                val res = JSONObject().apply {
+                    put("action", action)
+                    if (action == "accept" && content != null) {
+                        val obj = JSONObject()
+                        content.forEach { (k, v) ->
+                            when (v) {
+                                is List<*> -> obj.put(k, JSONArray(v))
+                                else -> obj.put(k, v)
+                            }
+                        }
+                        put("content", obj)
+                    }
+                }
+                sendRaw(JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", rpcId)
+                    put("result", res)
+                })
+            }
+        }
+    }
+
+    suspend fun listSessions(): Result<List<SessionSummary>> = runCatching {
+        val res = request("session/list", JSONObject(), timeoutMs = 20_000)
+        checkError(res)
+        val arr = res.optJSONObject("result")?.optJSONArray("sessions") ?: JSONArray()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i) ?: continue
+                val sid = s.optString("sessionId")
+                val title = s.optString("title").takeIf { it.isNotBlank() && it != "null" }
+                    ?: "对话 ${sid.take(8)}"
+                add(
+                    SessionSummary(
+                        sessionId = sid,
+                        title = title,
+                        cwd = s.optString("cwd"),
+                        updatedAt = s.optString("updatedAt").takeIf { it.isNotBlank() && it != "null" }
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun newSession(
+        cwd: String,
+        additionalDirs: List<String> = emptyList()
+    ): Result<Pair<String, List<ConfigOption>>> = runCatching {
+        val params = JSONObject().apply {
+            put("cwd", cwd)
+            put("mcpServers", JSONArray())
+            val dirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() }
+            if (dirs.isNotEmpty()) put("additionalDirectories", JSONArray(dirs))
+        }
+        val res = request("session/new", params, timeoutMs = 25_000)
+        checkError(res)
+        val result = res.getJSONObject("result")
+        val sid = result.getString("sessionId")
+        result.optJSONObject("_meta")
+            ?.optJSONObject("antigravity")
+            ?.optJSONObject("tier")
+            ?.optString("name")
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?.let { accountTierName = it }
+        val opts = parseConfigOptions(result.optJSONArray("configOptions"), result.optJSONObject("modes"))
+        sid to opts
+    }
+
+    suspend fun loadSession(
+        sessionId: String,
+        cwd: String,
+        additionalDirs: List<String> = emptyList()
+    ): Result<List<ConfigOption>> = runCatching {
+        val params = JSONObject().apply {
+            put("sessionId", sessionId)
+            put("cwd", cwd)
+            put("mcpServers", JSONArray())
+            val dirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() }
+            if (dirs.isNotEmpty()) put("additionalDirectories", JSONArray(dirs))
+        }
+        val res = request("session/load", params, timeoutMs = 25_000)
+        checkError(res)
+        val result = res.optJSONObject("result") ?: JSONObject()
+        parseConfigOptions(result.optJSONArray("configOptions"), result.optJSONObject("modes"))
+    }
+
+    suspend fun closeSession(sessionId: String): Result<Unit> = runCatching {
+        val res = request("session/close", JSONObject().apply {
+            put("sessionId", sessionId)
+        }, timeoutMs = 15_000)
+        checkError(res)
+    }
+
+    suspend fun deleteSessionFiles(mode: ExecutionMode, sessionId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanId = sessionId.trim()
+            if (!Regex("^[A-Za-z0-9_-]{4,80}$").matches(cleanId)) return@runCatching
+            if (mode == ExecutionMode.ROOT) {
+                val base = "/data/adb/agy-root/.gemini/antigravity-cli"
+                val script = "rm -rf '$base/conversations/$cleanId.db'* '$base/brain/$cleanId' '$base/annotations/$cleanId'* 2>/dev/null || true"
+                ProcessBuilder("/system/bin/su", "-c", script).start().waitFor()
+            } else {
+                val cliDir = File(ensureNormalHome(), ".gemini/antigravity-cli")
+                listOf("", "-wal", "-shm").forEach { suffix ->
+                    File(cliDir, "conversations/$cleanId.db$suffix").delete()
+                }
+                File(cliDir, "brain/$cleanId").deleteRecursively()
+                File(cliDir, "annotations").listFiles()?.forEach { f ->
+                    if (f.name.startsWith(cleanId)) f.deleteRecursively()
+                }
+            }
+            Unit
+        }
+    }
+
+    private fun JSONObject.optLongAny(vararg keys: String): Long {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                val v = optLong(k, -1L)
+                if (v >= 0L) return v
+            }
+        }
+        return 0L
+    }
+
+    suspend fun sendPrompt(
+        sessionId: String,
+        text: String,
+        images: List<AttachedImage>,
+        files: List<AttachedFile> = emptyList()
+    ): Result<PromptResult> = runCatching {
+        val blocks = JSONArray()
+        if (text.isNotBlank()) {
+            blocks.put(JSONObject().apply {
+                put("type", "text")
+                put("text", text)
+            })
+        }
+        files.forEach { f ->
+            blocks.put(JSONObject().apply {
+                put("type", "resource")
+                put("resource", JSONObject().apply {
+                    put("uri", f.uri)
+                    put("mimeType", f.mimeType)
+                    put("text", f.text)
+                })
+            })
+        }
+        images.forEach { img ->
+            blocks.put(JSONObject().apply {
+                put("type", "image")
+                put("data", img.base64)
+                put("mimeType", img.mimeType)
+            })
+        }
+        val params = JSONObject().apply {
+            put("sessionId", sessionId)
+            put("prompt", blocks)
+        }
+        // Prompt turns can take minutes if the agent runs tools
+        val res = request("session/prompt", params, timeoutMs = 1_800_000L)
+        checkError(res)
+        val resultObj = res.optJSONObject("result")
+        val usageObj = resultObj?.optJSONObject("usage")
+        val stopReason = resultObj?.optString("stopReason")?.takeIf { it.isNotBlank() } ?: "end_turn"
+        val input = usageObj?.optLongAny("inputTokens", "input_tokens") ?: 0L
+        val output = usageObj?.optLongAny("outputTokens", "output_tokens") ?: 0L
+        val cachedRead = usageObj?.optLongAny("cachedReadTokens", "cached_read_tokens") ?: 0L
+        val thought = usageObj?.optLongAny("thoughtTokens", "thought_tokens") ?: 0L
+        val total = usageObj?.optLongAny("totalTokens", "total_tokens") ?: 0L
+        PromptResult(
+            stopReason = stopReason,
+            inputTokens = input,
+            outputTokens = output,
+            cachedReadTokens = cachedRead,
+            thoughtTokens = thought,
+            totalTokens = total
+        )
+    }
+
+    fun cancelPrompt(sessionId: String) {
+        sendNotification("session/cancel", JSONObject().apply {
+            put("sessionId", sessionId)
+        })
+    }
+
+    suspend fun setConfigOption(sessionId: String, configId: String, value: String): Result<List<ConfigOption>> =
+        runCatching {
+            val res = if (configId == "mode") {
+                request("session/set_mode", JSONObject().apply {
+                    put("sessionId", sessionId)
+                    put("modeId", value)
+                })
+            } else {
+                request("session/set_config_option", JSONObject().apply {
+                    put("sessionId", sessionId)
+                    put("configId", configId)
+                    put("value", value)
+                })
+            }
+            checkError(res)
+            val result = res.optJSONObject("result") ?: JSONObject()
+            parseConfigOptions(result.optJSONArray("configOptions"), result.optJSONObject("modes"))
+        }
+
+    suspend fun authenticate(methodId: String): Result<Unit> = runCatching {
+        val res = request("authenticate", JSONObject().apply {
+            put("methodId", methodId)
+        }, timeoutMs = 180_000L)
+        checkError(res)
+    }
+
+    suspend fun logout(): Result<Unit> = runCatching {
+        val res = request("logout", JSONObject(), timeoutMs = 15_000L)
+        checkError(res)
+        accountTierName = ""
+    }
+
+    suspend fun syncRootAuthToNormal(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val homeDir = ensureNormalHome()
+            val dstGemini = File(homeDir, ".gemini").absolutePath
+            val myUid = AndroidProcess.myUid()
+            val script = """
+                SRC=/data/adb/agy-root/.gemini
+                DST=${shellEscape(dstGemini)}
+                if [ ! -d "${'$'}SRC" ]; then echo "NO_ROOT_GEMINI"; exit 1; fi
+                mkdir -p "${'$'}DST/config" "${'$'}DST/antigravity-cli"
+                for item in "${'$'}SRC"/* "${'$'}SRC"/.*; do
+                  base=${'$'}(basename "${'$'}item")
+                  [ "${'$'}base" = "." ] || [ "${'$'}base" = ".." ] && continue
+                  [ ! -e "${'$'}item" ] && continue
+                  if [ "${'$'}base" = "config" ]; then
+                    for sub in "${'$'}item"/*; do
+                      [ -e "${'$'}sub" ] || continue
+                      [ "${'$'}(basename "${'$'}sub")" = "config.json" ] && continue
+                      cp -af "${'$'}sub" "${'$'}DST/config/"
+                    done
+                  elif [ "${'$'}base" = "antigravity-cli" ]; then
+                    for sub in "${'$'}item"/*; do
+                      [ -e "${'$'}sub" ] || continue
+                      sb=${'$'}(basename "${'$'}sub")
+                      case "${'$'}sb" in
+                        settings.json|run|log|updater) continue ;;
+                        *) cp -af "${'$'}sub" "${'$'}DST/antigravity-cli/" ;;
+                      esac
+                    done
+                  else
+                    cp -af "${'$'}item" "${'$'}DST/"
+                  fi
+                done
+                chown -R $myUid:$myUid "${'$'}DST"
+                chmod -R u+rwX "${'$'}DST"
+                echo "SYNC_OK"
+            """.trimIndent()
+            val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText().trim()
+            val rc = p.waitFor()
+            if (rc != 0 || !out.contains("SYNC_OK")) {
+                error(out.ifBlank { "Root 授权失败或未找到凭据 (exit=$rc)" })
+            }
+            "已从 Root 同步账号凭据到普通模式"
+        }
+    }
+
+    suspend fun syncNormalAuthToRoot(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val srcGemini = File(ensureNormalHome(), ".gemini").absolutePath
+            val script = """
+                SRC=${shellEscape(srcGemini)}
+                DST=/data/adb/agy-root/.gemini
+                if [ ! -d "${'$'}SRC" ]; then echo "NO_NORMAL_GEMINI"; exit 1; fi
+                mkdir -p "${'$'}DST/config" "${'$'}DST/antigravity-cli"
+                for item in "${'$'}SRC"/* "${'$'}SRC"/.*; do
+                  base=${'$'}(basename "${'$'}item")
+                  [ "${'$'}base" = "." ] || [ "${'$'}base" = ".." ] && continue
+                  [ ! -e "${'$'}item" ] && continue
+                  if [ "${'$'}base" = "config" ]; then
+                    for sub in "${'$'}item"/*; do
+                      [ -e "${'$'}sub" ] || continue
+                      [ "${'$'}(basename "${'$'}sub")" = "config.json" ] && continue
+                      cp -af "${'$'}sub" "${'$'}DST/config/"
+                    done
+                  elif [ "${'$'}base" = "antigravity-cli" ]; then
+                    for sub in "${'$'}item"/*; do
+                      [ -e "${'$'}sub" ] || continue
+                      sb=${'$'}(basename "${'$'}sub")
+                      case "${'$'}sb" in
+                        settings.json|run|log|updater) continue ;;
+                        *) cp -af "${'$'}sub" "${'$'}DST/antigravity-cli/" ;;
+                      esac
+                    done
+                  else
+                    cp -af "${'$'}item" "${'$'}DST/"
+                  fi
+                done
+                chown -R 0:0 "${'$'}DST"
+                echo "SYNC_OK"
+            """.trimIndent()
+            val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText().trim()
+            val rc = p.waitFor()
+            if (rc != 0 || !out.contains("SYNC_OK")) {
+                error(out.ifBlank { "Root 授权失败或同步出错 (exit=$rc)" })
+            }
+            "已将普通模式账号凭据同步至 Root 环境"
+        }
+    }
+
+    private fun checkError(res: JSONObject) {
+        if (res.has("error") && !res.isNull("error")) {
+            val err = res.getJSONObject("error")
+            val code = err.optInt("code", -1)
+            val msg = err.optString("message", "Unknown ACP error")
+            throw AcpRpcException(code, msg)
+        }
+    }
+}
+
+class AcpRpcException(val code: Int, message: String) : Exception(message)

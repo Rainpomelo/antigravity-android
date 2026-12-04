@@ -1,0 +1,51 @@
+# Antigravity Android
+
+Antigravity CLI 的原生 Android 客户端（Jetpack Compose，ARM64）。
+
+## 主要功能
+
+- **双模式本地引擎**：在手机本地通过 ACP 协议运行 Antigravity CLI，支持普通模式与 Root 模式切换，可随时重连、停启及查看日志。
+- **对话与工具链交互**：支持 Markdown 渲染、思维链与工具执行过程折叠、图片/文件附件、`/` 斜杠命令补全，以及按工作区分组的多会话管理（置顶、重命名、删除、附加目录）。
+- **模型与权限控制**：顶部弹窗可切换模型与推理强度，输入栏支持快速切换审批策略（Turbo / 默认询问 / 自动改文件 / 仅规划）。
+- **内核热更新与用量统计**：内置 SHA-512 校验的 CLI 内核热更新与更新日志摘要，支持上下文占用统计、`/compact` 压缩及实时账号额度查询。
+- **手机操控与悬浮任务窗**：结合无障碍服务 / Root 工具与实时任务悬浮窗（`LiveTaskOverlayActivity`），方便任务执行与状态查看。
+- **自定义外观与设置中心**：支持深浅色、动态取色、自定义配色方案、可选 OpenGL ES 3.0 粒子背景及独立软光玻璃顶栏；提供 MCP、插件、Skills、全局规则、Hooks 与代理配置管理。
+
+## 直接安装
+
+1. 前往 [Releases](https://github.com/Rainpomelo/antigravity-android/releases) 下载对应版本的 `arm64-v8a` 安装包（`.apk`）。
+2. 系统要求：Android 10+（API 29+），ARM64 架构设备。
+
+## 从源码编译
+
+### 环境要求
+
+- JDK 17
+- Android SDK（`compileSdk 36`，`targetSdk 35`，`minSdk 29`）
+- Gradle 8.14.5
+
+### 准备依赖与签名
+
+1. **CLI 内核文件**：由于 `app/src/main/jniLibs/arm64-v8a/libagy.so`（约 199 MB）超过 GitHub 单文件 100 MB 限制，仓库未包含该二进制文件。编译前可：
+   - 将 Android ARM64 版 `agy` 可执行文件放入 `app/src/main/jniLibs/arm64-v8a/libagy.so` 后再打包；
+   - 或直接编译安装后，通过设置中的「CLI 内核更新」从官方更新源拉取内核（仓库已附带 `librg.so`、`libbash.so`、`libjq.so`、`libbusybox.so`、`libphonectl.so`）。
+2. **Release 签名（可选）**：复制 `keystore.properties.example` 为 `keystore.properties` 并填入你的签名信息；未配置时 `assembleRelease` 会自动回退为 debug 签名。
+
+### 构建命令
+
+```bash
+gradle assembleRelease
+```
+
+输出产物位于 `app/build/outputs/apk/release/app-release.apk`。
+
+## 网络说明
+
+- **普通模式**：若开启了带分应用代理的 VPN（如 FlClash 等），请勿将本应用加入绕过/排除列表，否则普通模式子进程流量会直连超时。
+- **HTTP 代理**：如保留分应用绕过，可在「设置 → 常规 → HTTP / HTTPS 代理」填入本地代理地址（例如 `http://127.0.0.1:7890`）后重连。
+
+## 目录结构
+
+- `app/src/main/java/com/antigravity/mobile/core/`：ACP 通信客户端、CLI 生命周期与热更新、无障碍/手机控制服务、配置持久化。
+- `app/src/main/java/com/antigravity/mobile/ui/`：主对话界面、设置中心、主题、动画及粒子/玻璃组件。
+- `app/src/main/jniLibs/arm64-v8a/`：随包携带的 ARM64 底层辅助工具二进制。

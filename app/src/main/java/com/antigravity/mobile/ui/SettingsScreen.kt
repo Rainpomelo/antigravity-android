@@ -1,0 +1,3433 @@
+package com.antigravity.mobile.ui
+
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.antigravity.mobile.core.*
+import com.antigravity.mobile.ui.components.AnimatedEllipsisText
+import com.antigravity.mobile.ui.components.ParticleColorPresets
+import com.antigravity.mobile.ui.components.appleDialogEntrance
+import com.antigravity.mobile.ui.components.applePressScale
+import com.antigravity.mobile.ui.components.appleSpringPress
+import com.antigravity.mobile.ui.components.copyTextToClipboard
+import com.antigravity.mobile.ui.components.resolveParticleColors
+import com.antigravity.mobile.ui.components.resolveParticlePresetLabel
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+import com.antigravity.mobile.ui.theme.AgyMotion
+import com.antigravity.mobile.ui.theme.DarkThemePresets
+import com.antigravity.mobile.ui.theme.LightThemePresets
+import com.antigravity.mobile.ui.theme.ThemeColorPreset
+import com.antigravity.mobile.ui.theme.agyColors
+import com.antigravity.mobile.ui.theme.agySwitchColors
+import com.antigravity.mobile.ui.theme.resolveCustomAgyColors
+import com.antigravity.mobile.ui.theme.resolvePresetLabel
+
+@Composable
+fun SettingsScreen(
+    uiState: MainUiState,
+    settingsState: SettingsUiState,
+    logs: List<String>,
+    onBack: () -> Unit,
+    onRefreshAll: () -> Unit,
+    onSaveGeneralAndSecurity: (
+        cliSettings: CliSettingsModel,
+        autoApprove: Boolean,
+        proxyUrl: String,
+        apiKey: String,
+        themeMode: ThemeMode,
+        defaultAgent: String
+    ) -> Unit,
+    onThemeChangeImmediate: (ThemeMode) -> Unit,
+    onToggleDynamicColor: (Boolean) -> Unit,
+    onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
+    onLightPaletteChange: (ModeColorPalette) -> Unit,
+    onDarkPaletteChange: (ModeColorPalette) -> Unit,
+    onParticleConfigChange: (ParticleBackgroundConfig) -> Unit,
+    onOpenCliUpdate: () -> Unit,
+    onFetchModels: () -> Unit,
+    onFetchAgents: () -> Unit,
+    onRefreshPlugins: () -> Unit,
+    onTogglePlugin: (String, Boolean) -> Unit,
+    onInstallPlugin: (String) -> Unit,
+    onUninstallPlugin: (String) -> Unit,
+    onImportPlugins: (String) -> Unit,
+    onRefreshMcp: () -> Unit,
+    onAddMcp: (name: String, type: String, target: String, args: String, envs: String, headers: String) -> Unit,
+    onToggleMcp: (String, Boolean) -> Unit,
+    onRemoveMcp: (String) -> Unit,
+    onSaveGlobalRules: (String) -> Unit,
+    onSaveHooksJson: (String) -> Unit,
+    onRefreshSkills: () -> Unit,
+    onToggleSkill: (String, Boolean) -> Unit,
+    onSaveSkill: (String, String, Boolean) -> Unit,
+    onDeleteSkill: (String, Boolean) -> Unit,
+    onValidatePlugin: (String, (String) -> Unit) -> Unit,
+    onSyncRootToNormal: () -> Unit,
+    onSyncNormalToRoot: () -> Unit,
+    onLoginOAuth: (String) -> Unit,
+    onLogout: () -> Unit,
+    onSaveGcpConfig: (String, String) -> Unit,
+    onLoadChangelog: ((String) -> Unit) -> Unit,
+    onRestartEngine: () -> Unit,
+    onStopEngine: () -> Unit,
+    onLoadRawJson: (isConfig: Boolean, onLoaded: (String) -> Unit) -> Unit,
+    onSaveRawJson: (isConfig: Boolean, raw: String) -> Unit,
+    onRefreshAccountQuota: () -> Unit,
+    onClearToast: () -> Unit
+) {
+    BackHandler { onBack() }
+
+    val c = agyColors()
+    val tabs = listOf("常规", "权限", "插件", "MCP", "技能与规则", "账号与日志")
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(settingsState.feedbackMessage) {
+        val msg = settingsState.feedbackMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            onClearToast()
+        }
+    }
+
+    var draft by remember(settingsState.cliSettings) { mutableStateOf(settingsState.cliSettings) }
+    var draftAutoApprove by remember(uiState.autoApprove) { mutableStateOf(uiState.autoApprove) }
+    var draftProxy by remember(uiState.proxyUrl) { mutableStateOf(uiState.proxyUrl) }
+    var draftApiKey by remember(uiState.apiKey) { mutableStateOf(uiState.apiKey) }
+    var draftTheme by remember(uiState.themeMode) { mutableStateOf(uiState.themeMode) }
+    var draftAgent by remember(settingsState.defaultAgent) { mutableStateOf(settingsState.defaultAgent) }
+
+    var showRawJsonDialog by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var devicePermRefreshTick by remember { mutableIntStateOf(0) }
+
+    Scaffold(
+        containerColor = c.bg,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            Column(modifier = Modifier.background(c.bg).statusBarsPadding()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val backInteraction = remember { MutableInteractionSource() }
+                        IconButton(
+                            onClick = onBack,
+                            interactionSource = backInteraction,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .applePressScale(backInteraction, pressedScale = 0.86f)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = c.textPrimary, modifier = Modifier.size(21.dp))
+                        }
+                        Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Normal, color = c.textPrimary)
+                        val isRoot = uiState.mode == ExecutionMode.ROOT
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(c.accentContainer)
+                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = if (isRoot) "ROOT" else "普通",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.onAccentContainer
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val refreshInteraction = remember { MutableInteractionSource() }
+                        IconButton(
+                            onClick = {
+                                devicePermRefreshTick++
+                                onRefreshAll()
+                            },
+                            interactionSource = refreshInteraction,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .applePressScale(refreshInteraction, pressedScale = 0.86f)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(20.dp))
+                        }
+                        val isSaveBusy = settingsState.isSavingAndRestarting ||
+                            uiState.connectionState == ConnectionState.CONNECTING
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (isSaveBusy) c.accent.copy(alpha = 0.72f) else c.accent)
+                                .appleSpringPress(pressedScale = 0.92f, enabled = !isSaveBusy) {
+                                    onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (isSaveBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = c.onAccent
+                                )
+                                Text("重启中", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                            } else {
+                                Text("保存", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                            }
+                        }
+                    }
+                }
+
+                // Material 3 Tonal FilterChips tab bar
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(tabs) { idx, title ->
+                        val active = selectedTab == idx
+                        val chipBg by animateColorAsState(
+                            targetValue = if (active) c.accentContainer else c.surfaceElevated,
+                            animationSpec = tween(180),
+                            label = "settingsChipBg"
+                        )
+                        val chipText by animateColorAsState(
+                            targetValue = if (active) c.onAccentContainer else c.textSecondary,
+                            animationSpec = tween(180),
+                            label = "settingsChipText"
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(chipBg)
+                                .appleSpringPress(pressedScale = 0.92f) { selectedTab = idx }
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = title,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = chipText
+                            )
+                        }
+                    }
+                }
+
+                if (settingsState.isLoading) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        color = c.accent,
+                        trackColor = c.surfaceElevated
+                    )
+                } else {
+                    HorizontalDivider(thickness = 0.6.dp, color = c.border)
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .navigationBarsPadding()
+        ) {
+            val sessionModelChoices = remember(uiState.configOptions) {
+                uiState.configOptions.firstOrNull {
+                    it.category == "model" || it.id.contains("model", ignoreCase = true)
+                }?.choices.orEmpty()
+            }
+            AnimatedContent(
+                targetState = selectedTab,
+                transitionSpec = {
+                    val dir = if (targetState > initialState) 1 else -1
+                    (slideInHorizontally(AgyMotion.AppleTabOffsetSpring) { it * dir / 3 } +
+                        scaleIn(initialScale = 0.97f, animationSpec = AgyMotion.AppleTabScaleSpring) +
+                        fadeIn(tween(160))) togetherWith
+                        (slideOutHorizontally(AgyMotion.AppleTabOffsetSpring) { -it * dir / 5 } +
+                            fadeOut(tween(120))) using SizeTransform(clip = false)
+                },
+                label = "settingsTabTransition"
+            ) { tab ->
+                when (tab) {
+                    0 -> GeneralTab(
+                        draft = draft,
+                        onDraftChange = { draft = it },
+                        proxyUrl = draftProxy,
+                        onProxyChange = { draftProxy = it },
+                        apiKey = draftApiKey,
+                        onApiKeyChange = { draftApiKey = it },
+                        themeMode = draftTheme,
+                        onThemeChange = {
+                            draftTheme = it
+                            onThemeChangeImmediate(it)
+                        },
+                        useDynamicColor = uiState.useDynamicColor,
+                        onToggleDynamicColor = onToggleDynamicColor,
+                        alwaysShowSuperIsland = uiState.alwaysShowSuperIsland,
+                        onToggleAlwaysShowSuperIsland = onToggleAlwaysShowSuperIsland,
+                        lightPalette = uiState.lightPalette,
+                        darkPalette = uiState.darkPalette,
+                        onLightPaletteChange = onLightPaletteChange,
+                        onDarkPaletteChange = onDarkPaletteChange,
+                        particleConfig = uiState.particleConfig,
+                        onParticleConfigChange = onParticleConfigChange,
+                        models = settingsState.availableModels,
+                        sessionModelChoices = sessionModelChoices,
+                        onFetchModels = onFetchModels
+                    )
+                    1 -> PermissionsTab(
+                        draft = draft,
+                        onDraftChange = { draft = it },
+                        autoApprove = draftAutoApprove,
+                        onAutoApproveChange = { draftAutoApprove = it },
+                        refreshTick = devicePermRefreshTick
+                    )
+                    2 -> PluginsTab(
+                        plugins = settingsState.plugins,
+                        onRefresh = onRefreshPlugins,
+                        onToggle = onTogglePlugin,
+                        onInstall = onInstallPlugin,
+                        onUninstall = onUninstallPlugin,
+                        onImport = onImportPlugins,
+                        onValidate = onValidatePlugin
+                    )
+                    3 -> McpTab(
+                        servers = settingsState.mcpServers,
+                        onRefresh = onRefreshMcp,
+                        onAdd = onAddMcp,
+                        onToggle = onToggleMcp,
+                        onRemove = onRemoveMcp
+                    )
+                    4 -> SkillsAndRulesTab(
+                        globalRules = settingsState.globalRules,
+                        hooksJson = settingsState.hooksJson,
+                        skills = settingsState.skills,
+                        agents = settingsState.availableAgents,
+                        defaultAgent = draftAgent,
+                        onSelectDefaultAgent = {
+                            draftAgent = it
+                            onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, it)
+                        },
+                        onFetchAgents = onFetchAgents,
+                        onSaveGlobalRules = onSaveGlobalRules,
+                        onSaveHooksJson = onSaveHooksJson,
+                        onRefreshSkills = onRefreshSkills,
+                        onToggleSkill = onToggleSkill,
+                        onSaveSkill = onSaveSkill,
+                        onDeleteSkill = onDeleteSkill
+                    )
+                    5 -> AccountAndLogsTab(
+                        mode = uiState.mode,
+                        cliUpdate = uiState.cliUpdate,
+                        accountProfile = uiState.accountProfile,
+                        quotaSummary = uiState.quotaSummary,
+                        gcpProject = uiState.gcpProject,
+                        gcpLocation = uiState.gcpLocation,
+                        logs = logs,
+                        onRefreshAccountQuota = onRefreshAccountQuota,
+                        onOpenCliUpdate = onOpenCliUpdate,
+                        onSyncRootToNormal = onSyncRootToNormal,
+                        onSyncNormalToRoot = onSyncNormalToRoot,
+                        onLoginOAuth = onLoginOAuth,
+                        onLogout = onLogout,
+                        onSaveGcpConfig = onSaveGcpConfig,
+                        onLoadChangelog = onLoadChangelog,
+                        onRestartEngine = onRestartEngine,
+                        onStopEngine = onStopEngine,
+                        onEditRawJson = { isConfig ->
+                            onLoadRawJson(isConfig) { raw -> showRawJsonDialog = isConfig to raw }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    showRawJsonDialog?.let { (isConfig, initialText) ->
+        var text by remember(initialText) { mutableStateOf(initialText) }
+        AlertDialog(
+            onDismissRequest = { showRawJsonDialog = null },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text(if (isConfig) "编辑 config.json" else "编辑 settings.json", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 380.dp)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveRawJson(isConfig, text)
+                        showRawJsonDialog = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRawJsonDialog = null }) { Text("取消", color = c.textSecondary) }
+            }
+        )
+    }
+}
+
+// --- Google Pixel Settings Material 3 Grouped Primitives ---
+
+@Composable
+private fun GroupHeader(title: String) {
+    val c = agyColors()
+    Text(
+        text = title,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        color = c.accent,
+        modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
+    )
+}
+
+@Composable
+private fun GroupedCard(content: @Composable ColumnScope.() -> Unit) {
+    val c = agyColors()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(c.surfaceElevated),
+        content = content
+    )
+}
+
+@Composable
+private fun SettingValueRow(
+    title: String,
+    subtitle: String? = null,
+    valueText: String = "",
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(
+                text = title,
+                fontSize = 14.5.sp,
+                color = if (danger) c.red else c.textPrimary
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, fontSize = 12.sp, color = c.textMuted)
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (valueText.isNotBlank()) {
+                Text(
+                    text = valueText,
+                    fontSize = 13.sp,
+                    color = c.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 130.dp)
+                )
+            }
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontSize = 14.5.sp, color = c.textPrimary)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, fontSize = 12.sp, color = c.textMuted)
+            }
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange, colors = agySwitchColors())
+    }
+}
+
+@Composable
+private fun Hairline() {
+    HorizontalDivider(thickness = 0.6.dp, color = agyColors().border, modifier = Modifier.padding(horizontal = 16.dp))
+}
+
+@Composable
+private fun OptionPickerDialog(
+    title: String,
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.appleDialogEntrance(),
+        shape = RoundedCornerShape(28.dp),
+        containerColor = c.surfaceElevated,
+        titleContentColor = c.textPrimary,
+        title = { Text(title, fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(c.surface)
+            ) {
+                options.forEachIndexed { idx, (valId, label) ->
+                    val isSel = valId == selected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (isSel) c.accentContainer else Color.Transparent)
+                            .clickable {
+                                onSelect(valId)
+                                onDismiss()
+                            }
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 14.sp,
+                            color = if (isSel) c.onAccentContainer else c.textPrimary,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                        if (isSel) Icon(Icons.Rounded.Check, contentDescription = null, tint = c.onAccentContainer, modifier = Modifier.size(18.dp))
+                    }
+                    if (idx < options.lastIndex && !isSel) Hairline()
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭", color = c.textSecondary) } }
+    )
+}
+
+@Composable
+private fun TextInputDialog(
+    title: String,
+    initial: String,
+    label: String,
+    placeholder: String = "",
+    isPassword: Boolean = false,
+    isNumber: Boolean = false,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    var text by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.appleDialogEntrance(),
+        containerColor = c.surfaceElevated,
+        titleContentColor = c.textPrimary,
+        title = { Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = { Text(label) },
+                placeholder = { if (placeholder.isNotEmpty()) Text(placeholder) },
+                visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+                keyboardOptions = if (isNumber) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirm(text)
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+            ) { Text("确定") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) } }
+    )
+}
+
+@Composable
+private fun GhostActionPill(text: String, onClick: () -> Unit) {
+    val c = agyColors()
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(c.accentContainer)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp)
+    ) {
+        AnimatedEllipsisText(text = text, fontSize = 12.5.sp, color = c.onAccentContainer, fontWeight = FontWeight.Medium)
+    }
+}
+
+// --- Tab 0: 常规 ---
+
+@Composable
+private fun GeneralTab(
+    draft: CliSettingsModel,
+    onDraftChange: (CliSettingsModel) -> Unit,
+    proxyUrl: String,
+    onProxyChange: (String) -> Unit,
+    apiKey: String,
+    onApiKeyChange: (String) -> Unit,
+    themeMode: ThemeMode,
+    onThemeChange: (ThemeMode) -> Unit,
+    useDynamicColor: Boolean,
+    onToggleDynamicColor: (Boolean) -> Unit,
+    alwaysShowSuperIsland: Boolean,
+    onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
+    lightPalette: ModeColorPalette,
+    darkPalette: ModeColorPalette,
+    onLightPaletteChange: (ModeColorPalette) -> Unit,
+    onDarkPaletteChange: (ModeColorPalette) -> Unit,
+    particleConfig: ParticleBackgroundConfig,
+    onParticleConfigChange: (ParticleBackgroundConfig) -> Unit,
+    models: List<ModelOption>,
+    sessionModelChoices: List<ConfigChoice>,
+    onFetchModels: () -> Unit
+) {
+    val c = agyColors()
+    val isDarkEffective = when (themeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    var activePicker by remember { mutableStateOf<String?>(null) }
+    var editingPaletteDark by remember { mutableStateOf<Boolean?>(null) }
+    var showParticleEditor by remember { mutableStateOf(false) }
+    var showModelModal by remember { mutableStateOf(false) }
+    var showCustomModelsModal by remember { mutableStateOf(false) }
+    var showAddCustomModel by remember { mutableStateOf(false) }
+
+    val modeLabels = mapOf("auto" to "默认询问", "accept-edits" to "自动改文件", "" to "默认询问", "default" to "默认询问", "plan" to "仅规划")
+    val reviewLabels = mapOf("asks-for-review" to "总是确认", "agent-decides" to "智能判断", "always-proceed" to "自动放行")
+    val modelDisplayText = remember(draft.model, models, sessionModelChoices) {
+        val raw = draft.model.trim()
+        if (raw.isEmpty()) {
+            "账号默认"
+        } else {
+            models.firstOrNull { it.id.equals(raw, ignoreCase = true) }?.label
+                ?: sessionModelChoices.firstOrNull { it.value.equals(raw, ignoreCase = true) }?.name
+                ?: raw
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Column {
+            GroupHeader("模型与接口")
+            GroupedCard {
+                SettingValueRow(
+                    title = "默认模型",
+                    valueText = modelDisplayText,
+                    onClick = { showModelModal = true }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "模型提供方",
+                    valueText = if (draft.modelProvider == "gemini") "直连 Gemini API" else "Google 账号",
+                    onClick = { activePicker = "provider" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "Gemini API Key",
+                    valueText = if (apiKey.isBlank()) "未设置" else "已配置",
+                    onClick = { activePicker = "apiKey" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "自定义模型",
+                    valueText = "${draft.customModels.size} 个",
+                    onClick = { showCustomModelsModal = true }
+                )
+            }
+        }
+
+        Column {
+            GroupHeader("交互与执行策略")
+            GroupedCard {
+                SettingValueRow(
+                    title = "默认执行模式",
+                    valueText = modeLabels[draft.agentMode] ?: "默认询问",
+                    onClick = { activePicker = "agentMode" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "产物审查策略",
+                    valueText = reviewLabels[draft.artifactReviewPolicy] ?: draft.artifactReviewPolicy,
+                    onClick = { activePicker = "review" }
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = "配额耗尽后使用 AI Credits",
+                    checked = draft.useG1Credits,
+                    onCheckedChange = { onDraftChange(draft.copy(useG1Credits = it)) }
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = "常驻超级岛",
+                    subtitle = "切出本应用后始终显示超级岛，方便随时点击呼出浮窗",
+                    checked = alwaysShowSuperIsland,
+                    onCheckedChange = onToggleAlwaysShowSuperIsland
+                )
+            }
+        }
+
+        Column {
+            GroupHeader("外观与网络")
+            GroupedCard {
+                SettingValueRow(
+                    title = "界面主题",
+                    valueText = themeMode.label,
+                    onClick = { activePicker = "theme" }
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Hairline()
+                    SettingToggleRow(
+                        title = "壁纸动态取色 (Material You)",
+                        subtitle = "开启后跟随系统壁纸配色，关闭则使用自定义或默认配色",
+                        checked = useDynamicColor,
+                        onCheckedChange = onToggleDynamicColor
+                    )
+                }
+                Hairline()
+                ThemePaletteRow(
+                    title = "浅色模式配色",
+                    label = resolvePresetLabel(false, lightPalette),
+                    paletteColors = resolveCustomAgyColors(false, lightPalette),
+                    onClick = { editingPaletteDark = false }
+                )
+                Hairline()
+                ThemePaletteRow(
+                    title = "深色模式配色",
+                    label = resolvePresetLabel(true, darkPalette),
+                    paletteColors = resolveCustomAgyColors(true, darkPalette),
+                    onClick = { editingPaletteDark = true }
+                )
+                Hairline()
+                ParticleConfigRow(
+                    isDark = isDarkEffective,
+                    config = particleConfig,
+                    onClick = { showParticleEditor = true }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "固定设备名称",
+                    valueText = draft.remoteHostname,
+                    onClick = { activePicker = "hostname" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "HTTP / HTTPS 代理",
+                    valueText = proxyUrl.ifBlank { "未设置" },
+                    onClick = { activePicker = "proxy" }
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+
+    when (activePicker) {
+        "provider" -> OptionPickerDialog(
+            title = "模型提供方",
+            options = listOf("" to "Google 账号（默认）", "gemini" to "直连 Gemini API"),
+            selected = draft.modelProvider,
+            onSelect = { onDraftChange(draft.copy(modelProvider = it)) },
+            onDismiss = { activePicker = null }
+        )
+        "agentMode" -> OptionPickerDialog(
+            title = "默认执行模式",
+            options = listOf("" to "默认询问", "accept-edits" to "自动改文件", "plan" to "仅规划"),
+            selected = if (draft.agentMode == "auto") "" else draft.agentMode,
+            onSelect = { onDraftChange(draft.copy(agentMode = it)) },
+            onDismiss = { activePicker = null }
+        )
+        "review" -> OptionPickerDialog(
+            title = "产物审查策略",
+            options = listOf("asks-for-review" to "总是确认", "agent-decides" to "智能判断", "always-proceed" to "自动放行"),
+            selected = draft.artifactReviewPolicy,
+            onSelect = { onDraftChange(draft.copy(artifactReviewPolicy = it)) },
+            onDismiss = { activePicker = null }
+        )
+        "theme" -> OptionPickerDialog(
+            title = "界面主题",
+            options = ThemeMode.entries.map { it.name to it.label },
+            selected = themeMode.name,
+            onSelect = { onThemeChange(ThemeMode.valueOf(it)) },
+            onDismiss = { activePicker = null }
+        )
+        "apiKey" -> TextInputDialog(
+            title = "Gemini API Key",
+            initial = apiKey,
+            label = "API Key",
+            isPassword = true,
+            onConfirm = onApiKeyChange,
+            onDismiss = { activePicker = null }
+        )
+        "hostname" -> TextInputDialog(
+            title = "固定设备名称",
+            initial = draft.remoteHostname,
+            label = "cliRemoteControlHostname",
+            onConfirm = { v -> if (v.isNotBlank()) onDraftChange(draft.copy(remoteHostname = v.trim())) },
+            onDismiss = { activePicker = null }
+        )
+        "proxy" -> TextInputDialog(
+            title = "HTTP / HTTPS 代理",
+            initial = proxyUrl,
+            label = "代理地址",
+            placeholder = "http://127.0.0.1:7890",
+            onConfirm = onProxyChange,
+            onDismiss = { activePicker = null }
+        )
+    }
+
+    if (showModelModal) {
+        var manualModel by remember(draft.model) { mutableStateOf(draft.model) }
+        val displayModels = remember(models, sessionModelChoices) {
+            if (models.isNotEmpty()) {
+                models
+            } else {
+                sessionModelChoices.map { ModelOption(id = it.value, label = it.name) }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showModelModal = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("默认模型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = manualModel,
+                        onValueChange = { manualModel = it },
+                        label = { Text("模型 ID（留空则用账号默认）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    GhostActionPill("拉取账号可用模型") { onFetchModels() }
+                    if (displayModels.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.surface)
+                                .border(0.8.dp, c.border, RoundedCornerShape(10.dp))
+                        ) {
+                            items(displayModels) { m ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { manualModel = m.id }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    Text(m.label, fontSize = 13.5.sp, color = c.textPrimary)
+                                    Text(m.id, fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
+                                }
+                                Hairline()
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDraftChange(draft.copy(model = manualModel.trim()))
+                        showModelModal = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { showModelModal = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    if (showCustomModelsModal) {
+        AlertDialog(
+            onDismissRequest = { showCustomModelsModal = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("自定义模型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (draft.customModels.isEmpty()) {
+                        Text("暂无自定义模型，可搭配直连 API Key 添加。", fontSize = 13.sp, color = c.textMuted)
+                    } else {
+                        draft.customModels.forEachIndexed { idx, cm ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.surface)
+                                    .border(0.8.dp, c.border, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${cm.label} (${cm.key})", fontSize = 13.sp, color = c.textPrimary)
+                                    Text(cm.modelName, fontSize = 11.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = {
+                                    onDraftChange(draft.copy(customModels = draft.customModels.filterIndexed { i, _ -> i != idx }))
+                                }, modifier = Modifier.size(26.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                    }
+                    GhostActionPill("+ 添加自定义模型") { showAddCustomModel = true }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showCustomModelsModal = false }) { Text("完成", color = c.textPrimary) } }
+        )
+    }
+
+    if (showAddCustomModel) {
+        var key by remember { mutableStateOf("") }
+        var label by remember { mutableStateOf("") }
+        var modelName by remember { mutableStateOf("gemini-api://generativelanguage.googleapis.com/models/") }
+        var maxTok by remember { mutableStateOf("128000") }
+        AlertDialog(
+            onDismissRequest = { showAddCustomModel = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("添加自定义模型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("唯一键名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("显示名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = modelName, onValueChange = { modelName = it }, label = { Text("模型地址") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = maxTok, onValueChange = { maxTok = it }, label = { Text("Token 上限") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = key.isNotBlank() && modelName.isNotBlank(),
+                    onClick = {
+                        val entry = CustomModelEntry(key.trim(), label.trim().ifEmpty { key.trim() }, modelName.trim(), maxTok.toIntOrNull() ?: 128000)
+                        onDraftChange(draft.copy(customModels = draft.customModels.filterNot { it.key == entry.key } + entry))
+                        showAddCustomModel = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("添加") }
+            },
+            dismissButton = { TextButton(onClick = { showAddCustomModel = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    editingPaletteDark?.let { isDarkMode ->
+        val currentPalette = if (isDarkMode) darkPalette else lightPalette
+        ThemePaletteEditorDialog(
+            isDark = isDarkMode,
+            palette = currentPalette,
+            onChange = { next ->
+                if (isDarkMode) onDarkPaletteChange(next) else onLightPaletteChange(next)
+            },
+            onDismiss = { editingPaletteDark = null }
+        )
+    }
+
+    if (showParticleEditor) {
+        ParticleConfigEditorDialog(
+            isDark = isDarkEffective,
+            config = particleConfig,
+            onChange = onParticleConfigChange,
+            onDismiss = { showParticleEditor = false }
+        )
+    }
+}
+
+@Composable
+private fun ParticleConfigRow(
+    isDark: Boolean,
+    config: ParticleBackgroundConfig,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    val (col1, col2, col3) = remember(isDark, config) { resolveParticleColors(isDark, config) }
+    val presetText = resolveParticlePresetLabel(config)
+    val scopeSummary = when {
+        config.scope == ParticleScope.OFF && !config.showInOverlay -> "已关闭"
+        config.scope == ParticleScope.OFF && config.showInOverlay -> "仅快捷浮窗"
+        config.showInOverlay -> "${config.scope.label} + 浮窗"
+        else -> config.scope.label
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text("动态粒子背景", fontSize = 14.5.sp, color = c.textPrimary)
+            Text(
+                text = if (config.scope == ParticleScope.OFF && !config.showInOverlay) "已关闭" else "$scopeSummary · $presetText",
+                fontSize = 12.sp,
+                color = c.textMuted
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf(col1, col2, col3).forEach { colInt ->
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(Color(colInt))
+                            .border(0.6.dp, c.borderStrong, CircleShape)
+                    )
+                }
+            }
+            Text(
+                text = scopeSummary,
+                fontSize = 13.sp,
+                color = c.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ParticleConfigEditorDialog(
+    isDark: Boolean,
+    config: ParticleBackgroundConfig,
+    onChange: (ParticleBackgroundConfig) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    val (c1Int, c2Int, c3Int) = remember(isDark, config) { resolveParticleColors(isDark, config) }
+    var selectedChannel by remember { mutableIntStateOf(0) } // 0=c1, 1=c2, 2=c3
+    val activeColorInt = when (selectedChannel) {
+        0 -> c1Int
+        1 -> c2Int
+        else -> c3Int
+    }
+    var localHsv by remember(selectedChannel, isDark) {
+        mutableStateOf(FloatArray(3).also { android.graphics.Color.colorToHSV(activeColorInt, it) })
+    }
+    var hexInput by remember(selectedChannel, isDark) {
+        mutableStateOf(String.format("%06X", activeColorInt and 0xFFFFFF))
+    }
+
+    LaunchedEffect(config, selectedChannel, isDark) {
+        val fresh = FloatArray(3).also { android.graphics.Color.colorToHSV(activeColorInt, it) }
+        if (config.presetId != "custom") {
+            localHsv = fresh
+        }
+        val expectedHex = String.format("%06X", activeColorInt and 0xFFFFFF)
+        if (!hexInput.equals(expectedHex, ignoreCase = true)) {
+            hexInput = expectedHex
+        }
+    }
+
+    fun applyChannelColor(argbLong: Long) {
+        val nextC1 = if (selectedChannel == 0) argbLong else (config.color1Argb.takeIf { it != 0L } ?: (c1Int.toLong() and 0xFFFFFFFFL))
+        val nextC2 = if (selectedChannel == 1) argbLong else (config.color2Argb.takeIf { it != 0L } ?: (c2Int.toLong() and 0xFFFFFFFFL))
+        val nextC3 = if (selectedChannel == 2) argbLong else (config.color3Argb.takeIf { it != 0L } ?: (c3Int.toLong() and 0xFFFFFFFFL))
+        onChange(
+            config.copy(
+                presetId = "custom",
+                color1Argb = nextC1,
+                color2Argb = nextC2,
+                color3Argb = nextC3
+            )
+        )
+    }
+
+    val quickSwatches = remember(isDark) {
+        if (isDark) {
+            listOf(0xFF7189FFL, 0xFF3074F9L, 0xFF38BDF8L, 0xFFF84242L, 0xFFFFCF03L, 0xFF34D399L, 0xFFF472B6L, 0xFFE5E7EBL)
+        } else {
+            listOf(0xFF2C64EDL, 0xFFF84242L, 0xFFFFCF03L, 0xFF34A853L, 0xFF6366F1L, 0xFFEC4899L, 0xFF0284C7L, 0xFF1F2937L)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = c.surfaceElevated,
+            border = androidx.compose.foundation.BorderStroke(0.8.dp, c.borderStrong),
+            modifier = Modifier
+                .fillMaxWidth()
+                .appleDialogEntrance()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "动态粒子背景",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.textPrimary
+                )
+
+                Text("显示范围", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ParticleScope.entries.forEach { scopeOption ->
+                        val active = config.scope == scopeOption
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) c.accentContainer else c.surface)
+                                .border(
+                                    width = if (active) 1.2.dp else 0.7.dp,
+                                    color = if (active) c.accent else c.border,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onChange(config.copy(scope = scopeOption)) }
+                                .padding(horizontal = 4.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = scopeOption.label,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) c.onAccentContainer else c.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("快捷浮窗同时生效", fontSize = 13.sp, color = c.textPrimary)
+                        Text("超级岛快捷浮窗卡片背景", fontSize = 11.5.sp, color = c.textMuted)
+                    }
+                    Switch(
+                        checked = config.showInOverlay,
+                        onCheckedChange = { onChange(config.copy(showInOverlay = it)) }
+                    )
+                }
+
+                if (config.scope == ParticleScope.ALL_CHAT || config.showInOverlay) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "背景亮度 ${(config.chatAlpha * 100f).roundToInt()}%",
+                            fontSize = 12.sp,
+                            color = c.textSecondary,
+                            modifier = Modifier.width(86.dp)
+                        )
+                        Slider(
+                            value = config.chatAlpha,
+                            onValueChange = { onChange(config.copy(chatAlpha = it.coerceIn(0.15f, 1.0f))) },
+                            valueRange = 0.15f..1.0f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Text("预设配色", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ParticleColorPresets.forEach { preset ->
+                        val selected = config.presetId == preset.id
+                        val trio = if (isDark) preset.darkColors else preset.lightColors
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) c.accentContainer else c.surface)
+                                .border(
+                                    width = if (selected) 1.2.dp else 0.7.dp,
+                                    color = if (selected) c.accent else c.border,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable {
+                                    onChange(
+                                        config.copy(
+                                            presetId = preset.id,
+                                            color1Argb = trio.first,
+                                            color2Argb = trio.second,
+                                            color3Argb = trio.third
+                                        )
+                                    )
+                                    val picked = when (selectedChannel) {
+                                        0 -> trio.first.toInt()
+                                        1 -> trio.second.toInt()
+                                        else -> trio.third.toInt()
+                                    }
+                                    localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(picked, it) }
+                                    hexInput = String.format("%06X", picked and 0xFFFFFF)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                listOf(trio.first, trio.second, trio.third).forEach { colLong ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(colLong))
+                                    )
+                                }
+                            }
+                            Text(
+                                text = preset.label,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) c.onAccentContainer else c.textPrimary
+                            )
+                        }
+                    }
+                }
+
+                Text("自定义三通道渐变色", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "主色 1" to c1Int,
+                        "过渡色 2" to c2Int,
+                        "尾色 3" to c3Int
+                    ).forEachIndexed { idx, (label, colInt) ->
+                        val active = selectedChannel == idx
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) c.accent else c.surface)
+                                .border(0.7.dp, if (active) c.accent else c.border, RoundedCornerShape(10.dp))
+                                .clickable { selectedChannel = idx }
+                                .padding(vertical = 7.dp, horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(colInt))
+                                    .border(0.5.dp, c.borderStrong, CircleShape)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = label,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) c.onAccent else c.textSecondary
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    quickSwatches.forEach { argb ->
+                        val isMatch = (activeColorInt.toLong() and 0xFFFFFFL) == (argb and 0xFFFFFFL)
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .border(
+                                    width = if (isMatch) 2.dp else 0.8.dp,
+                                    color = if (isMatch) c.accent else c.borderStrong,
+                                    shape = CircleShape
+                                )
+                                .clickable {
+                                    localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(argb.toInt(), it) }
+                                    hexInput = String.format("%06X", argb.toInt() and 0xFFFFFF)
+                                    applyChannelColor(argb)
+                                }
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("色相", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Slider(
+                            value = localHsv[0],
+                            onValueChange = { h ->
+                                val nextHsv = floatArrayOf(h, if (localHsv[1] < 0.05f) 0.7f else localHsv[1], if (localHsv[2] < 0.2f) 0.85f else localHsv[2])
+                                localHsv = nextHsv
+                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                                applyChannelColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            },
+                            valueRange = 0f..360f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("饱和", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Slider(
+                            value = localHsv[1],
+                            onValueChange = { s ->
+                                val nextHsv = floatArrayOf(localHsv[0], s, localHsv[2])
+                                localHsv = nextHsv
+                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                                applyChannelColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("明度", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Slider(
+                            value = localHsv[2],
+                            onValueChange = { v ->
+                                val nextHsv = floatArrayOf(localHsv[0], localHsv[1], v)
+                                localHsv = nextHsv
+                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                                applyChannelColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = { raw ->
+                        val cleaned = raw.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }.take(6)
+                        hexInput = cleaned
+                        if (cleaned.length == 6) {
+                            runCatching {
+                                val parsed = android.graphics.Color.parseColor("#$cleaned")
+                                localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(parsed, it) }
+                                applyChannelColor(parsed.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            }
+                        }
+                    },
+                    prefix = { Text("#", fontFamily = FontFamily.Monospace) },
+                    label = { Text("十六进制颜色 (Hex)") },
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = {
+                        val reset = ParticleBackgroundConfig(
+                            scope = config.scope,
+                            chatAlpha = config.chatAlpha,
+                            showInOverlay = config.showInOverlay
+                        )
+                        onChange(reset)
+                        val defTrio = if (isDark) ParticleColorPresets.first().darkColors else ParticleColorPresets.first().lightColors
+                        val target = when (selectedChannel) {
+                            0 -> defTrio.first.toInt()
+                            1 -> defTrio.second.toInt()
+                            else -> defTrio.third.toInt()
+                        }
+                        localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(target, it) }
+                        hexInput = String.format("%06X", target and 0xFFFFFF)
+                    }) {
+                        Text("恢复官方原版", color = c.textSecondary)
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                    ) {
+                        Text("完成")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemePaletteRow(
+    title: String,
+    label: String,
+    paletteColors: com.antigravity.mobile.ui.theme.AgyColors,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = title,
+            fontSize = 14.5.sp,
+            color = c.textPrimary,
+            modifier = Modifier.weight(1f).padding(end = 10.dp)
+        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(paletteColors.accent)
+                        .border(0.6.dp, c.borderStrong, CircleShape)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(paletteColors.bg)
+                        .border(0.6.dp, c.borderStrong, CircleShape)
+                )
+            }
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                color = c.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun ThemePaletteEditorDialog(
+    isDark: Boolean,
+    palette: ModeColorPalette,
+    onChange: (ModeColorPalette) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    val presets: List<ThemeColorPreset> = if (isDark) DarkThemePresets else LightThemePresets
+    val previewColors = remember(isDark, palette) { resolveCustomAgyColors(isDark, palette) }
+
+    var selectedRole by remember { mutableIntStateOf(0) } // 0=accent, 1=bg, 2=surface
+    val roleColor = when (selectedRole) {
+        0 -> previewColors.accent
+        1 -> previewColors.bg
+        else -> previewColors.surface
+    }
+    var localHsv by remember(selectedRole, isDark) {
+        mutableStateOf(FloatArray(3).also { android.graphics.Color.colorToHSV(roleColor.toArgb(), it) })
+    }
+    var hexInput by remember(selectedRole, isDark) {
+        mutableStateOf(String.format("%06X", roleColor.toArgb() and 0xFFFFFF))
+    }
+
+    LaunchedEffect(palette, selectedRole) {
+        val fresh = FloatArray(3).also { android.graphics.Color.colorToHSV(roleColor.toArgb(), it) }
+        if (palette.presetId != "custom") {
+            localHsv = fresh
+        }
+        val expectedHex = String.format("%06X", roleColor.toArgb() and 0xFFFFFF)
+        if (!hexInput.equals(expectedHex, ignoreCase = true)) {
+            hexInput = expectedHex
+        }
+    }
+
+    fun applyRoleColor(argbLong: Long) {
+        val base = previewColors
+        val nextAccent = if (selectedRole == 0) argbLong else (palette.accentArgb.takeIf { it != 0L } ?: base.accent.toArgb().toLong() and 0xFFFFFFFFL)
+        val nextBg = if (selectedRole == 1) argbLong else (palette.bgArgb.takeIf { it != 0L } ?: base.bg.toArgb().toLong() and 0xFFFFFFFFL)
+        val nextSurface = if (selectedRole == 2) argbLong else (palette.surfaceArgb.takeIf { it != 0L } ?: base.surface.toArgb().toLong() and 0xFFFFFFFFL)
+        onChange(
+            ModeColorPalette(
+                presetId = "custom",
+                accentArgb = nextAccent,
+                bgArgb = nextBg,
+                surfaceArgb = nextSurface
+            )
+        )
+    }
+
+    val quickSwatches = remember(selectedRole, isDark) {
+        when (selectedRole) {
+            0 -> if (isDark) {
+                listOf(0xFFA8C7FAL, 0xFF90CAF9L, 0xFFC4B5FDL, 0xFF6EE7B7L, 0xFFF5B971L, 0xFFF9A8D4L, 0xFF80CBC4L, 0xFFE5E7EBL)
+            } else {
+                listOf(0xFF0B57D0L, 0xFF006B54L, 0xFF6750A4L, 0xFFC2185BL, 0xFF8C5319L, 0xFF0284C7L, 0xFFD97706L, 0xFF202124L)
+            }
+            1 -> if (isDark) {
+                listOf(0xFF131314L, 0xFF000000L, 0xFF0F111AL, 0xFF0E1512L, 0xFF171310L, 0xFF161014L, 0xFF101820L, 0xFF1C1C1EL)
+            } else {
+                listOf(0xFFFFFFFFL, 0xFFFAF7F2L, 0xFFF6FBF9L, 0xFFFDFBFFL, 0xFFFFF9FBL, 0xFFF4F6F9L, 0xFFF8F8F6L, 0xFFFEFCE8L)
+            }
+            else -> if (isDark) {
+                listOf(0xFF1B1C1EL, 0xFF121316L, 0xFF181B28L, 0xFF16201CL, 0xFF221C18L, 0xFF21171EL, 0xFF19222DL, 0xFF242426L)
+            } else {
+                listOf(0xFFF8FAFDL, 0xFFF2ECE1L, 0xFFEAF4F0L, 0xFFF3EEFAL, 0xFFFCEEF4L, 0xFFEFF3F8L, 0xFFF0F0ECL, 0xFFFEF9C3L)
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = c.surfaceElevated,
+            border = androidx.compose.foundation.BorderStroke(0.8.dp, c.borderStrong),
+            modifier = Modifier
+                .fillMaxWidth()
+                .appleDialogEntrance()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = if (isDark) "深色模式配色" else "浅色模式配色",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.textPrimary
+                )
+
+                // Live Preview Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(previewColors.bg)
+                        .border(0.8.dp, previewColors.borderStrong, RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("设置", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = previewColors.textPrimary)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(previewColors.accentContainer)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text("ROOT", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = previewColors.onAccentContainer)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(previewColors.accent)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("保存", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = previewColors.onAccent)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(previewColors.surface)
+                            .border(0.6.dp, previewColors.border, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("界面卡片与正文预览", fontSize = 12.sp, color = previewColors.textSecondary)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(previewColors.accentContainer)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text("气泡", fontSize = 11.sp, color = previewColors.onAccentContainer)
+                        }
+                    }
+                }
+
+                // Preset Chips (2 columns)
+                Text("预设方案", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    presets.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            pair.forEach { preset ->
+                                val selected = if (palette.isDefault) {
+                                    preset.id == "default"
+                                } else {
+                                    palette.presetId == preset.id
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) c.accentContainer else c.surface)
+                                        .border(
+                                            width = if (selected) 1.2.dp else 0.7.dp,
+                                            color = if (selected) c.accent else c.border,
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable {
+                                            val next = if (preset.id == "default") {
+                                                ModeColorPalette()
+                                            } else {
+                                                ModeColorPalette(
+                                                    presetId = preset.id,
+                                                    accentArgb = preset.accent,
+                                                    bgArgb = preset.bg,
+                                                    surfaceArgb = preset.surface
+                                                )
+                                            }
+                                            onChange(next)
+                                            val targetColor = when (selectedRole) {
+                                                0 -> Color(preset.accent)
+                                                1 -> Color(preset.bg)
+                                                else -> Color(preset.surface)
+                                            }
+                                            localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(targetColor.toArgb(), it) }
+                                            hexInput = String.format("%06X", targetColor.toArgb() and 0xFFFFFF)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(preset.accent))
+                                            .border(1.5.dp, Color(preset.bg), CircleShape)
+                                    )
+                                    Text(
+                                        text = preset.name,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) c.onAccentContainer else c.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (pair.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+
+                // Custom Role Editor
+                Text("精细微调", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("强调色", "背景色", "卡片色").forEachIndexed { idx, title ->
+                        val active = selectedRole == idx
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) c.accent else c.surface)
+                                .border(0.7.dp, if (active) c.accent else c.border, RoundedCornerShape(10.dp))
+                                .clickable { selectedRole = idx }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = title,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) c.onAccent else c.textSecondary
+                            )
+                        }
+                    }
+                }
+
+                // Quick swatches
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    quickSwatches.forEach { argb ->
+                        val isMatch = (roleColor.toArgb().toLong() and 0xFFFFFFL) == (argb and 0xFFFFFFL)
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .border(
+                                    width = if (isMatch) 2.dp else 0.8.dp,
+                                    color = if (isMatch) c.accent else c.borderStrong,
+                                    shape = CircleShape
+                                )
+                                .clickable {
+                                    localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(argb.toInt(), it) }
+                                    hexInput = String.format("%06X", argb.toInt() and 0xFFFFFF)
+                                    applyRoleColor(argb)
+                                }
+                        )
+                    }
+                }
+
+                // HSV Sliders
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("色相", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Slider(
+                            value = localHsv[0],
+                            onValueChange = { h ->
+                                val s = if (selectedRole == 0 && localHsv[1] < 0.05f) 0.55f else localHsv[1]
+                                val v = if (selectedRole == 0 && localHsv[2] < 0.15f) 0.75f else localHsv[2]
+                                val nextHsv = floatArrayOf(h, s, v)
+                                localHsv = nextHsv
+                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                                applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            },
+                            valueRange = 0f..360f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("饱和", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Slider(
+                            value = localHsv[1],
+                            onValueChange = { s ->
+                                val nextHsv = floatArrayOf(localHsv[0], s, localHsv[2])
+                                localHsv = nextHsv
+                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                                applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("明度", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Slider(
+                            value = localHsv[2],
+                            onValueChange = { v ->
+                                val nextHsv = floatArrayOf(localHsv[0], localHsv[1], v)
+                                localHsv = nextHsv
+                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                                applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // Hex input row
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = { raw ->
+                        val cleaned = raw.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }.take(6)
+                        hexInput = cleaned
+                        if (cleaned.length == 6) {
+                            runCatching {
+                                val parsed = android.graphics.Color.parseColor("#$cleaned")
+                                localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(parsed, it) }
+                                applyRoleColor(parsed.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                            }
+                        }
+                    },
+                    prefix = { Text("#", fontFamily = FontFamily.Monospace) },
+                    label = { Text("十六进制颜色 (Hex)") },
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Footer buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = {
+                        onChange(ModeColorPalette())
+                        val def = if (isDark) DarkThemePresets.first() else LightThemePresets.first()
+                        val target = when (selectedRole) {
+                            0 -> def.accent
+                            1 -> def.bg
+                            else -> def.surface
+                        }
+                        localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(target.toInt(), it) }
+                        hexInput = String.format("%06X", target.toInt() and 0xFFFFFF)
+                    }) {
+                        Text("恢复默认", color = c.textSecondary)
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                    ) {
+                        Text("完成")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Tab 1: 权限 ---
+
+@Composable
+private fun PermissionsTab(
+    draft: CliSettingsModel,
+    onDraftChange: (CliSettingsModel) -> Unit,
+    autoApprove: Boolean,
+    onAutoApproveChange: (Boolean) -> Unit,
+    refreshTick: Int = 0
+) {
+    val c = agyColors()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember(context) { AppPrefs(context) }
+    var autoKeepAcc by remember { mutableStateOf(prefs.autoKeepAccessibility) }
+    val accConnected by AgyAccessibilityService.connectedFlow.collectAsState()
+    var localRefreshTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                localRefreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var rootGranted by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(localRefreshTick, refreshTick) {
+        rootGranted = DevicePermissionHelper.checkRootGranted()
+    }
+    val normalItems = remember(localRefreshTick, refreshTick, accConnected, rootGranted, autoKeepAcc) {
+        DevicePermissionHelper.inspectSyncPermissions(
+            context = context,
+            rootGranted = rootGranted,
+            autoKeepEnabled = autoKeepAcc
+        )
+    }
+    val rootItem = remember(rootGranted) {
+        DevicePermissionHelper.buildRootItem(rootGranted)
+    }
+    val writeSecureGranted = remember(localRefreshTick, refreshTick, accConnected) {
+        DevicePermissionHelper.hasWriteSecureSettings(context)
+    }
+    val accEnabledNow = remember(localRefreshTick, refreshTick, accConnected) {
+        accConnected || DevicePermissionHelper.isAccessibilityEnabled(context)
+    }
+
+    val normalGranted = normalItems.count { it.granted == true }
+    val normalTotal = normalItems.count { it.granted != null }
+    val rootGrantedCount = if (rootItem.granted == true) 1 else 0
+    val rootKnownTotal = if (rootItem.granted != null) 1 else 0
+    val grantedCount = normalGranted + rootGrantedCount
+    val knownTotal = normalTotal + rootKnownTotal
+
+    var expandNormalPerms by remember { mutableStateOf(false) }
+    var expandRootPerms by remember { mutableStateOf(false) }
+    var showAccControlDialog by remember { mutableStateOf(false) }
+    var showPermPicker by remember { mutableStateOf(false) }
+    var ruleBucket by remember { mutableStateOf("allow") } // "allow" | "ask" | "deny"
+    var showAddRule by remember { mutableStateOf(false) }
+    var showAddWorkspace by remember { mutableStateOf(false) }
+
+    val permLabels = mapOf(
+        "always-proceed" to "总是自动放行",
+        "request-review" to "写/命令需确认",
+        "proceed-in-sandbox" to "仅沙箱内放行",
+        "strict" to "严格（读写全问）"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GroupHeader("设备权限")
+                Text(
+                    text = "已授权 $grantedCount/$knownTotal",
+                    fontSize = 12.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.padding(end = 6.dp, bottom = 8.dp)
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                GroupedCard {
+                    CollapsiblePermissionCardHeader(
+                        icon = Icons.Rounded.VerifiedUser,
+                        title = "普通授权",
+                        subtitle = "通知、文件访问、无障碍检测与后台保活权限",
+                        grantedCount = normalGranted,
+                        totalCount = normalTotal,
+                        isChecking = false,
+                        expanded = expandNormalPerms,
+                        onToggle = { expandNormalPerms = !expandNormalPerms }
+                    )
+                    AnimatedVisibility(
+                        visible = expandNormalPerms,
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                    ) {
+                        Column {
+                            normalItems.forEach { item ->
+                                Hairline()
+                                DevicePermissionRow(
+                                    item = item,
+                                    onClick = {
+                                        if (item.id == DevicePermissionHelper.ID_ACCESSIBILITY) {
+                                            showAccControlDialog = true
+                                        } else {
+                                            DevicePermissionHelper.openPermissionSettings(
+                                                context = context,
+                                                id = item.id,
+                                                currentlyGranted = item.granted
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                GroupedCard {
+                    CollapsiblePermissionCardHeader(
+                        icon = Icons.Rounded.AdminPanelSettings,
+                        title = "ROOT 权限授权",
+                        subtitle = "后台虚拟屏、单图层透视截图与系统级终端控制",
+                        grantedCount = rootGrantedCount,
+                        totalCount = 1,
+                        isChecking = rootItem.granted == null,
+                        expanded = expandRootPerms,
+                        onToggle = { expandRootPerms = !expandRootPerms }
+                    )
+                    AnimatedVisibility(
+                        visible = expandRootPerms,
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                    ) {
+                        Column {
+                            Hairline()
+                            DevicePermissionRow(
+                                item = rootItem,
+                                onClick = {
+                                    DevicePermissionHelper.openPermissionSettings(
+                                        context = context,
+                                        id = rootItem.id,
+                                        currentlyGranted = rootItem.granted
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Column {
+            GroupHeader("核心控制")
+            GroupedCard {
+                SettingToggleRow(
+                    title = "本地对话免审批直通",
+                    subtitle = "开启 --dangerously-skip-permissions",
+                    checked = autoApprove,
+                    onCheckedChange = onAutoApproveChange
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "工具权限预设",
+                    valueText = permLabels[draft.toolPermission] ?: draft.toolPermission,
+                    onClick = { showPermPicker = true }
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = "允许访问工作区外文件",
+                    checked = draft.allowNonWorkspaceAccess,
+                    onCheckedChange = { onDraftChange(draft.copy(allowNonWorkspaceAccess = it)) }
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = "启用终端沙箱",
+                    subtitle = "安卓端建议保持关闭",
+                    checked = draft.enableTerminalSandbox,
+                    onCheckedChange = { onDraftChange(draft.copy(enableTerminalSandbox = it)) }
+                )
+            }
+        }
+
+        Column {
+            GroupHeader("细粒度权限规则")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                listOf(
+                    Triple("allow", "允许 (${draft.allowRules.size})", c.green),
+                    Triple("ask", "询问 (${draft.askRules.size})", c.amber),
+                    Triple("deny", "禁止 (${draft.denyRules.size})", c.red)
+                ).forEach { (id, label, dot) ->
+                    val active = ruleBucket == id
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (active) c.surfaceElevated else c.surface)
+                            .border(0.8.dp, if (active) c.borderStrong else c.border, RoundedCornerShape(999.dp))
+                            .clickable { ruleBucket = id }
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(99.dp)).background(dot))
+                        Text(label, fontSize = 12.sp, color = if (active) c.textPrimary else c.textSecondary)
+                    }
+                }
+            }
+
+            val currentRules = when (ruleBucket) {
+                "ask" -> draft.askRules
+                "deny" -> draft.denyRules
+                else -> draft.allowRules
+            }
+            GroupedCard {
+                if (currentRules.isEmpty()) {
+                    Text("暂无规则", fontSize = 13.sp, color = c.textMuted, modifier = Modifier.padding(14.dp))
+                } else {
+                    currentRules.forEachIndexed { idx, r ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(r, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = c.textPrimary, modifier = Modifier.weight(1f))
+                            IconButton(
+                                onClick = {
+                                    when (ruleBucket) {
+                                        "ask" -> onDraftChange(draft.copy(askRules = draft.askRules.filterIndexed { i, _ -> i != idx }))
+                                        "deny" -> onDraftChange(draft.copy(denyRules = draft.denyRules.filterIndexed { i, _ -> i != idx }))
+                                        else -> onDraftChange(draft.copy(allowRules = draft.allowRules.filterIndexed { i, _ -> i != idx }))
+                                    }
+                                },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                        Hairline()
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAddRule = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                    Text("添加规则", fontSize = 13.5.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+
+        Column {
+            GroupHeader("受信任工作区")
+            GroupedCard {
+                draft.trustedWorkspaces.forEachIndexed { idx, p ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(p, fontSize = 13.sp, fontFamily = FontFamily.Monospace, color = c.textPrimary, modifier = Modifier.weight(1f))
+                        IconButton(onClick = {
+                            onDraftChange(draft.copy(trustedWorkspaces = draft.trustedWorkspaces.filterIndexed { i, _ -> i != idx }))
+                        }, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                    Hairline()
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAddWorkspace = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                    Text("添加信任目录", fontSize = 13.5.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+
+    if (showPermPicker) {
+        OptionPickerDialog(
+            title = "工具权限预设",
+            options = listOf(
+                "always-proceed" to "总是自动放行",
+                "request-review" to "写/命令需确认",
+                "proceed-in-sandbox" to "仅沙箱内放行",
+                "strict" to "严格（读写全问）"
+            ),
+            selected = draft.toolPermission,
+            onSelect = { onDraftChange(draft.copy(toolPermission = it)) },
+            onDismiss = { showPermPicker = false }
+        )
+    }
+
+    if (showAddRule) {
+        val actions = listOf(
+            "command" to "执行命令",
+            "read_file" to "读取文件",
+            "write_file" to "写入文件",
+            "read_url" to "读取网页",
+            "execute_url" to "浏览器访问",
+            "mcp" to "MCP 工具"
+        )
+        var action by remember { mutableStateOf("command") }
+        var target by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddRule = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("添加权限规则", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        actions.forEach { (id, label) ->
+                            val sel = action == id
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) c.accent else c.surfaceSubtle)
+                                    .clickable { action = id }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(label, fontSize = 12.sp, color = if (sel) c.onAccent else c.textSecondary)
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = target,
+                        onValueChange = { target = it },
+                        label = { Text("匹配目标（支持 * 通配符）") },
+                        placeholder = { Text("例如 git status 或 /sdcard/*") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = target.isNotBlank(),
+                    onClick = {
+                        val rule = "$action(${target.trim()})"
+                        when (ruleBucket) {
+                            "ask" -> onDraftChange(draft.copy(askRules = draft.askRules + rule))
+                            "deny" -> onDraftChange(draft.copy(denyRules = draft.denyRules + rule))
+                            else -> onDraftChange(draft.copy(allowRules = draft.allowRules + rule))
+                        }
+                        showAddRule = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("添加") }
+            },
+            dismissButton = { TextButton(onClick = { showAddRule = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    if (showAddWorkspace) {
+        TextInputDialog(
+            title = "添加受信任工作区",
+            initial = "/sdcard",
+            label = "目录绝对路径",
+            onConfirm = { p ->
+                if (p.isNotBlank()) onDraftChange(draft.copy(trustedWorkspaces = (draft.trustedWorkspaces + p.trim()).distinct()))
+            },
+            onDismiss = { showAddWorkspace = false }
+        )
+    }
+
+    if (showAccControlDialog) {
+        val guardText = when {
+            !autoKeepAcc -> "已关闭自动守护（手动）"
+            rootGranted == true -> "ROOT 无障碍"
+            writeSecureGranted -> "ADB 无线调试无障碍"
+            else -> "普通手动（未配置防掉线）"
+        }
+        val guardColor = when {
+            !autoKeepAcc -> c.textSecondary
+            rootGranted == true || writeSecureGranted -> c.green
+            else -> c.amber
+        }
+        AlertDialog(
+            onDismissRequest = { showAccControlDialog = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("无障碍权限检测", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.surface)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("服务状态", fontSize = 13.sp, color = c.textMuted)
+                            Text(
+                                text = if (accEnabledNow) "已开启" else "未开启",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (accEnabledNow) c.green else c.amber
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("当前守护方式", fontSize = 13.sp, color = c.textMuted)
+                            Text(
+                                text = guardText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = guardColor
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("安全设置权限", fontSize = 13.sp, color = c.textMuted)
+                            Text(
+                                text = if (writeSecureGranted) "WRITE_SECURE_SETTINGS 已授权" else "未授权",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (writeSecureGranted) c.green else c.amber
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(c.surface)
+                            .clickable {
+                                val next = !autoKeepAcc
+                                autoKeepAcc = next
+                                prefs.autoKeepAccessibility = next
+                                if (next) {
+                                    scope.launch {
+                                        DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                        localRefreshTick++
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("掉线自动恢复", fontSize = 13.5.sp, color = c.textPrimary)
+                            Text("划掉后台重启后自动拉起无障碍", fontSize = 11.5.sp, color = c.textMuted)
+                        }
+                        Switch(
+                            checked = autoKeepAcc,
+                            onCheckedChange = { enabled ->
+                                autoKeepAcc = enabled
+                                prefs.autoKeepAccessibility = enabled
+                                if (enabled) {
+                                    scope.launch {
+                                        DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                        localRefreshTick++
+                                    }
+                                }
+                            },
+                            colors = agySwitchColors()
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("免 ROOT 无线调试 ADB 授权命令", fontSize = 12.sp, color = c.textMuted)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.codeBg)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 15.5.sp,
+                                color = c.textPrimary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GhostActionPill("复制命令") {
+                                copyTextToClipboard(context, DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD)
+                                Toast.makeText(context, "已复制 ADB 授权命令", Toast.LENGTH_SHORT).show()
+                            }
+                            GhostActionPill("无线调试设置") {
+                                DevicePermissionHelper.openDeveloperOptions(context)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(c.surface)
+                            .clickable {
+                                DevicePermissionHelper.openPermissionSettings(
+                                    context = context,
+                                    id = DevicePermissionHelper.ID_ACCESSIBILITY,
+                                    currentlyGranted = accEnabledNow
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("打开系统无障碍设置页", fontSize = 13.5.sp, color = c.textPrimary)
+                        Icon(
+                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = c.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (accEnabledNow) {
+                    Button(
+                        onClick = {
+                            autoKeepAcc = false
+                            prefs.autoKeepAccessibility = false
+                            scope.launch {
+                                val ok = DevicePermissionHelper.disableAccessibility(context)
+                                localRefreshTick++
+                                if (ok) {
+                                    Toast.makeText(context, "已关闭无障碍服务与自动恢复", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    DevicePermissionHelper.openPermissionSettings(
+                                        context = context,
+                                        id = DevicePermissionHelper.ID_ACCESSIBILITY,
+                                        currentlyGranted = true
+                                    )
+                                    Toast.makeText(context, "请在系统无障碍页手动关闭", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = c.red.copy(alpha = 0.14f),
+                            contentColor = c.red
+                        )
+                    ) { Text("关闭无障碍") }
+                } else {
+                    Button(
+                        onClick = {
+                            autoKeepAcc = true
+                            prefs.autoKeepAccessibility = true
+                            scope.launch {
+                                val ok = DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                localRefreshTick++
+                                if (ok) {
+                                    Toast.makeText(context, "已开启无障碍服务", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    DevicePermissionHelper.openPermissionSettings(
+                                        context = context,
+                                        id = DevicePermissionHelper.ID_ACCESSIBILITY,
+                                        currentlyGranted = false
+                                    )
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                    ) { Text("开启无障碍") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAccControlDialog = false }) { Text("关闭", color = c.textSecondary) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CollapsiblePermissionCardHeader(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    grantedCount: Int,
+    totalCount: Int,
+    isChecking: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val c = agyColors()
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = AgyMotion.AppleChevronSpring,
+        label = "permCardChevronRotation"
+    )
+    val allGranted = !isChecking && totalCount > 0 && grantedCount == totalCount
+    val badgeBg = when {
+        isChecking -> c.surface
+        allGranted -> c.green.copy(alpha = 0.14f)
+        else -> c.amber.copy(alpha = 0.14f)
+    }
+    val dotColor = when {
+        isChecking -> Color.Transparent
+        allGranted -> c.green
+        else -> c.amber
+    }
+    val badgeTextColor = when {
+        isChecking -> c.textSecondary
+        allGranted -> c.green
+        else -> c.amber
+    }
+    val badgeLabel = when {
+        isChecking -> "检测中"
+        else -> "已授权 $grantedCount/$totalCount"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(c.surface),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = c.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.textPrimary
+                )
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.padding(top = 1.dp)
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(badgeBg)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (!isChecking) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                }
+                Text(
+                    text = badgeLabel,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (!isChecking) FontWeight.Medium else FontWeight.Normal,
+                    color = badgeTextColor,
+                    maxLines = 1
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = c.textMuted,
+                modifier = Modifier.size(20.dp).rotate(chevronRotation)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DevicePermissionRow(
+    item: DevicePermissionItem,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(
+                text = item.title,
+                fontSize = 14.5.sp,
+                color = c.textPrimary
+            )
+            Text(
+                text = item.purpose,
+                fontSize = 12.sp,
+                lineHeight = 16.5.sp,
+                color = c.textMuted,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            val badgeBg = when (item.granted) {
+                true -> c.green.copy(alpha = 0.14f)
+                false -> c.amber.copy(alpha = 0.14f)
+                null -> c.surface
+            }
+            val dotColor = when (item.granted) {
+                true -> c.green
+                false -> c.amber
+                null -> Color.Transparent
+            }
+            val badgeTextColor = when (item.granted) {
+                true -> c.green
+                false -> c.amber
+                null -> c.textSecondary
+            }
+            val statusLabel = when (item.granted) {
+                true -> item.grantedLabel
+                false -> item.deniedLabel
+                null -> item.unknownLabel
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(badgeBg)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (item.granted != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                }
+                Text(
+                    text = statusLabel,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (item.granted != null) FontWeight.Medium else FontWeight.Normal,
+                    color = badgeTextColor,
+                    maxLines = 1
+                )
+            }
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = c.textMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+// --- Tab 2: 插件 ---
+
+@Composable
+private fun PluginsTab(
+    plugins: List<PluginItem>,
+    onRefresh: () -> Unit,
+    onToggle: (String, Boolean) -> Unit,
+    onInstall: (String) -> Unit,
+    onUninstall: (String) -> Unit,
+    onImport: (String) -> Unit,
+    onValidate: (String, (String) -> Unit) -> Unit
+) {
+    val c = agyColors()
+    var showInstall by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
+    var showValidate by remember { mutableStateOf(false) }
+    var validateResult by remember { mutableStateOf<String?>(null) }
+
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GhostActionPill("+ 安装") { showInstall = true }
+            GhostActionPill("导入") { showImport = true }
+            GhostActionPill("校验") { showValidate = true }
+            GhostActionPill("刷新") { onRefresh() }
+        }
+
+        if (plugins.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("当前未安装任何插件", fontSize = 13.5.sp, color = c.textMuted)
+            }
+        } else {
+            GroupedCard {
+                plugins.forEachIndexed { idx, p ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(p.name, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                if (p.version.isNotBlank()) {
+                                    Text("v${p.version}", fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                            if (p.description.isNotBlank()) {
+                                Text(p.description, fontSize = 12.sp, color = c.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Switch(checked = p.enabled, onCheckedChange = { onToggle(p.name, it) }, colors = agySwitchColors())
+                        IconButton(onClick = { onUninstall(p.name) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "卸载", tint = c.red, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    if (idx < plugins.lastIndex) Hairline()
+                }
+            }
+        }
+    }
+
+    if (showInstall) {
+        TextInputDialog(
+            title = "安装插件",
+            initial = "",
+            label = "插件目录或 plugin@marketplace",
+            placeholder = "/sdcard/my-plugin",
+            onConfirm = { if (it.isNotBlank()) onInstall(it) },
+            onDismiss = { showInstall = false }
+        )
+    }
+
+    if (showImport) {
+        OptionPickerDialog(
+            title = "从其他工具导入插件",
+            options = listOf("" to "自动检测", "gemini" to "Gemini CLI", "claude" to "Claude Code"),
+            selected = "",
+            onSelect = { onImport(it) },
+            onDismiss = { showImport = false }
+        )
+    }
+
+    if (showValidate) {
+        TextInputDialog(
+            title = "校验插件包",
+            initial = "",
+            label = "插件目录、zip 路径或 URL",
+            onConfirm = { if (it.isNotBlank()) onValidate(it) { res -> validateResult = res } },
+            onDismiss = { showValidate = false }
+        )
+    }
+
+    validateResult?.let { res ->
+        AlertDialog(
+            onDismissRequest = { validateResult = null },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("校验结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = { Text(res, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary) },
+            confirmButton = { TextButton(onClick = { validateResult = null }) { Text("关闭", color = c.textPrimary) } }
+        )
+    }
+}
+
+// --- Tab 3: MCP ---
+
+@Composable
+private fun McpTab(
+    servers: List<McpServerItem>,
+    onRefresh: () -> Unit,
+    onAdd: (name: String, type: String, target: String, args: String, envs: String, headers: String) -> Unit,
+    onToggle: (String, Boolean) -> Unit,
+    onRemove: (String) -> Unit
+) {
+    val c = agyColors()
+    var showAdd by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GhostActionPill("+ 添加 MCP 服务") { showAdd = true }
+            GhostActionPill("刷新") { onRefresh() }
+        }
+
+        if (servers.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("尚未配置任何 MCP 服务器", fontSize = 13.5.sp, color = c.textMuted)
+            }
+        } else {
+            GroupedCard {
+                servers.forEachIndexed { idx, s ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(s.name, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(c.surfaceSubtle)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(s.type, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
+                                }
+                            }
+                            Text(s.target, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Switch(checked = s.enabled, onCheckedChange = { onToggle(s.name, it) }, colors = agySwitchColors())
+                        IconButton(onClick = { onRemove(s.name) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = c.red, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    if (idx < servers.lastIndex) Hairline()
+                }
+            }
+        }
+    }
+
+    if (showAdd) {
+        var name by remember { mutableStateOf("") }
+        var type by remember { mutableStateOf("http") }
+        var target by remember { mutableStateOf("") }
+        var args by remember { mutableStateOf("") }
+        var envs by remember { mutableStateOf("") }
+        var headers by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showAdd = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("添加 MCP 服务器", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("http" to "HTTP 远程", "stdio" to "Stdio 本地").forEach { (id, label) ->
+                            val sel = type == id
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) c.accent else c.surfaceSubtle)
+                                    .clickable { type = id }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(label, fontSize = 12.sp, color = if (sel) c.onAccent else c.textSecondary)
+                            }
+                        }
+                    }
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("服务名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = target,
+                        onValueChange = { target = it },
+                        label = { Text(if (type == "http") "服务 URL" else "可执行命令") },
+                        placeholder = { Text(if (type == "http") "https://example.com/mcp" else "python3") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (type == "stdio") {
+                        OutlinedTextField(value = args, onValueChange = { args = it }, label = { Text("启动参数（空格分隔）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = envs, onValueChange = { envs = it }, label = { Text("环境变量（每行 KEY=VALUE）") }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        OutlinedTextField(value = headers, onValueChange = { headers = it }, label = { Text("请求头（每行 Key: Value）") }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = name.isNotBlank() && target.isNotBlank(),
+                    onClick = {
+                        onAdd(name, type, target, args, envs, headers)
+                        showAdd = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("添加") }
+            },
+            dismissButton = { TextButton(onClick = { showAdd = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+}
+
+// --- Tab 4: 技能与规则 ---
+
+@Composable
+private fun SkillsAndRulesTab(
+    globalRules: String,
+    hooksJson: String,
+    skills: List<SkillItem>,
+    agents: List<AgentOption>,
+    defaultAgent: String,
+    onSelectDefaultAgent: (String) -> Unit,
+    onFetchAgents: () -> Unit,
+    onSaveGlobalRules: (String) -> Unit,
+    onSaveHooksJson: (String) -> Unit,
+    onRefreshSkills: () -> Unit,
+    onToggleSkill: (String, Boolean) -> Unit,
+    onSaveSkill: (String, String, Boolean) -> Unit,
+    onDeleteSkill: (String, Boolean) -> Unit
+) {
+    val c = agyColors()
+    var showRulesEditor by remember { mutableStateOf(false) }
+    var showHooksEditor by remember { mutableStateOf(false) }
+    var showAgentPicker by remember { mutableStateOf(false) }
+    var editingSkill by remember { mutableStateOf<SkillItem?>(null) }
+    var creatingSkill by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Column {
+            GroupHeader("指令、钩子与角色")
+            GroupedCard {
+                SettingValueRow(
+                    title = "全局规则 (AGENTS.md)",
+                    subtitle = if (globalRules.isBlank()) "未配置" else "${globalRules.length} 字",
+                    onClick = { showRulesEditor = true }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "生命周期钩子 (hooks.json)",
+                    subtitle = if (hooksJson.trim() == "{}" || hooksJson.isBlank()) "未配置" else "已配置",
+                    onClick = { showHooksEditor = true }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "默认 Agent 角色",
+                    valueText = defaultAgent.ifBlank { "系统默认" },
+                    onClick = {
+                        onFetchAgents()
+                        showAgentPicker = true
+                    }
+                )
+            }
+        }
+
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GroupHeader("自定义技能 (${skills.size})")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GhostActionPill("+ 新建") { creatingSkill = true }
+                    GhostActionPill("刷新") { onRefreshSkills() }
+                }
+            }
+            GroupedCard {
+                if (skills.isEmpty()) {
+                    Text("暂无自定义技能", fontSize = 13.sp, color = c.textMuted, modifier = Modifier.padding(14.dp))
+                } else {
+                    skills.forEachIndexed { idx, sk ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { editingSkill = sk }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(sk.name, fontSize = 14.5.sp, color = c.textPrimary)
+                                if (sk.description.isNotBlank()) {
+                                    Text(sk.description, fontSize = 12.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            Switch(checked = sk.enabled, onCheckedChange = { onToggleSkill(sk.name, it) }, colors = agySwitchColors())
+                            IconButton(onClick = { onDeleteSkill(sk.name, sk.enabled) }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = c.red, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        if (idx < skills.lastIndex) Hairline()
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+
+    if (showAgentPicker) {
+        OptionPickerDialog(
+            title = "选择默认 Agent",
+            options = listOf("" to "系统默认") + agents.map { it.name to it.name },
+            selected = defaultAgent,
+            onSelect = onSelectDefaultAgent,
+            onDismiss = { showAgentPicker = false }
+        )
+    }
+
+    if (showRulesEditor) {
+        var text by remember(globalRules) { mutableStateOf(globalRules) }
+        AlertDialog(
+            onDismissRequest = { showRulesEditor = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("全局规则 (AGENTS.md)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = { Text("支持 Markdown 格式全局指令") },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 360.dp)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveGlobalRules(text)
+                        showRulesEditor = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { showRulesEditor = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    if (showHooksEditor) {
+        var text by remember(hooksJson) { mutableStateOf(hooksJson) }
+        AlertDialog(
+            onDismissRequest = { showHooksEditor = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("生命周期钩子 (hooks.json)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 320.dp)
+                    )
+                    TextButton(onClick = {
+                        text = "{\n  \"PreToolUse\": [],\n  \"PostToolUse\": [],\n  \"Stop\": []\n}"
+                    }) { Text("填入空白结构模板", color = c.textSecondary) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveHooksJson(text)
+                        showHooksEditor = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { showHooksEditor = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    editingSkill?.let { sk ->
+        var content by remember(sk) { mutableStateOf(sk.content) }
+        AlertDialog(
+            onDismissRequest = { editingSkill = null },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("编辑技能: ${sk.name}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = content,
+                    onValueChange = { content = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 360.dp)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveSkill(sk.name, content, sk.enabled)
+                        editingSkill = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { editingSkill = null }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    if (creatingSkill) {
+        var name by remember { mutableStateOf("") }
+        var content by remember { mutableStateOf("---\nname: my-skill\ndescription: 简要描述技能用途\n---\n\n在这里编写技能指令...\n") }
+        AlertDialog(
+            onDismissRequest = { creatingSkill = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("新建技能", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("技能英文目录名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("SKILL.md 内容") }, modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 280.dp))
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = name.isNotBlank(),
+                    onClick = {
+                        onSaveSkill(name, content, true)
+                        creatingSkill = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("创建") }
+            },
+            dismissButton = { TextButton(onClick = { creatingSkill = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+}
+
+// --- Tab 5: 账号与日志 ---
+
+@Composable
+private fun AccountAndLogsTab(
+    mode: ExecutionMode,
+    cliUpdate: CliUpdateState,
+    accountProfile: AccountProfile,
+    quotaSummary: QuotaSummary,
+    gcpProject: String,
+    gcpLocation: String,
+    logs: List<String>,
+    onRefreshAccountQuota: () -> Unit,
+    onOpenCliUpdate: () -> Unit,
+    onSyncRootToNormal: () -> Unit,
+    onSyncNormalToRoot: () -> Unit,
+    onLoginOAuth: (String) -> Unit,
+    onLogout: () -> Unit,
+    onSaveGcpConfig: (String, String) -> Unit,
+    onLoadChangelog: ((String) -> Unit) -> Unit,
+    onRestartEngine: () -> Unit,
+    onStopEngine: () -> Unit,
+    onEditRawJson: (isConfig: Boolean) -> Unit
+) {
+    val c = agyColors()
+    val context = LocalContext.current
+    var showGcpDialog by remember { mutableStateOf(false) }
+    var changelogText by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GroupHeader("当前账号与额度")
+                GhostActionPill(if (quotaSummary.isLoading) "刷新中..." else "刷新") {
+                    if (!quotaSummary.isLoading) onRefreshAccountQuota()
+                }
+            }
+            GroupedCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    com.antigravity.mobile.ui.components.AccountAvatar(profile = accountProfile, size = 44.dp)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = accountProfile.displayName.ifBlank { accountProfile.email.ifBlank { "未检测到已登录账号" } },
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (accountProfile.tierName.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accentContainer)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = accountProfile.tierName,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.onAccentContainer
+                                    )
+                                }
+                            }
+                        }
+                        if (accountProfile.email.isNotBlank()) {
+                            Text(
+                                text = accountProfile.email,
+                                fontSize = 12.sp,
+                                color = c.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                if (quotaSummary.groups.isNotEmpty()) {
+                    Hairline()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        quotaSummary.groups.forEach { grp ->
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = grp.displayName,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.accent
+                                )
+                                grp.fiveHour?.let { com.antigravity.mobile.ui.components.QuotaBucketRow(it) }
+                                grp.weekly?.let { com.antigravity.mobile.ui.components.QuotaBucketRow(it) }
+                                grp.extraBuckets.forEach { com.antigravity.mobile.ui.components.QuotaBucketRow(it) }
+                            }
+                        }
+                        quotaSummary.remainingCredits?.let { credits ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("AI Credits", fontSize = 12.sp, color = c.textMuted)
+                                Text(
+                                    text = "$credits",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = c.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Column {
+            GroupHeader("账号与认证 (${mode.label}模式)")
+            GroupedCard {
+                SettingValueRow(title = "个人 Google 账号登录", onClick = { onLoginOAuth("oauth-personal") })
+                Hairline()
+                SettingValueRow(title = "企业版账号登录", onClick = { onLoginOAuth("oauth-business") })
+                Hairline()
+                SettingValueRow(
+                    title = "Vertex AI (GCP) 配置与登录",
+                    valueText = gcpProject.ifBlank { "未配置" },
+                    onClick = { showGcpDialog = true }
+                )
+                Hairline()
+                SettingValueRow(title = "同步账号：Root → 普通", onClick = onSyncRootToNormal)
+                Hairline()
+                SettingValueRow(title = "同步账号：普通 → Root", onClick = onSyncNormalToRoot)
+                Hairline()
+                SettingValueRow(title = "退出当前账号登录", danger = true, onClick = onLogout)
+            }
+        }
+
+        Column {
+            GroupHeader("引擎与底层文件")
+            GroupedCard {
+                SettingValueRow(
+                    title = "CLI 内核更新",
+                    subtitle = if (cliUpdate.isHotUpdated) "当前使用应用内热更新内核" else "当前使用 APK 内置内核",
+                    valueText = if (cliUpdate.hasUpdate) "有新版本 v${cliUpdate.latestVersion}" else "v${cliUpdate.currentVersion}",
+                    onClick = onOpenCliUpdate
+                )
+                Hairline()
+                SettingValueRow(title = "重启 ACP 引擎", onClick = onRestartEngine)
+                Hairline()
+                SettingValueRow(title = "停止后台引擎", danger = true, onClick = onStopEngine)
+                Hairline()
+                SettingValueRow(title = "编辑 settings.json", onClick = { onEditRawJson(false) })
+                Hairline()
+                SettingValueRow(title = "编辑 config.json", onClick = { onEditRawJson(true) })
+                Hairline()
+                SettingValueRow(title = "查看内置 CLI 更新日志", onClick = { onLoadChangelog { changelogText = it } })
+            }
+        }
+
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GroupHeader("运行日志 (${logs.size})")
+                GhostActionPill("复制日志") { copyTextToClipboard(context, logs.joinToString("\n")) }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(240.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(c.codeBg)
+                    .padding(12.dp)
+            ) {
+                LazyColumn(reverseLayout = true) {
+                    items(logs.reversed()) { line ->
+                        Text(
+                            text = line,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = c.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+
+    if (showGcpDialog) {
+        var editProject by remember(gcpProject) { mutableStateOf(gcpProject) }
+        var editLocation by remember(gcpLocation) { mutableStateOf(gcpLocation) }
+        AlertDialog(
+            onDismissRequest = { showGcpDialog = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("Vertex AI (GCP) 配置", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = editProject, onValueChange = { editProject = it }, label = { Text("GOOGLE_CLOUD_PROJECT") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = editLocation, onValueChange = { editLocation = it }, label = { Text("GOOGLE_CLOUD_LOCATION") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveGcpConfig(editProject, editLocation)
+                        showGcpDialog = false
+                        onLoginOAuth("agent-platform")
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("保存并认证") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    onSaveGcpConfig(editProject, editLocation)
+                    showGcpDialog = false
+                }) { Text("仅保存", color = c.textSecondary) }
+            }
+        )
+    }
+
+    changelogText?.let { txt ->
+        AlertDialog(
+            onDismissRequest = { changelogText = null },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("CLI 更新日志", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Box(modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                    Text(txt, fontSize = 12.5.sp, lineHeight = 19.sp, color = c.textSecondary)
+                }
+            },
+            confirmButton = { TextButton(onClick = { changelogText = null }) { Text("关闭", color = c.textPrimary) } }
+        )
+    }
+}

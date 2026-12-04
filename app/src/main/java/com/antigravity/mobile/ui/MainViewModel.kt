@@ -1,0 +1,2423 @@
+package com.antigravity.mobile.ui
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.antigravity.mobile.core.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+import kotlin.math.roundToLong
+
+private val DEFAULT_SLASH_COMMANDS = listOf(
+    SlashCommand("clear", "清空当前画面并开启新对话"),
+    SlashCommand("compact", "压缩当前对话上下文"),
+    SlashCommand("diff", "查看当前工作区文件变更"),
+    SlashCommand("usage", "查看各模型当前配额与重置时间"),
+    SlashCommand("context", "查看当前上下文占用情况"),
+    SlashCommand("credits", "查看或使用 AI Credits 额度"),
+    SlashCommand("model", "查看当前模型详情")
+)
+
+data class MainUiState(
+    val mode: ExecutionMode = ExecutionMode.NORMAL,
+    val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
+    val statusText: String = "正在启动本地 ACP 引擎...",
+    val engineVersion: String = "",
+    val workspaceCwd: String = "/sdcard",
+    val additionalDirs: List<String> = emptyList(),
+    val sessions: List<SessionSummary> = emptyList(),
+    val groupSessionsByWorkspace: Boolean = true,
+    val currentSessionId: String? = null,
+    val currentSessionTitle: String = "新对话",
+    val messages: List<ChatMessage> = emptyList(),
+    val isLoadingSession: Boolean = false,
+    val sessionLoadedVersion: Int = 0,
+    val isStreaming: Boolean = false,
+    val configOptions: List<ConfigOption> = emptyList(),
+    val slashCommands: List<SlashCommand> = DEFAULT_SLASH_COMMANDS,
+    val attachedImages: List<AttachedImage> = emptyList(),
+    val attachedFiles: List<AttachedFile> = emptyList(),
+    val pendingPermission: PermissionRequest? = null,
+    val pendingElicitation: ElicitationRequest? = null,
+    val contextUsedTokens: Long = 0L,
+    val contextMaxTokens: Long = 0L,
+    val usageStats: TurnUsageStats = TurnUsageStats(),
+    val isSwitchingMode: Boolean = false,
+    val cliUpdate: CliUpdateState = CliUpdateState(),
+    val accountProfile: AccountProfile = AccountProfile(),
+    val quotaSummary: QuotaSummary = QuotaSummary(),
+    val authUrl: String? = null,
+    val bannerMessage: String? = null,
+    val autoApprove: Boolean = true,
+    val proxyUrl: String = "",
+    val apiKey: String = "",
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val useDynamicColor: Boolean = false,
+    val alwaysShowSuperIsland: Boolean = false,
+    val lightPalette: ModeColorPalette = ModeColorPalette(),
+    val darkPalette: ModeColorPalette = ModeColorPalette(),
+    val particleConfig: ParticleBackgroundConfig = ParticleBackgroundConfig(),
+    val gcpProject: String = "",
+    val gcpLocation: String = "global"
+)
+
+data class SettingsUiState(
+    val isLoading: Boolean = false,
+    val isSavingAndRestarting: Boolean = false,
+    val cliSettings: CliSettingsModel = CliSettingsModel(),
+    val availableModels: List<ModelOption> = emptyList(),
+    val availableAgents: List<AgentOption> = emptyList(),
+    val plugins: List<PluginItem> = emptyList(),
+    val mcpServers: List<McpServerItem> = emptyList(),
+    val skills: List<SkillItem> = emptyList(),
+    val globalRules: String = "",
+    val hooksJson: String = "{}",
+    val defaultAgent: String = "",
+    val feedbackMessage: String? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val prefs = AppPrefs(application)
+    private val client = AcpClient(application)
+    private val cliManager = AgyCliManager(application)
+    private val updater = AgyUpdater(application)
+    private val initialSpec = AgyBinaryResolver.resolve(application)
+    private val initialMode = prefs.executionMode
+
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            mode = initialMode,
+            workspaceCwd = prefs.workspaceCwd,
+            additionalDirs = prefs.additionalDirectories,
+            groupSessionsByWorkspace = prefs.groupSessionsByWorkspace,
+            accountProfile = prefs.loadCachedAccountProfile(initialMode),
+            quotaSummary = prefs.loadCachedQuotaSummary(initialMode),
+            autoApprove = prefs.autoApprovePermissions,
+            proxyUrl = prefs.proxyUrl,
+            apiKey = prefs.apiKey,
+            themeMode = prefs.themeMode,
+            useDynamicColor = prefs.useDynamicColor,
+            alwaysShowSuperIsland = prefs.alwaysShowSuperIsland,
+            lightPalette = prefs.lightPalette,
+            darkPalette = prefs.darkPalette,
+            particleConfig = prefs.particleConfig,
+            gcpProject = prefs.gcpProject,
+            gcpLocation = prefs.gcpLocation,
+            cliUpdate = CliUpdateState(
+                currentVersion = initialSpec.version,
+                isHotUpdated = initialSpec.isHotUpdated
+            )
+        )
+    )
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private val _settingsState = MutableStateFlow(
+        SettingsUiState(defaultAgent = prefs.defaultAgent)
+    )
+    val settingsState: StateFlow<SettingsUiState> = _settingsState.asStateFlow()
+
+    val logs: StateFlow<List<String>> = client.logs
+
+    private var activeAssistantId: String? = null
+    private var replayingHistory = false
+    private var replayBuffer: MutableList<ChatMessage> = mutableListOf()
+    private var openSessionJob: Job? = null
+    private var replayGeneration: Long = 0L
+    private var activeTurnToken: Long = 0L
+    private var rawSessions: List<SessionSummary> = emptyList()
+    private var connectJob: Job? = null
+    private var cachedManifest: CliUpdateManifest? = null
+    private var autoUpdateChecked = false
+    private var pendingModeIdAfterConnect: String? = null
+    private var turnStartMs: Long = 0L
+    private var turnFirstTokenMs: Long = 0L
+    private var turnLastChunkMs: Long = 0L
+    private var turnActiveGenMs: Long = 0L
+    private var turnMeasuredTokens: Double = 0.0
+    private var turnVisibleEstTokens: Double = 0.0
+    private var turnThoughtEstTokens: Double = 0.0
+    private var turnBurstIntervals: Int = 0
+    private var turnToolRunning: Boolean = false
+    private var turnHadToolCall: Boolean = false
+    private var lastLiveSpeedUpdateMs: Long = 0L
+    private var lastIslandUpdateMs: Long = 0L
+    private val pendingSteeringQueue = ArrayDeque<String>()
+    private var lastQuotaRefreshMs: Long = 0L
+    private var accountQuotaJob: Job? = null
+    private var changelogLoadedForVersion: String? = null
+    private var changelogJob: Job? = null
+
+    private fun mergeAccountProfile(
+        prev: AccountProfile,
+        fetched: AccountProfile,
+        tierOverride: String
+    ): AccountProfile {
+        val resolvedTier = tierOverride.ifBlank { fetched.tierName.ifBlank { prev.tierName } }
+        val emailFallback = fetched.email.substringBefore("@")
+        val sameEmail = fetched.email.isNotBlank() && fetched.email == prev.email
+        val resolvedName = if (sameEmail && fetched.displayName == emailFallback && prev.displayName.isNotBlank()) {
+            prev.displayName
+        } else {
+            fetched.displayName
+        }
+        val resolvedAvatarUrl = fetched.avatarUrl.ifBlank {
+            if (sameEmail) prev.avatarUrl else ""
+        }
+        val resolvedAvatarBytes = fetched.avatarBytes ?: if (sameEmail && prev.avatarBytes != null) {
+            prev.avatarBytes
+        } else {
+            null
+        }
+        return fetched.copy(
+            displayName = resolvedName,
+            avatarUrl = resolvedAvatarUrl,
+            avatarBytes = resolvedAvatarBytes,
+            tierName = resolvedTier
+        )
+    }
+
+    fun refreshAccountAndQuota(force: Boolean = false) {
+        val cur = _uiState.value
+        val now = System.currentTimeMillis()
+        if (!force &&
+            now - lastQuotaRefreshMs < 45_000L &&
+            cur.quotaSummary.groups.isNotEmpty() &&
+            cur.accountProfile.email.isNotBlank()
+        ) {
+            return
+        }
+        if (force) {
+            accountQuotaJob?.cancel()
+        } else if (accountQuotaJob?.isActive == true) {
+            return
+        }
+        accountQuotaJob = viewModelScope.launch {
+            val st = _uiState.value
+            val targetMode = st.mode
+            val proxyUrl = st.proxyUrl
+            val apiKey = st.apiKey
+            val cachedBefore = st.accountProfile
+
+            _uiState.update {
+                if (it.mode == targetMode) {
+                    it.copy(quotaSummary = it.quotaSummary.copy(isLoading = true, error = null))
+                } else {
+                    it
+                }
+            }
+
+            var quotaSucceeded = false
+            val profileJob = launch {
+                val profileRes = cliManager.fetchAccountProfile(
+                    mode = targetMode,
+                    proxyUrl = proxyUrl,
+                    tierName = client.accountTierName.ifBlank { cachedBefore.tierName },
+                    cachedAvatarUrl = cachedBefore.avatarUrl,
+                    cachedAvatarBytes = cachedBefore.avatarBytes
+                )
+                if (_uiState.value.mode != targetMode) return@launch
+                profileRes.onSuccess { fetched ->
+                    if (fetched.email.isBlank() && fetched.displayName.isBlank()) {
+                        prefs.clearAccountQuotaCache(targetMode)
+                        val emptyProfile = AccountProfile(tierName = client.accountTierName)
+                        _uiState.update {
+                            if (it.mode == targetMode) it.copy(accountProfile = emptyProfile) else it
+                        }
+                    } else {
+                        val merged = mergeAccountProfile(
+                            prev = _uiState.value.accountProfile,
+                            fetched = fetched,
+                            tierOverride = client.accountTierName
+                        )
+                        _uiState.update {
+                            if (it.mode == targetMode) it.copy(accountProfile = merged) else it
+                        }
+                        prefs.saveCachedAccountProfile(targetMode, merged)
+                    }
+                }
+            }
+
+            val quotaJob = launch {
+                val quotaRes = cliManager.fetchQuotaSummary(targetMode, proxyUrl, apiKey)
+                if (_uiState.value.mode != targetMode) return@launch
+                quotaRes.onSuccess { q ->
+                    quotaSucceeded = true
+                    lastQuotaRefreshMs = System.currentTimeMillis()
+                    val readyQuota = q.copy(isLoading = false, error = null)
+                    _uiState.update {
+                        if (it.mode == targetMode) it.copy(quotaSummary = readyQuota) else it
+                    }
+                    prefs.saveCachedQuotaSummary(targetMode, readyQuota)
+                }.onFailure { e ->
+                    _uiState.update {
+                        if (it.mode == targetMode) {
+                            it.copy(
+                                quotaSummary = it.quotaSummary.copy(
+                                    isLoading = false,
+                                    error = e.message ?: "获取额度失败"
+                                )
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                }
+            }
+
+            profileJob.join()
+            quotaJob.join()
+
+            val after = _uiState.value
+            if (after.mode == targetMode &&
+                quotaSucceeded &&
+                after.accountProfile.email.isNotBlank() &&
+                after.accountProfile.avatarBytes == null
+            ) {
+                val retryRes = cliManager.fetchAccountProfile(
+                    mode = targetMode,
+                    proxyUrl = proxyUrl,
+                    tierName = client.accountTierName.ifBlank { after.accountProfile.tierName },
+                    cachedAvatarUrl = after.accountProfile.avatarUrl,
+                    cachedAvatarBytes = after.accountProfile.avatarBytes
+                )
+                if (_uiState.value.mode == targetMode) {
+                    retryRes.onSuccess { fetched ->
+                        if (fetched.email.isNotBlank() || fetched.displayName.isNotBlank()) {
+                            val merged = mergeAccountProfile(
+                                prev = _uiState.value.accountProfile,
+                                fetched = fetched,
+                                tierOverride = client.accountTierName
+                            )
+                            _uiState.update {
+                                if (it.mode == targetMode) it.copy(accountProfile = merged) else it
+                            }
+                            prefs.saveCachedAccountProfile(targetMode, merged)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun estimateTokenCount(text: String): Double {
+        if (text.isEmpty()) return 0.0
+        var total = 0.0
+        for (ch in text) {
+            val code = ch.code
+            total += when {
+                code in 0x4E00..0x9FFF || code in 0x3400..0x4DBF ||
+                    code in 0x3000..0x303F || code in 0xFF00..0xFFEF -> 0.65
+                ch.isLetterOrDigit() || ch == ' ' -> 0.26
+                else -> 0.45
+            }
+        }
+        return total
+    }
+
+    private fun recordStreamChunk(text: String, isThought: Boolean = false) {
+        if (text.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (turnStartMs <= 0L) turnStartMs = now
+        if (turnFirstTokenMs <= 0L) turnFirstTokenMs = now
+        val chunkToks = estimateTokenCount(text)
+        if (isThought) {
+            turnThoughtEstTokens += chunkToks
+        } else {
+            turnVisibleEstTokens += chunkToks
+        }
+        if (!turnToolRunning && turnLastChunkMs > 0L) {
+            val gap = now - turnLastChunkMs
+            if (gap in 1L..2500L) {
+                turnActiveGenMs += gap
+                turnMeasuredTokens += chunkToks
+                turnBurstIntervals += 1
+            }
+        }
+        turnToolRunning = false
+        turnLastChunkMs = now
+        if (now - lastLiveSpeedUpdateMs >= 300L) {
+            lastLiveSpeedUpdateMs = now
+            val liveSpeed = if (turnActiveGenMs >= 150L && turnBurstIntervals >= 1 && turnMeasuredTokens > 0.0) {
+                (turnMeasuredTokens / (turnActiveGenMs / 1000.0)).coerceIn(0.1, 999.9)
+            } else {
+                0.0
+            }
+            val estVis = turnVisibleEstTokens.roundToLong().coerceAtLeast(if (turnVisibleEstTokens > 0.0) 1L else 0L)
+            val estThought = turnThoughtEstTokens.roundToLong()
+            val ttft = (turnFirstTokenMs - turnStartMs).coerceAtLeast(0L)
+            val dur = (now - turnStartMs).coerceAtLeast(1L)
+            _uiState.update { st ->
+                val prev = st.usageStats
+                st.copy(
+                    usageStats = prev.copy(
+                        lastInputTokens = 0L,
+                        lastCachedReadTokens = 0L,
+                        lastOutputTokens = estVis,
+                        lastThoughtTokens = estThought,
+                        lastTotalTokens = estVis + estThought,
+                        lastTokensPerSec = if (liveSpeed > 0.0) liveSpeed else prev.lastTokensPerSec,
+                        lastTtftMs = ttft,
+                        lastDurationMs = dur,
+                        speedIsEstimated = true
+                    )
+                )
+            }
+        }
+    }
+
+    init {
+        AgyEngineService.onUserStopRequested = {
+            viewModelScope.launch { stopEngine() }
+        }
+        AgyEngineService.onTaskCancelRequested = {
+            viewModelScope.launch { cancelGeneration() }
+        }
+        AgyEngineService.onFollowUpPromptRequested = { txt ->
+            viewModelScope.launch { sendSteeringMessage(txt) }
+        }
+        AgyEngineService.onAttachImageUriRequested = { uri -> attachImageUri(uri) }
+        AgyEngineService.onAttachFileUriRequested = { uri -> attachFileUri(uri) }
+        AgyEngineService.onRemoveAttachedImageRequested = { idx -> removeAttachedImage(idx) }
+        AgyEngineService.onRemoveAttachedFileRequested = { idx -> removeAttachedFile(idx) }
+        viewModelScope.launch {
+            _uiState.collect { st ->
+                LiveTaskStateHolder.syncConversation(
+                    messages = st.messages,
+                    isStreaming = st.isStreaming,
+                    attachedImages = st.attachedImages,
+                    attachedFiles = st.attachedFiles
+                )
+            }
+        }
+        observeEvents()
+        refreshAccountAndQuota(force = true)
+        connectAndReady()
+    }
+
+    private fun observeEvents() {
+        viewModelScope.launch {
+            client.events.collect { ev ->
+                when (ev) {
+                    is AcpEvent.UserChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
+                            appendReplayedUserText(ev.text)
+                        }
+                    }
+                    is AcpEvent.UserImageChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
+                            appendReplayedUserImage(ev.bytes)
+                        }
+                    }
+                    is AcpEvent.AgentTextChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            if (!replayingHistory && _uiState.value.isStreaming) {
+                                recordStreamChunk(ev.text, isThought = false)
+                                LiveTaskStateHolder.updatePhase("回复中", "正在生成回复…", 80)
+                                val now = System.currentTimeMillis()
+                                if (now - lastIslandUpdateMs >= 800L) {
+                                    lastIslandUpdateMs = now
+                                    AgyEngineService.updateLiveTask(
+                                        context = getApplication(),
+                                        shortStatus = "回复中",
+                                        title = "Antigravity",
+                                        detail = "正在生成回复…",
+                                        progress = 80,
+                                        isRunning = true
+                                    )
+                                }
+                            }
+                            appendAssistantText(ev.text)
+                        }
+                    }
+                    is AcpEvent.AgentThoughtChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            if (!replayingHistory && _uiState.value.isStreaming) {
+                                recordStreamChunk(ev.text, isThought = true)
+                                LiveTaskStateHolder.appendThought(ev.text)
+                                val now = System.currentTimeMillis()
+                                if (now - lastIslandUpdateMs >= 800L) {
+                                    lastIslandUpdateMs = now
+                                    AgyEngineService.updateLiveTask(
+                                        context = getApplication(),
+                                        shortStatus = "思考中",
+                                        title = "Antigravity",
+                                        detail = "正在深度思考…",
+                                        progress = 30,
+                                        isRunning = true
+                                    )
+                                }
+                            }
+                            appendAssistantThought(ev.text)
+                        }
+                    }
+                    is AcpEvent.ToolCallEvent -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            if (!replayingHistory && _uiState.value.isStreaming) {
+                                val now = System.currentTimeMillis()
+                                if (turnFirstTokenMs <= 0L && turnStartMs > 0L) turnFirstTokenMs = now
+                                turnHadToolCall = true
+                                turnToolRunning = true
+                                lastIslandUpdateMs = now
+                                LiveTaskStateHolder.upsertTool(
+                                    id = ev.block.toolCallId,
+                                    title = ev.block.title,
+                                    kind = ev.block.kind,
+                                    input = ev.block.input,
+                                    status = ev.block.status
+                                )
+                                val friendly = LiveTaskStateHolder.formatFriendlyToolLabel(
+                                    ev.block.title, ev.block.kind, ev.block.input
+                                )
+                                AgyEngineService.updateLiveTask(
+                                    context = getApplication(),
+                                    shortStatus = "执行中",
+                                    title = "Antigravity",
+                                    detail = friendly,
+                                    progress = 55,
+                                    isRunning = true
+                                )
+                            }
+                            upsertToolCall(ev.block)
+                        }
+                    }
+                    is AcpEvent.PlanEvent -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            upsertPlan(ev.items)
+                        }
+                    }
+                    is AcpEvent.CommandsUpdated -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            val merged = (ev.commands + DEFAULT_SLASH_COMMANDS)
+                                .filterNot { it.name.equals("rewind", ignoreCase = true) }
+                                .distinctBy { it.name }
+                            _uiState.update { it.copy(slashCommands = merged) }
+                        }
+                    }
+                    is AcpEvent.ConfigOptionsUpdated -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            _uiState.update { it.copy(configOptions = ev.options) }
+                        }
+                    }
+                    is AcpEvent.ModeUpdated -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            _uiState.update { st ->
+                                val updatedOpts = st.configOptions.map { o ->
+                                    if (o.id == "mode") o.copy(currentValue = ev.modeId) else o
+                                }
+                                st.copy(configOptions = updatedOpts)
+                            }
+                        }
+                    }
+                    is AcpEvent.SessionInfoUpdated -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId && ev.title != null) {
+                            _uiState.update { it.copy(currentSessionTitle = ev.title) }
+                        }
+                    }
+                    is AcpEvent.PermissionRequested -> {
+                        _uiState.update { it.copy(pendingPermission = ev.request) }
+                    }
+                    is AcpEvent.ElicitationRequested -> {
+                        _uiState.update { it.copy(pendingElicitation = ev.request) }
+                    }
+                    is AcpEvent.UsageUpdated -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            _uiState.update {
+                                it.copy(
+                                    contextUsedTokens = ev.usedTokens,
+                                    contextMaxTokens = if (ev.maxTokens > 0L) ev.maxTokens else it.contextMaxTokens
+                                )
+                            }
+                        }
+                    }
+                    is AcpEvent.AuthUrlDetected -> {
+                        val prev = _uiState.value.authUrl
+                        _uiState.update { it.copy(authUrl = ev.url) }
+                        if (ev.url != prev) {
+                            openExternalUrl(ev.url)
+                        }
+                    }
+                    is AcpEvent.ProcessExited -> {
+                        activeAssistantId = null
+                        LiveTaskStateHolder.clear()
+                        AgyEngineService.dismissLiveTask(getApplication())
+                        _uiState.update {
+                            it.copy(
+                                connectionState = ConnectionState.ERROR,
+                                isStreaming = false,
+                                statusText = "引擎已退出 (code=${ev.exitCode})",
+                                bannerMessage = ev.message.ifBlank { "ACP 引擎意外退出，请检查日志或重试" }
+                            )
+                        }
+                    }
+                    is AcpEvent.SyncBarrier -> {
+                        ev.done.complete(Unit)
+                    }
+                }
+            }
+        }
+    }
+
+    fun connectAndReady(force: Boolean = false) {
+        if (force) {
+            connectJob?.cancel()
+        } else if (connectJob?.isActive == true) {
+            return
+        }
+        connectJob = viewModelScope.launch {
+            try {
+                val st = _uiState.value
+                _uiState.update {
+                    it.copy(
+                        connectionState = ConnectionState.CONNECTING,
+                        statusText = "正在启动 ${st.mode.label} 模式本地引擎...",
+                        bannerMessage = null,
+                        authUrl = null
+                    )
+                }
+                AgyEngineService.startOrUpdate(getApplication(), "${st.mode.label}模式 · 连接本地 ACP...")
+
+                val savedCliDeferred = async { cliManager.loadCliSettings(st.mode).getOrNull() }
+                val startRes = client.start(
+                    mode = st.mode,
+                    autoApprove = st.autoApprove,
+                    proxyUrl = st.proxyUrl,
+                    apiKey = st.apiKey,
+                    agentName = prefs.defaultAgent,
+                    additionalDirs = st.additionalDirs,
+                    gcpProject = st.gcpProject,
+                    gcpLocation = st.gcpLocation,
+                    enableSandbox = prefs.enableTerminalSandbox
+                )
+                if (startRes.isFailure) {
+                    savedCliDeferred.cancel()
+                    val rawMsg = startRes.exceptionOrNull()?.message ?: "启动失败"
+                    val friendly = if (rawMsg.contains("Timed out", ignoreCase = true)) {
+                        "连接 Google 服务超时，请先开启 VPN 或在设置中配置 HTTP 代理后再点「重连」"
+                    } else if (st.mode == ExecutionMode.ROOT) {
+                        "Root 模式启动失败，请确认已在 KernelSU 中授权 Antigravity：$rawMsg"
+                    } else rawMsg
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.ERROR,
+                            statusText = "启动失败",
+                            bannerMessage = friendly
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update { it.copy(engineVersion = client.agentVersion) }
+                AgyEngineService.startOrUpdate(
+                    getApplication(),
+                    "${st.mode.label}模式运行中 · v${client.agentVersion}"
+                )
+
+                val newRes = client.newSession(st.workspaceCwd, st.additionalDirs)
+                if (newRes.isSuccess) {
+                    val cachedCfg = savedCliDeferred.await()
+                    if (cachedCfg != null && cachedCfg.enableTerminalSandbox != prefs.enableTerminalSandbox) {
+                        prefs.enableTerminalSandbox = cachedCfg.enableTerminalSandbox
+                    }
+                    val (sid, opts) = newRes.getOrThrow()
+                    val pendingMode = pendingModeIdAfterConnect
+                    pendingModeIdAfterConnect = null
+                    val appliedOpts = applyConfiguredSessionDefaults(
+                        sid,
+                        opts,
+                        explicitModeOverride = pendingMode,
+                        preloadedCfg = cachedCfg
+                    )
+                    val specNow = AgyBinaryResolver.resolve(getApplication())
+                    val liveTier = client.accountTierName
+                    _uiState.update {
+                        val patchedProfile = if (liveTier.isNotBlank() && liveTier != it.accountProfile.tierName) {
+                            it.accountProfile.copy(tierName = liveTier)
+                        } else {
+                            it.accountProfile
+                        }
+                        if (patchedProfile !== it.accountProfile &&
+                            (patchedProfile.email.isNotBlank() || patchedProfile.displayName.isNotBlank())
+                        ) {
+                            prefs.saveCachedAccountProfile(st.mode, patchedProfile)
+                        }
+                        it.copy(
+                            connectionState = ConnectionState.READY,
+                            accountProfile = patchedProfile,
+                            currentSessionId = sid,
+                            currentSessionTitle = "新对话",
+                            messages = emptyList(),
+                            configOptions = appliedOpts,
+                            contextUsedTokens = 0L,
+                            contextMaxTokens = 0L,
+                            usageStats = TurnUsageStats(),
+                            pendingElicitation = null,
+                            cliUpdate = it.cliUpdate.copy(
+                                currentVersion = client.agentVersion.ifBlank { specNow.version },
+                                isHotUpdated = specNow.isHotUpdated
+                            ),
+                            statusText = "${st.mode.label} · 就绪",
+                            bannerMessage = null
+                        )
+                    }
+                    refreshSessions()
+                    if (!autoUpdateChecked) {
+                        autoUpdateChecked = true
+                        checkCliUpdate(silent = true)
+                    }
+                    refreshAccountAndQuota(force = false)
+                } else {
+                    savedCliDeferred.cancel()
+                    val err = newRes.exceptionOrNull()
+                    if (err is AcpRpcException && err.code == -32000) {
+                        _uiState.update {
+                            it.copy(
+                                connectionState = ConnectionState.AUTH_REQUIRED,
+                                statusText = "需要登录 Google 账号",
+                                bannerMessage = if (st.mode == ExecutionMode.NORMAL) {
+                                    "普通模式尚未登录：可点击「从 Root 同步账号」一键导入，或点「Google 登录」"
+                                } else {
+                                    "Root 环境凭据失效或未连通网络（请检查 VPN/代理设置）"
+                                }
+                            )
+                        }
+                    } else {
+                        val rawErr = err?.message ?: "未知错误"
+                        val friendlyErr = if (rawErr.contains("Timed out", ignoreCase = true)) {
+                            "连接 Google 服务超时，请先开启 VPN 或在设置中配置 HTTP 代理后再点「重连」"
+                        } else {
+                            rawErr
+                        }
+                        _uiState.update {
+                            it.copy(
+                                connectionState = ConnectionState.ERROR,
+                                statusText = if (rawErr.contains("Timed out", ignoreCase = true)) "连接超时" else "建会话失败",
+                                bannerMessage = friendlyErr
+                            )
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isSwitchingMode = false) }
+            }
+        }
+    }
+
+    fun switchMode(target: ExecutionMode) {
+        val st = _uiState.value
+        if (st.isSwitchingMode || st.connectionState == ConnectionState.CONNECTING || connectJob?.isActive == true) return
+        if (target == st.mode && st.connectionState == ConnectionState.READY) return
+        prefs.executionMode = target
+        val suggestedCwd = if (target == ExecutionMode.ROOT && st.workspaceCwd.startsWith(getApplication<Application>().filesDir.absolutePath)) {
+            "/data/adb/agy-root"
+        } else {
+            st.workspaceCwd
+        }
+        prefs.workspaceCwd = suggestedCwd
+        lastQuotaRefreshMs = 0L
+        accountQuotaJob?.cancel()
+        val cachedProfile = prefs.loadCachedAccountProfile(target)
+        val cachedQuota = prefs.loadCachedQuotaSummary(target)
+        _uiState.update {
+            it.copy(
+                mode = target,
+                isSwitchingMode = true,
+                accountProfile = cachedProfile,
+                quotaSummary = cachedQuota,
+                connectionState = ConnectionState.CONNECTING,
+                workspaceCwd = suggestedCwd,
+                currentSessionId = null,
+                messages = emptyList()
+            )
+        }
+        refreshAccountAndQuota(force = true)
+        connectAndReady()
+    }
+
+    fun updateWorkspaceAndDirs(cwd: String, additionalDirs: List<String>) {
+        val clean = cwd.trim().ifEmpty { "/sdcard" }
+        val cleanDirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() && it != clean }.distinct()
+        val dirsChanged = cleanDirs != _uiState.value.additionalDirs
+        prefs.workspaceCwd = clean
+        prefs.additionalDirectories = cleanDirs
+        _uiState.update { it.copy(workspaceCwd = clean, additionalDirs = cleanDirs) }
+        if (dirsChanged) {
+            connectAndReady()
+        } else {
+            newConversation()
+        }
+    }
+
+    private fun persistSessionConfig(sessionId: String, options: List<ConfigOption>) {
+        val map = options
+            .filter { it.id != "mode" && it.category != "mode" && it.currentValue.isNotBlank() }
+            .associate { it.id to it.currentValue }
+        if (map.isNotEmpty()) {
+            prefs.saveSessionConfig(sessionId, map)
+        }
+    }
+
+    private suspend fun applyModelAndEffort(
+        sid: String,
+        initialOpts: List<ConfigOption>,
+        rawModel: String
+    ): List<ConfigOption> {
+        val trimmed = rawModel.trim()
+        if (trimmed.isEmpty()) return initialOpts
+        var currentOpts = initialOpts
+
+        suspend fun applyOption(optId: String, targetVal: String) {
+            client.setConfigOption(sid, optId, targetVal).onSuccess { updated ->
+                currentOpts = if (updated.isNotEmpty()) {
+                    updated
+                } else {
+                    currentOpts.map { if (it.id == optId) it.copy(currentValue = targetVal) else it }
+                }
+            }
+        }
+
+        val idEffortRegex = Regex("^(.*)-(low|medium|high|xhigh|extra)$", RegexOption.IGNORE_CASE)
+        val labelEffortRegex = Regex("^(.*)\\s*\\((low|medium|high|xhigh|extra)\\)$", RegexOption.IGNORE_CASE)
+        val idMatch = idEffortRegex.matchEntire(trimmed)
+        val labelMatch = if (idMatch == null) labelEffortRegex.matchEntire(trimmed) else null
+        val baseModel = (idMatch?.groupValues?.get(1) ?: labelMatch?.groupValues?.get(1) ?: trimmed).trim()
+        val rawEffort = (idMatch?.groupValues?.get(2) ?: labelMatch?.groupValues?.get(2))?.lowercase()
+        val normalizedEffort = if (rawEffort == "extra") "xhigh" else rawEffort
+
+        val modelOpt = currentOpts.firstOrNull {
+            it.category == "model" || it.id.contains("model", ignoreCase = true)
+        }
+        if (modelOpt != null) {
+            val matchedChoice = modelOpt.choices.firstOrNull { it.value.equals(trimmed, ignoreCase = true) }
+                ?: modelOpt.choices.firstOrNull { it.name.equals(trimmed, ignoreCase = true) }
+                ?: modelOpt.choices.firstOrNull { it.value.equals(baseModel, ignoreCase = true) }
+                ?: modelOpt.choices.firstOrNull { it.name.equals(baseModel, ignoreCase = true) }
+            if (matchedChoice != null && matchedChoice.value != modelOpt.currentValue) {
+                applyOption(modelOpt.id, matchedChoice.value)
+            }
+        }
+
+        if (normalizedEffort != null) {
+            val thoughtOpt = currentOpts.firstOrNull {
+                it.id.contains("thought", ignoreCase = true) ||
+                    it.id.contains("thinking", ignoreCase = true) ||
+                    it.id.contains("reasoning", ignoreCase = true) ||
+                    it.id.contains("effort", ignoreCase = true) ||
+                    it.category.contains("thought", ignoreCase = true) ||
+                    it.category.contains("thinking", ignoreCase = true) ||
+                    it.category.contains("reasoning", ignoreCase = true) ||
+                    it.category.contains("effort", ignoreCase = true)
+            }
+            if (thoughtOpt != null) {
+                val matchedEffort = thoughtOpt.choices.firstOrNull { ef ->
+                    ef.value.equals(normalizedEffort, ignoreCase = true) ||
+                        ef.name.equals(normalizedEffort, ignoreCase = true) ||
+                        (normalizedEffort == "xhigh" &&
+                            (ef.value.equals("extra", ignoreCase = true) || ef.name.equals("extra", ignoreCase = true)))
+                }
+                if (matchedEffort != null && matchedEffort.value != thoughtOpt.currentValue) {
+                    applyOption(thoughtOpt.id, matchedEffort.value)
+                }
+            }
+        }
+
+        return currentOpts
+    }
+
+    private suspend fun restoreSessionConfig(
+        sid: String,
+        initialOpts: List<ConfigOption>,
+        fallbackLastModel: String?
+    ): List<ConfigOption> {
+        var currentOpts = initialOpts
+        val saved = prefs.getSessionConfig(sid)
+
+        suspend fun applyOptionIfNeeded(opt: ConfigOption, targetVal: String) {
+            if (targetVal.isBlank() || targetVal == opt.currentValue) return
+            if (opt.choices.none { it.value == targetVal }) return
+            client.setConfigOption(sid, opt.id, targetVal).onSuccess { updated ->
+                currentOpts = if (updated.isNotEmpty()) {
+                    updated
+                } else {
+                    currentOpts.map { if (it.id == opt.id) it.copy(currentValue = targetVal) else it }
+                }
+            }
+        }
+
+        if (saved.isNotEmpty()) {
+            val modelOpt = currentOpts.firstOrNull {
+                it.category == "model" || it.id.contains("model", ignoreCase = true)
+            }
+            if (modelOpt != null) {
+                saved[modelOpt.id]?.let { applyOptionIfNeeded(modelOpt, it) }
+            }
+            val otherIds = currentOpts
+                .filter { it.id != "mode" && it.category != "mode" && it.id != modelOpt?.id }
+                .map { it.id }
+            for (optId in otherIds) {
+                val targetVal = saved[optId] ?: continue
+                val liveOpt = currentOpts.firstOrNull { it.id == optId } ?: continue
+                applyOptionIfNeeded(liveOpt, targetVal)
+            }
+        } else if (!fallbackLastModel.isNullOrBlank()) {
+            currentOpts = applyModelAndEffort(sid, currentOpts, fallbackLastModel)
+        }
+
+        return currentOpts
+    }
+
+    private suspend fun applyConfiguredSessionDefaults(
+        sid: String,
+        initialOpts: List<ConfigOption>,
+        explicitModeOverride: String? = null,
+        preloadedCfg: CliSettingsModel? = null
+    ): List<ConfigOption> {
+        val cfg = preloadedCfg ?: cliManager.loadCliSettings(_uiState.value.mode).getOrNull()
+        var currentOpts = initialOpts
+
+        suspend fun applyOption(optId: String, targetVal: String) {
+            client.setConfigOption(sid, optId, targetVal).onSuccess { updated ->
+                currentOpts = if (updated.isNotEmpty()) {
+                    updated
+                } else {
+                    currentOpts.map { if (it.id == optId) it.copy(currentValue = targetVal) else it }
+                }
+            }
+        }
+
+        // 1. Apply configured default model (+ optional effort suffix like -high / (High))
+        val rawModel = cfg?.model?.trim().orEmpty()
+        if (rawModel.isNotEmpty()) {
+            currentOpts = applyModelAndEffort(sid, currentOpts, rawModel)
+        }
+
+        // 2. Apply mode override or configured agentMode (skip "auto", which is terminal-only)
+        val rawMode = (explicitModeOverride ?: cfg?.agentMode)?.trim()?.lowercase().orEmpty()
+        if (rawMode.isNotEmpty() && rawMode != "auto") {
+            val modeOpt = currentOpts.firstOrNull { it.id == "mode" || it.category == "mode" }
+            if (modeOpt != null) {
+                val matchedMode = when {
+                    rawMode.contains("plan") -> modeOpt.choices.firstOrNull {
+                        it.value.contains("plan", ignoreCase = true) || it.name.contains("plan", ignoreCase = true)
+                    }
+                    rawMode.contains("accept") -> modeOpt.choices.firstOrNull {
+                        it.value.contains("accept", ignoreCase = true) || it.name.contains("accept", ignoreCase = true)
+                    }
+                    else -> modeOpt.choices.firstOrNull {
+                        it.value.contains("default", ignoreCase = true) || it.name.contains("default", ignoreCase = true)
+                    }
+                }
+                if (matchedMode != null && matchedMode.value != modeOpt.currentValue) {
+                    applyOption(modeOpt.id, matchedMode.value)
+                }
+            }
+        }
+
+        return currentOpts
+    }
+
+    fun newConversation() {
+        openSessionJob?.cancel()
+        ++replayGeneration
+        replayingHistory = false
+        replayBuffer.clear()
+        viewModelScope.launch {
+            if (_uiState.value.connectionState != ConnectionState.READY) {
+                connectAndReady()
+                return@launch
+            }
+            ++activeTurnToken
+            activeAssistantId = null
+            pendingSteeringQueue.clear()
+            _uiState.update {
+                it.copy(
+                    statusText = "正在新建对话...",
+                    messages = emptyList(),
+                    isLoadingSession = false,
+                    isStreaming = false,
+                    contextUsedTokens = 0L,
+                    contextMaxTokens = 0L,
+                    usageStats = TurnUsageStats(),
+                    pendingElicitation = null
+                )
+            }
+            val res = client.newSession(_uiState.value.workspaceCwd, _uiState.value.additionalDirs)
+            if (res.isSuccess) {
+                val (sid, opts) = res.getOrThrow()
+                val appliedOpts = applyConfiguredSessionDefaults(sid, opts)
+                _uiState.update {
+                    it.copy(
+                        currentSessionId = sid,
+                        currentSessionTitle = "新对话",
+                        configOptions = appliedOpts,
+                        statusText = "${it.mode.label} · 就绪"
+                    )
+                }
+                refreshSessions()
+            } else {
+                val e = res.exceptionOrNull()
+                _uiState.update { it.copy(bannerMessage = "新建对话失败: ${e?.message}") }
+            }
+        }
+    }
+
+    private fun applySessionMetadata(raw: List<SessionSummary>): List<SessionSummary> {
+        val deleted = prefs.deletedSessionIds
+        val pinned = prefs.pinnedSessionIds
+        val customTitles = prefs.sessionCustomTitles
+        return raw
+            .distinctBy { it.sessionId }
+            .filterNot { it.sessionId in deleted }
+            .map { s ->
+                val customTitle = customTitles[s.sessionId]?.takeIf { it.isNotBlank() }
+                s.copy(
+                    title = customTitle ?: s.title,
+                    isPinned = s.sessionId in pinned
+                )
+            }
+            .sortedByDescending { it.isPinned }
+    }
+
+    fun toggleGroupSessionsByWorkspace() {
+        val next = !_uiState.value.groupSessionsByWorkspace
+        prefs.groupSessionsByWorkspace = next
+        _uiState.update { it.copy(groupSessionsByWorkspace = next) }
+    }
+
+    fun togglePinSession(sessionId: String) {
+        val nextPinned = prefs.pinnedSessionIds.toMutableSet()
+        if (!nextPinned.add(sessionId)) {
+            nextPinned.remove(sessionId)
+        }
+        prefs.pinnedSessionIds = nextPinned
+        _uiState.update { it.copy(sessions = applySessionMetadata(rawSessions)) }
+    }
+
+    fun renameSession(sessionId: String, newTitle: String) {
+        val clean = newTitle.trim()
+        val map = prefs.sessionCustomTitles.toMutableMap()
+        if (clean.isEmpty()) {
+            map.remove(sessionId)
+        } else {
+            map[sessionId] = clean
+        }
+        prefs.sessionCustomTitles = map
+        _uiState.update { st ->
+            val updatedList = applySessionMetadata(rawSessions)
+            val resolvedTitle = updatedList.firstOrNull { it.sessionId == sessionId }?.title ?: clean.ifEmpty { st.currentSessionTitle }
+            st.copy(
+                sessions = updatedList,
+                currentSessionTitle = if (st.currentSessionId == sessionId) resolvedTitle else st.currentSessionTitle
+            )
+        }
+    }
+
+    fun deleteSession(sessionId: String) {
+        val nextDeleted = prefs.deletedSessionIds.toMutableSet().apply { add(sessionId) }
+        prefs.deletedSessionIds = nextDeleted
+        val nextPinned = prefs.pinnedSessionIds.toMutableSet().apply { remove(sessionId) }
+        prefs.pinnedSessionIds = nextPinned
+        val nextTitles = prefs.sessionCustomTitles.toMutableMap().apply { remove(sessionId) }
+        prefs.sessionCustomTitles = nextTitles
+        prefs.removeSessionConfig(sessionId)
+        prefs.removeSessionUsageStats(sessionId)
+
+        rawSessions = rawSessions.filterNot { it.sessionId == sessionId }
+        val wasCurrent = _uiState.value.currentSessionId == sessionId
+        _uiState.update { it.copy(sessions = applySessionMetadata(rawSessions)) }
+
+        viewModelScope.launch {
+            runCatching { client.closeSession(sessionId) }
+            client.deleteSessionFiles(_uiState.value.mode, sessionId)
+            if (wasCurrent) {
+                newConversation()
+            }
+        }
+    }
+
+    fun closeSession(sessionId: String) {
+        deleteSession(sessionId)
+    }
+
+    fun refreshSessions() {
+        viewModelScope.launch {
+            client.listSessions().onSuccess { list ->
+                rawSessions = list
+                _uiState.update { it.copy(sessions = applySessionMetadata(list)) }
+            }
+        }
+    }
+
+    fun openSession(session: SessionSummary) {
+        openSessionJob?.cancel()
+        openSessionJob = viewModelScope.launch {
+            val gen = ++replayGeneration
+            ++activeTurnToken
+            activeAssistantId = null
+            pendingSteeringQueue.clear()
+            replayBuffer = mutableListOf()
+            replayingHistory = true
+            _uiState.update {
+                it.copy(
+                    currentSessionId = session.sessionId,
+                    currentSessionTitle = session.title,
+                    workspaceCwd = session.cwd.ifEmpty { it.workspaceCwd },
+                    messages = emptyList(),
+                    isLoadingSession = true,
+                    isStreaming = false,
+                    contextUsedTokens = 0L,
+                    contextMaxTokens = 0L,
+                    usageStats = prefs.loadSessionUsageStats(session.sessionId),
+                    pendingElicitation = null,
+                    statusText = "正在加载历史消息..."
+                )
+            }
+            try {
+                val res = client.loadSession(
+                    session.sessionId,
+                    session.cwd.ifEmpty { _uiState.value.workspaceCwd },
+                    _uiState.value.additionalDirs
+                )
+                client.awaitEventsDrained()
+                if (replayGeneration == gen) {
+                    res.onSuccess { opts ->
+                        val activeMode = _uiState.value.mode
+                        val transcriptMeta = cliManager.loadSessionTranscriptMeta(activeMode, session.sessionId)
+                        val turnMedia = transcriptMeta.turns
+                        val baseOpts = opts.ifEmpty { _uiState.value.configOptions }
+                        val restoredOpts = restoreSessionConfig(
+                            sid = session.sessionId,
+                            initialOpts = baseOpts,
+                            fallbackLastModel = transcriptMeta.lastModel
+                        )
+                        val replayed = replayBuffer.toList()
+                        val nextMessages = if (turnMedia.any { it.images.isNotEmpty() }) {
+                            var uIdx = 0
+                            replayed.map { m ->
+                                if (m is ChatMessage.UserMessage) {
+                                    val curIdx = uIdx++
+                                    if (m.imagePreviews.isEmpty()) {
+                                        val byIdx = turnMedia.getOrNull(curIdx)?.takeIf { it.images.isNotEmpty() }
+                                        val matched = byIdx ?: turnMedia.firstOrNull { tm ->
+                                            tm.images.isNotEmpty() &&
+                                                tm.userText.isNotBlank() &&
+                                                tm.userText == m.text.trim()
+                                        }
+                                        if (matched != null) {
+                                            m.copy(imagePreviews = matched.images)
+                                        } else m
+                                    } else m
+                                } else m
+                            }
+                        } else {
+                            replayed
+                        }
+                        if (replayGeneration == gen) {
+                            replayingHistory = false
+                            _uiState.update { st ->
+                                st.copy(
+                                    messages = nextMessages,
+                                    configOptions = restoredOpts,
+                                    isLoadingSession = false,
+                                    sessionLoadedVersion = st.sessionLoadedVersion + 1,
+                                    statusText = "${st.mode.label} · 就绪"
+                                )
+                            }
+                        }
+                    }.onFailure { e ->
+                        _uiState.update {
+                            it.copy(
+                                isLoadingSession = false,
+                                bannerMessage = "加载会话失败: ${e.message}"
+                            )
+                        }
+                    }
+                }
+            } finally {
+                if (replayGeneration == gen) {
+                    replayingHistory = false
+                    replayBuffer.clear()
+                    _uiState.update {
+                        if (it.isLoadingSession) it.copy(isLoadingSession = false) else it
+                    }
+                }
+            }
+        }
+    }
+
+    fun sendMessage(text: String) {
+        val st = _uiState.value
+        val imgs = st.attachedImages
+        val files = st.attachedFiles
+        if (text.isBlank() && imgs.isEmpty() && files.isEmpty()) return
+        val sid = st.currentSessionId ?: run {
+            _uiState.update { it.copy(bannerMessage = "尚未建立会话，请先登录或重启引擎") }
+            return
+        }
+        persistSessionConfig(sid, st.configOptions)
+
+        val myToken = ++activeTurnToken
+        turnStartMs = System.currentTimeMillis()
+        turnFirstTokenMs = 0L
+        turnLastChunkMs = 0L
+        turnActiveGenMs = 0L
+        turnMeasuredTokens = 0.0
+        turnVisibleEstTokens = 0.0
+        turnThoughtEstTokens = 0.0
+        turnBurstIntervals = 0
+        turnToolRunning = false
+        turnHadToolCall = false
+        lastLiveSpeedUpdateMs = 0L
+        lastIslandUpdateMs = turnStartMs
+        LiveTaskStateHolder.startTurn(text)
+        AgyEngineService.updateLiveTask(
+            context = getApplication(),
+            shortStatus = "思考中",
+            title = "Antigravity",
+            detail = text.trim().ifEmpty { "处理附件中" }.take(36),
+            progress = 15,
+            isRunning = true
+        )
+
+        val userMsg = ChatMessage.UserMessage(
+            id = UUID.randomUUID().toString(),
+            text = text,
+            imagePreviews = imgs.map { it.previewBytes },
+            attachedFileNames = files.map { it.name }
+        )
+        val assistantId = UUID.randomUUID().toString()
+        activeAssistantId = assistantId
+        val placeholder = ChatMessage.AssistantMessage(
+            id = assistantId,
+            blocks = emptyList(),
+            isStreaming = true,
+            startedAtMs = turnStartMs
+        )
+
+        _uiState.update { cur ->
+            val finishedPrevious = cur.messages.map { m ->
+                if (m is ChatMessage.AssistantMessage && m.isStreaming) m.copy(isStreaming = false) else m
+            }
+            cur.copy(
+                messages = finishedPrevious + userMsg + placeholder,
+                attachedImages = emptyList(),
+                attachedFiles = emptyList(),
+                isStreaming = true,
+                bannerMessage = null
+            )
+        }
+
+        viewModelScope.launch {
+            val res = client.sendPrompt(sid, text, imgs, files)
+            res.onSuccess { promptRes ->
+                if (activeTurnToken == myToken) {
+                    val now = System.currentTimeMillis()
+                    val durationMs = (now - turnStartMs).coerceAtLeast(1L)
+                    val ttftMs = if (turnFirstTokenMs > turnStartMs) turnFirstTokenMs - turnStartMs else 0L
+                    val totalEst = turnVisibleEstTokens + turnThoughtEstTokens
+                    val serverGen = promptRes.outputTokens + promptRes.thoughtTokens
+                    val estVis = turnVisibleEstTokens.roundToLong()
+                        .coerceAtLeast(if (turnVisibleEstTokens > 0.0) 1L else 0L)
+                    val estThought = turnThoughtEstTokens.roundToLong()
+                    val visibleOut = if (promptRes.outputTokens > 0L) promptRes.outputTokens else estVis
+                    val thoughtOut = if (promptRes.thoughtTokens > 0L) promptRes.thoughtTokens else estThought
+                    val totalOutForSession = if (serverGen > 0L) serverGen else (estVis + estThought)
+                    val speed = when {
+                        turnActiveGenMs >= 150L && turnBurstIntervals >= 1 && turnMeasuredTokens > 0.0 -> {
+                            val effectiveToks = if (serverGen > 0L && totalEst > 0.0) {
+                                val ratio = (turnMeasuredTokens / totalEst).coerceIn(0.25, 1.0)
+                                serverGen.toDouble() * ratio
+                            } else {
+                                turnMeasuredTokens
+                            }
+                            (effectiveToks / (turnActiveGenMs.toDouble() / 1000.0)).coerceIn(0.1, 999.9)
+                        }
+                        !turnHadToolCall && promptRes.outputTokens > 0L && promptRes.thoughtTokens > 0L -> {
+                            (serverGen.toDouble() / (durationMs.coerceAtLeast(200L).toDouble() / 1000.0))
+                                .coerceIn(0.1, 999.9)
+                        }
+                        else -> 0.0
+                    }
+                    val turnTotal = if (promptRes.totalTokens > 0L) {
+                        promptRes.totalTokens
+                    } else {
+                        promptRes.inputTokens + totalOutForSession
+                    }
+                    var latestSaved: TurnUsageStats? = null
+                    _uiState.update { st ->
+                        val prev = st.usageStats
+                        val nextUsage = prev.copy(
+                            lastInputTokens = promptRes.inputTokens,
+                            lastOutputTokens = visibleOut,
+                            lastCachedReadTokens = promptRes.cachedReadTokens,
+                            lastThoughtTokens = thoughtOut,
+                            lastTotalTokens = turnTotal,
+                            sessionInputTokens = prev.sessionInputTokens + promptRes.inputTokens,
+                            sessionOutputTokens = prev.sessionOutputTokens + totalOutForSession,
+                            sessionTotalTokens = prev.sessionTotalTokens + turnTotal,
+                            lastTokensPerSec = speed,
+                            lastTtftMs = ttftMs,
+                            lastDurationMs = durationMs,
+                            speedIsEstimated = (serverGen == 0L && totalOutForSession > 0L)
+                        )
+                        latestSaved = nextUsage
+                        st.copy(usageStats = nextUsage)
+                    }
+                    latestSaved?.let { prefs.saveSessionUsageStats(sid, it) }
+                }
+            }.onFailure { e ->
+                if (activeTurnToken == myToken) {
+                    appendAssistantText("\n\n⚠️ 请求出错：${e.message}")
+                }
+            }
+            client.awaitEventsDrained()
+            if (activeTurnToken == myToken) {
+                finishStreaming(assistantId)
+                if (pendingSteeringQueue.isNotEmpty()) {
+                    val combined = buildList {
+                        while (pendingSteeringQueue.isNotEmpty()) {
+                            add(pendingSteeringQueue.removeFirst())
+                        }
+                    }.joinToString("\n")
+                    sendMessage(combined)
+                } else {
+                    LiveTaskStateHolder.finishTurn("点击查看回复")
+                    AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
+                    refreshSessions()
+                    refreshAccountAndQuota(force = false)
+                }
+            }
+        }
+    }
+
+    fun sendSteeringMessage(text: String) {
+        val clean = text.trim()
+        val st = _uiState.value
+        val imgs = st.attachedImages
+        val files = st.attachedFiles
+        if (clean.isEmpty() && imgs.isEmpty() && files.isEmpty()) return
+        val sid = st.currentSessionId ?: run {
+            _uiState.update { it.copy(bannerMessage = "尚未建立会话，请先登录或重启引擎") }
+            return
+        }
+        if (!st.isStreaming) {
+            sendMessage(clean)
+            return
+        }
+
+        val noteText = clean.ifEmpty { "附加图片/文件 (${imgs.size + files.size})" }
+        LiveTaskStateHolder.appendSteeringNote(noteText)
+        val userMsg = ChatMessage.UserMessage(
+            id = UUID.randomUUID().toString(),
+            text = clean,
+            imagePreviews = imgs.map { it.previewBytes },
+            attachedFileNames = files.map { it.name }
+        )
+        _uiState.update { cur ->
+            val aIdx = cur.messages.indexOfLast { it.id == activeAssistantId }
+            val nextMsgs = if (aIdx >= 0) {
+                cur.messages.toMutableList().apply { add(aIdx, userMsg) }
+            } else {
+                cur.messages + userMsg
+            }
+            cur.copy(
+                messages = nextMsgs,
+                attachedImages = emptyList(),
+                attachedFiles = emptyList()
+            )
+        }
+
+        viewModelScope.launch {
+            val res = client.sendPrompt(sid, clean, imgs, files)
+            res.onFailure {
+                if (_uiState.value.isStreaming && clean.isNotEmpty()) {
+                    pendingSteeringQueue.addLast(clean)
+                }
+            }
+        }
+    }
+
+    fun cancelGeneration() {
+        val sid = _uiState.value.currentSessionId ?: return
+        ++activeTurnToken
+        pendingSteeringQueue.clear()
+        client.cancelPrompt(sid)
+        finishStreaming(activeAssistantId)
+        val curUsage = _uiState.value.usageStats
+        if (curUsage.lastDurationMs > 0L || curUsage.lastOutputTokens > 0L || curUsage.lastTokensPerSec > 0.0) {
+            prefs.saveSessionUsageStats(sid, curUsage)
+        }
+        LiveTaskStateHolder.cancelTurn()
+        AgyEngineService.dismissLiveTask(getApplication())
+    }
+
+    fun retryAssistantMessage(assistantMessageId: String) {
+        val st = _uiState.value
+        if (st.connectionState != ConnectionState.READY || st.isStreaming) return
+        val idx = st.messages.indexOfFirst { it.id == assistantMessageId }
+        if (idx <= 0) {
+            _uiState.update { it.copy(bannerMessage = "找不到对应的提问消息，无法重试") }
+            return
+        }
+        val prevUser = st.messages[idx - 1] as? ChatMessage.UserMessage ?: run {
+            _uiState.update { it.copy(bannerMessage = "找不到对应的提问消息，无法重试") }
+            return
+        }
+        if (prevUser.text.isBlank()) {
+            _uiState.update { it.copy(bannerMessage = "上一条消息不含可重发的文本，无法重试") }
+            return
+        }
+        sendMessage(prevUser.text)
+    }
+
+    private fun finishStreaming(targetId: String?) {
+        activeAssistantId = null
+        val now = System.currentTimeMillis()
+        _uiState.update { st ->
+            st.copy(
+                isStreaming = false,
+                messages = st.messages.map { m ->
+                    if (m is ChatMessage.AssistantMessage && (targetId == null || m.id == targetId)) {
+                        val closedBlocks = closeOpenThoughts(m.blocks, now)
+                        val dur = if (m.startedAtMs > 0L && m.durationMs == 0L) {
+                            (now - m.startedAtMs).coerceAtLeast(1000L)
+                        } else {
+                            m.durationMs
+                        }
+                        m.copy(isStreaming = false, blocks = closedBlocks, durationMs = dur)
+                    } else m
+                }
+            )
+        }
+    }
+
+    fun setConfigOption(configId: String, value: String) {
+        val sid = _uiState.value.currentSessionId ?: return
+        val previousOptions = _uiState.value.configOptions
+        val optimisticOptions = previousOptions.map {
+            if (it.id == configId) it.copy(currentValue = value) else it
+        }
+        _uiState.update { it.copy(configOptions = optimisticOptions) }
+        viewModelScope.launch {
+            client.setConfigOption(sid, configId, value).onSuccess { opts ->
+                val finalOpts = if (opts.isNotEmpty()) opts else optimisticOptions
+                if (opts.isNotEmpty()) {
+                    _uiState.update { it.copy(configOptions = opts) }
+                }
+                if (configId != "mode") {
+                    persistSessionConfig(sid, finalOpts)
+                }
+            }.onFailure { e ->
+                _uiState.update {
+                    it.copy(
+                        configOptions = previousOptions,
+                        bannerMessage = "切换选项失败: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setQuickPermissionPreset(preset: QuickPermissionPreset) {
+        val st = _uiState.value
+        val modeOpt = st.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
+        val targetModeId = when (preset) {
+            QuickPermissionPreset.PLAN -> modeOpt?.choices?.firstOrNull {
+                it.value.contains("plan", ignoreCase = true) || it.name.contains("plan", ignoreCase = true)
+            }?.value ?: "plan"
+            QuickPermissionPreset.ACCEPT_EDITS -> modeOpt?.choices?.firstOrNull {
+                it.value.contains("accept", ignoreCase = true) || it.name.contains("accept", ignoreCase = true)
+            }?.value ?: "accept_edits"
+            QuickPermissionPreset.TURBO, QuickPermissionPreset.DEFAULT -> modeOpt?.choices?.firstOrNull {
+                it.value.contains("default", ignoreCase = true) ||
+                    it.value.contains("ask", ignoreCase = true) ||
+                    it.name.contains("default", ignoreCase = true)
+            }?.value ?: "default"
+        }
+        val targetAutoApprove = when (preset) {
+            QuickPermissionPreset.TURBO -> true
+            QuickPermissionPreset.DEFAULT, QuickPermissionPreset.ACCEPT_EDITS -> false
+            QuickPermissionPreset.PLAN -> st.autoApprove
+        }
+        if (targetAutoApprove != st.autoApprove) {
+            if (st.isSwitchingMode || st.connectionState == ConnectionState.CONNECTING || connectJob?.isActive == true) {
+                return
+            }
+            prefs.autoApprovePermissions = targetAutoApprove
+            pendingModeIdAfterConnect = targetModeId
+            _uiState.update {
+                it.copy(
+                    autoApprove = targetAutoApprove,
+                    isSwitchingMode = true,
+                    statusText = "正在切换权限模式..."
+                )
+            }
+            connectAndReady()
+        } else if (modeOpt != null && modeOpt.currentValue != targetModeId) {
+            setConfigOption(modeOpt.id, targetModeId)
+        }
+    }
+
+    fun attachImageUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cr = getApplication<Application>().contentResolver
+                val mime = cr.getType(uri) ?: "image/jpeg"
+                val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val att = AttachedImage(base64 = b64, mimeType = mime, previewBytes = bytes)
+                _uiState.update { it.copy(attachedImages = it.attachedImages + att) }
+            }
+        }
+    }
+
+    fun removeAttachedImage(index: Int) {
+        _uiState.update { st ->
+            st.copy(attachedImages = st.attachedImages.filterIndexed { i, _ -> i != index })
+        }
+    }
+
+    fun attachFileUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cr = getApplication<Application>().contentResolver
+                var displayName = "attachment.txt"
+                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        displayName = c.getString(0) ?: displayName
+                    }
+                }
+                val mime = cr.getType(uri) ?: "text/plain"
+                val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching
+                if (bytes.size > 512 * 1024) {
+                    _uiState.update { it.copy(bannerMessage = "文件过大（超过 512KB 上限）：$displayName") }
+                    return@runCatching
+                }
+                val text = bytes.toString(Charsets.UTF_8)
+                val att = AttachedFile(
+                    name = displayName,
+                    uri = "file:///${displayName}",
+                    mimeType = mime,
+                    text = text
+                )
+                _uiState.update { it.copy(attachedFiles = it.attachedFiles + att) }
+            }.onFailure { e ->
+                _uiState.update { it.copy(bannerMessage = "读取文件失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun removeAttachedFile(index: Int) {
+        _uiState.update { st ->
+            st.copy(attachedFiles = st.attachedFiles.filterIndexed { i, _ -> i != index })
+        }
+    }
+
+    fun respondPermission(optionId: String?) {
+        val req = _uiState.value.pendingPermission ?: return
+        _uiState.update { it.copy(pendingPermission = null) }
+        client.respondPermission(req.rpcId, optionId)
+    }
+
+    fun respondElicitation(action: String, content: Map<String, Any>? = null) {
+        val req = _uiState.value.pendingElicitation ?: return
+        _uiState.update { it.copy(pendingElicitation = null) }
+        client.respondElicitation(req.rpcId, action, content)
+    }
+
+    fun syncRootAuth() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(bannerMessage = "正在从 Root 同步账号凭据...") }
+            val res = client.syncRootAuthToNormal()
+            res.onSuccess { msg ->
+                lastQuotaRefreshMs = 0L
+                accountQuotaJob?.cancel()
+                _uiState.update { it.copy(bannerMessage = msg) }
+                _settingsState.update { it.copy(feedbackMessage = msg) }
+                refreshAccountAndQuota(force = true)
+                connectAndReady(force = true)
+            }.onFailure { e ->
+                _uiState.update { it.copy(bannerMessage = "同步失败: ${e.message}") }
+                _settingsState.update { it.copy(feedbackMessage = "同步失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun syncNormalAuthToRoot() {
+        viewModelScope.launch {
+            val res = client.syncNormalAuthToRoot()
+            res.onSuccess { msg ->
+                _settingsState.update { it.copy(feedbackMessage = msg) }
+                if (_uiState.value.mode == ExecutionMode.ROOT) {
+                    lastQuotaRefreshMs = 0L
+                    accountQuotaJob?.cancel()
+                    refreshAccountAndQuota(force = true)
+                    connectAndReady(force = true)
+                }
+            }.onFailure { e ->
+                _settingsState.update { it.copy(feedbackMessage = "同步失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun clearSettingsToast() {
+        _settingsState.update { it.copy(feedbackMessage = null) }
+    }
+
+    fun loadSettingsCenter() {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true, defaultAgent = prefs.defaultAgent) }
+            val cliRes = cliManager.loadCliSettings(st.mode)
+            val pluginsRes = cliManager.listPlugins(st.mode, st.proxyUrl, st.apiKey)
+            val mcpRes = cliManager.listMcpServers(st.mode, st.proxyUrl, st.apiKey)
+            val skillsRes = cliManager.listSkills(st.mode)
+            val rules = cliManager.readGlobalRules(st.mode)
+            val hooks = cliManager.readHooksJson(st.mode)
+            _settingsState.update { cur ->
+                cur.copy(
+                    isLoading = false,
+                    cliSettings = cliRes.getOrDefault(cur.cliSettings),
+                    plugins = pluginsRes.getOrDefault(cur.plugins),
+                    mcpServers = mcpRes.getOrDefault(cur.mcpServers),
+                    skills = skillsRes.getOrDefault(cur.skills),
+                    globalRules = rules,
+                    hooksJson = hooks
+                )
+            }
+        }
+    }
+
+    fun saveAllCliSettings(
+        cliSettings: CliSettingsModel,
+        autoApprove: Boolean,
+        proxyUrl: String,
+        apiKey: String,
+        themeMode: ThemeMode,
+        defaultAgent: String
+    ) {
+        if (_settingsState.value.isSavingAndRestarting ||
+            _uiState.value.connectionState == ConnectionState.CONNECTING
+        ) return
+
+        viewModelScope.launch {
+            _settingsState.update { it.copy(isSavingAndRestarting = true) }
+            try {
+                val mode = _uiState.value.mode
+                val res = cliManager.saveCliSettings(mode, cliSettings)
+                prefs.autoApprovePermissions = autoApprove
+                prefs.enableTerminalSandbox = cliSettings.enableTerminalSandbox
+                prefs.proxyUrl = proxyUrl
+                prefs.apiKey = apiKey
+                prefs.themeMode = themeMode
+                prefs.defaultAgent = defaultAgent
+                _uiState.update {
+                    it.copy(
+                        autoApprove = autoApprove,
+                        proxyUrl = proxyUrl.trim(),
+                        apiKey = apiKey.trim(),
+                        themeMode = themeMode
+                    )
+                }
+                _settingsState.update {
+                    it.copy(
+                        cliSettings = cliSettings,
+                        defaultAgent = defaultAgent
+                    )
+                }
+                if (res.isFailure) {
+                    _settingsState.update {
+                        it.copy(feedbackMessage = "保存失败: ${res.exceptionOrNull()?.message}")
+                    }
+                    return@launch
+                }
+                connectAndReady(force = true)
+                connectJob?.join()
+                val doneMsg = when (_uiState.value.connectionState) {
+                    ConnectionState.READY -> "设置已保存，引擎已重启就绪"
+                    ConnectionState.AUTH_REQUIRED -> "设置已保存，请完成账号登录"
+                    else -> "设置已保存，但引擎启动异常：${_uiState.value.bannerMessage ?: _uiState.value.statusText}"
+                }
+                _settingsState.update { it.copy(feedbackMessage = doneMsg) }
+            } finally {
+                _settingsState.update { it.copy(isSavingAndRestarting = false) }
+            }
+        }
+    }
+
+    fun fetchAvailableModels() {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true) }
+            val res = cliManager.listModels(st.mode, st.proxyUrl, st.apiKey)
+            _settingsState.update { cur ->
+                cur.copy(
+                    isLoading = false,
+                    availableModels = res.getOrDefault(cur.availableModels),
+                    feedbackMessage = res.exceptionOrNull()?.let { "拉取模型失败: ${it.message}" }
+                )
+            }
+        }
+    }
+
+    fun fetchAvailableAgents() {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true) }
+            val res = cliManager.listAgents(st.mode, st.proxyUrl, st.apiKey)
+            _settingsState.update { cur ->
+                cur.copy(
+                    isLoading = false,
+                    availableAgents = res.getOrDefault(cur.availableAgents),
+                    feedbackMessage = res.exceptionOrNull()?.let { "拉取 Agent 失败: ${it.message}" }
+                        ?: if (res.getOrNull()?.isEmpty() == true) "当前未定义自定义 Agent" else "已刷新 Agent 列表"
+                )
+            }
+        }
+    }
+
+    fun refreshPlugins() {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.listPlugins(st.mode, st.proxyUrl, st.apiKey)
+            _settingsState.update { cur ->
+                cur.copy(
+                    plugins = res.getOrDefault(cur.plugins),
+                    feedbackMessage = res.exceptionOrNull()?.let { "刷新插件失败: ${it.message}" }
+                )
+            }
+        }
+    }
+
+    fun togglePlugin(name: String, enable: Boolean) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.togglePlugin(st.mode, name, enable, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(feedbackMessage = res.getOrElse { e -> "操作失败: ${e.message}" }.ifBlank { "插件已${if (enable) "启用" else "禁用"}" })
+            }
+            refreshPlugins()
+        }
+    }
+
+    fun installPlugin(target: String) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true) }
+            val res = cliManager.installPlugin(st.mode, target, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(isLoading = false, feedbackMessage = res.getOrElse { e -> "安装失败: ${e.message}" }.ifBlank { "插件安装完成" })
+            }
+            refreshPlugins()
+        }
+    }
+
+    fun uninstallPlugin(name: String) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.uninstallPlugin(st.mode, name, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(feedbackMessage = res.getOrElse { e -> "卸载失败: ${e.message}" }.ifBlank { "已卸载插件 $name" })
+            }
+            refreshPlugins()
+        }
+    }
+
+    fun importPlugins(source: String) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true) }
+            val res = cliManager.importPlugins(st.mode, source, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(isLoading = false, feedbackMessage = res.getOrElse { e -> "导入失败: ${e.message}" }.ifBlank { "插件导入完成" })
+            }
+            refreshPlugins()
+        }
+    }
+
+    fun refreshMcpServers() {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.listMcpServers(st.mode, st.proxyUrl, st.apiKey)
+            _settingsState.update { cur ->
+                cur.copy(
+                    mcpServers = res.getOrDefault(cur.mcpServers),
+                    feedbackMessage = res.exceptionOrNull()?.let { "刷新 MCP 失败: ${it.message}" }
+                )
+            }
+        }
+    }
+
+    fun addMcpServer(name: String, type: String, target: String, args: String, envs: String, headers: String) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.addMcpServer(st.mode, name, type, target, args, envs, headers, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(feedbackMessage = res.getOrElse { e -> "添加失败: ${e.message}" }.ifBlank { "已添加 MCP 服务 $name" })
+            }
+            refreshMcpServers()
+        }
+    }
+
+    fun toggleMcpServer(name: String, enable: Boolean) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.toggleMcpServer(st.mode, name, enable, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(feedbackMessage = res.getOrElse { e -> "切换失败: ${e.message}" }.ifBlank { "MCP 服务已${if (enable) "启用" else "禁用"}" })
+            }
+            refreshMcpServers()
+        }
+    }
+
+    fun removeMcpServer(name: String) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            val res = cliManager.removeMcpServer(st.mode, name, st.proxyUrl, st.apiKey)
+            _settingsState.update {
+                it.copy(feedbackMessage = res.getOrElse { e -> "删除失败: ${e.message}" }.ifBlank { "已删除 MCP 服务 $name" })
+            }
+            refreshMcpServers()
+        }
+    }
+
+    fun saveGlobalRules(content: String) {
+        viewModelScope.launch {
+            val res = cliManager.saveGlobalRules(_uiState.value.mode, content)
+            _settingsState.update {
+                it.copy(
+                    globalRules = if (res.isSuccess) content else it.globalRules,
+                    feedbackMessage = if (res.isSuccess) "全局规则已保存（重启引擎后对新会话生效）" else "保存失败: ${res.exceptionOrNull()?.message}"
+                )
+            }
+        }
+    }
+
+    fun refreshSkills() {
+        viewModelScope.launch {
+            val res = cliManager.listSkills(_uiState.value.mode)
+            _settingsState.update { cur ->
+                cur.copy(
+                    skills = res.getOrDefault(cur.skills),
+                    feedbackMessage = res.exceptionOrNull()?.let { "刷新技能失败: ${it.message}" }
+                )
+            }
+        }
+    }
+
+    fun toggleSkill(name: String, enable: Boolean) {
+        viewModelScope.launch {
+            val res = cliManager.toggleSkill(_uiState.value.mode, name, enable)
+            _settingsState.update {
+                it.copy(feedbackMessage = if (res.isSuccess) "技能 $name 已${if (enable) "启用" else "禁用"}" else "操作失败: ${res.exceptionOrNull()?.message}")
+            }
+            refreshSkills()
+        }
+    }
+
+    fun saveSkill(name: String, content: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val res = cliManager.saveSkill(_uiState.value.mode, name, content, enabled)
+            _settingsState.update {
+                it.copy(feedbackMessage = if (res.isSuccess) "技能 $name 已保存" else "保存失败: ${res.exceptionOrNull()?.message}")
+            }
+            refreshSkills()
+        }
+    }
+
+    fun deleteSkill(name: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val res = cliManager.deleteSkill(_uiState.value.mode, name, enabled)
+            _settingsState.update {
+                it.copy(feedbackMessage = if (res.isSuccess) "已删除技能 $name" else "删除失败: ${res.exceptionOrNull()?.message}")
+            }
+            refreshSkills()
+        }
+    }
+
+    fun loadRawJson(isConfigJson: Boolean, onLoaded: (String) -> Unit) {
+        viewModelScope.launch {
+            onLoaded(cliManager.readRawJson(_uiState.value.mode, isConfigJson))
+        }
+    }
+
+    fun saveRawJson(isConfigJson: Boolean, raw: String) {
+        viewModelScope.launch {
+            val res = cliManager.saveRawJson(_uiState.value.mode, isConfigJson, raw)
+            _settingsState.update {
+                it.copy(feedbackMessage = if (res.isSuccess) "JSON 已校验并保存" else "JSON 格式有误或写入失败: ${res.exceptionOrNull()?.message}")
+            }
+            loadSettingsCenter()
+        }
+    }
+
+    fun validatePlugin(target: String, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true) }
+            val res = cliManager.validatePlugin(st.mode, target, st.proxyUrl, st.apiKey)
+            _settingsState.update { it.copy(isLoading = false) }
+            onResult(res.getOrElse { e -> "校验失败:\n${e.message}" }.ifBlank { "插件校验通过 (无异常)" })
+        }
+    }
+
+    fun loadChangelog(onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val st = _uiState.value
+            _settingsState.update { it.copy(isLoading = true) }
+            val res = cliManager.getChangelog(st.mode, st.proxyUrl, st.apiKey)
+            _settingsState.update { it.copy(isLoading = false) }
+            onResult(res.getOrElse { e -> "获取更新日志失败:\n${e.message}" })
+        }
+    }
+
+    fun saveHooksJson(raw: String) {
+        viewModelScope.launch {
+            val res = cliManager.saveHooksJson(_uiState.value.mode, raw)
+            _settingsState.update {
+                it.copy(
+                    hooksJson = if (res.isSuccess) raw else it.hooksJson,
+                    feedbackMessage = if (res.isSuccess) "hooks.json 已保存" else "保存失败: ${res.exceptionOrNull()?.message}"
+                )
+            }
+        }
+    }
+
+    fun saveGcpConfig(project: String, location: String) {
+        prefs.gcpProject = project
+        prefs.gcpLocation = location
+        _uiState.update { it.copy(gcpProject = project.trim(), gcpLocation = location.trim().ifEmpty { "global" }) }
+        _settingsState.update { it.copy(feedbackMessage = "Vertex AI (GCP) 配置已保存") }
+    }
+
+    fun startOAuthLogin(methodId: String = "oauth-personal") {
+        viewModelScope.launch {
+            _uiState.update { it.copy(authUrl = null, bannerMessage = "正在发起登录 ($methodId)...") }
+            _settingsState.update { it.copy(feedbackMessage = "正在发起登录，即将跳转浏览器...") }
+            val res = client.authenticate(methodId)
+            res.onSuccess {
+                lastQuotaRefreshMs = 0L
+                accountQuotaJob?.cancel()
+                _uiState.update { it.copy(authUrl = null, bannerMessage = "登录成功，正在初始化会话...") }
+                _settingsState.update { it.copy(feedbackMessage = "登录成功") }
+                refreshAccountAndQuota(force = true)
+                connectAndReady(force = true)
+            }.onFailure { e ->
+                _uiState.update { it.copy(bannerMessage = "登录未完成: ${e.message}") }
+                _settingsState.update { it.copy(feedbackMessage = "登录失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun logoutAccount() {
+        viewModelScope.launch {
+            val res = client.logout()
+            res.onSuccess {
+                lastQuotaRefreshMs = 0L
+                accountQuotaJob?.cancel()
+                prefs.clearAccountQuotaCache(_uiState.value.mode)
+                _uiState.update {
+                    it.copy(
+                        accountProfile = AccountProfile(),
+                        quotaSummary = QuotaSummary()
+                    )
+                }
+                _settingsState.update { it.copy(feedbackMessage = "已退出当前账号登录") }
+                connectAndReady(force = true)
+            }.onFailure { e ->
+                _settingsState.update { it.copy(feedbackMessage = "退出登录失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { getApplication<Application>().startActivity(intent) }
+    }
+
+    fun setUseDynamicColor(enabled: Boolean) {
+        prefs.useDynamicColor = enabled
+        _uiState.update { it.copy(useDynamicColor = enabled) }
+    }
+
+    fun setAlwaysShowSuperIsland(enabled: Boolean) {
+        prefs.alwaysShowSuperIsland = enabled
+        _uiState.update { it.copy(alwaysShowSuperIsland = enabled) }
+        AgyEngineService.setAlwaysShowSuperIsland(getApplication(), enabled)
+    }
+
+    fun setLightPalette(palette: ModeColorPalette) {
+        prefs.lightPalette = palette
+        if (prefs.useDynamicColor && !palette.isDefault) {
+            prefs.useDynamicColor = false
+        }
+        _uiState.update {
+            it.copy(
+                lightPalette = palette,
+                useDynamicColor = prefs.useDynamicColor
+            )
+        }
+    }
+
+    fun setDarkPalette(palette: ModeColorPalette) {
+        prefs.darkPalette = palette
+        if (prefs.useDynamicColor && !palette.isDefault) {
+            prefs.useDynamicColor = false
+        }
+        _uiState.update {
+            it.copy(
+                darkPalette = palette,
+                useDynamicColor = prefs.useDynamicColor
+            )
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.themeMode = mode
+        _uiState.update { it.copy(themeMode = mode) }
+    }
+
+    fun setParticleConfig(config: ParticleBackgroundConfig) {
+        prefs.particleConfig = config
+        _uiState.update { it.copy(particleConfig = config) }
+    }
+
+    fun checkCliUpdate(silent: Boolean = false) {
+        if (_uiState.value.cliUpdate.isChecking || _uiState.value.cliUpdate.isUpdating) return
+        viewModelScope.launch {
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            isChecking = true,
+                            errorMessage = null,
+                            statusMessage = "正在检查官方更新清单..."
+                        )
+                    )
+                }
+            }
+            val proxy = _uiState.value.proxyUrl
+            val res = updater.fetchManifest(proxy)
+            res.onSuccess { manifest ->
+                cachedManifest = manifest
+                val curVer = AgyBinaryResolver.resolve(getApplication()).version
+                val newer = AgyBinaryResolver.compareSemVer(manifest.version, curVer) > 0
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            currentVersion = curVer,
+                            latestVersion = manifest.version,
+                            hasUpdate = newer,
+                            isChecking = false,
+                            errorMessage = null,
+                            statusMessage = if (newer) "发现新版本 v${manifest.version}" else if (!silent) "当前已是最新版本 v$curVer" else it.cliUpdate.statusMessage
+                        )
+                    )
+                }
+            }.onFailure { e ->
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            isChecking = false,
+                            errorMessage = if (silent) null else "检查更新失败: ${e.message}",
+                            statusMessage = if (silent) it.cliUpdate.statusMessage else ""
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun performCliUpdate(forceReinstall: Boolean = false) {
+        if (_uiState.value.cliUpdate.isUpdating) return
+        viewModelScope.launch {
+            val proxy = _uiState.value.proxyUrl
+            _uiState.update {
+                it.copy(
+                    cliUpdate = it.cliUpdate.copy(
+                        isUpdating = true,
+                        progress = 0.01f,
+                        errorMessage = null,
+                        statusMessage = "正在获取更新清单..."
+                    )
+                )
+            }
+            val manifest = updater.fetchManifest(proxy).getOrElse { e ->
+                cachedManifest ?: run {
+                    _uiState.update {
+                        it.copy(
+                            cliUpdate = it.cliUpdate.copy(
+                                isUpdating = false,
+                                errorMessage = "获取更新清单失败: ${e.message}",
+                                statusMessage = ""
+                            )
+                        )
+                    }
+                    return@launch
+                }
+            }
+            cachedManifest = manifest
+            val curVer = AgyBinaryResolver.resolve(getApplication()).version
+            if (!forceReinstall && AgyBinaryResolver.compareSemVer(manifest.version, curVer) <= 0) {
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            currentVersion = curVer,
+                            latestVersion = manifest.version,
+                            hasUpdate = false,
+                            isUpdating = false,
+                            progress = 0f,
+                            statusMessage = "当前已是最新版本 v$curVer"
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val installRes = updater.downloadAndInstall(manifest, proxy) { frac, stage ->
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            progress = frac,
+                            statusMessage = stage
+                        )
+                    )
+                }
+            }
+            installRes.onSuccess { newVer ->
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            currentVersion = newVer,
+                            isHotUpdated = true,
+                            latestVersion = newVer,
+                            hasUpdate = false,
+                            isUpdating = false,
+                            progress = 1f,
+                            errorMessage = null,
+                            statusMessage = "已安装 v$newVer，正在重启本地引擎..."
+                        )
+                    )
+                }
+                _settingsState.update { it.copy(feedbackMessage = "CLI 内核已更新至 v$newVer") }
+                loadCliUpdateChangelog(force = true)
+                connectJob?.cancel()
+                connectJob = null
+                client.stop()
+                connectAndReady()
+            }.onFailure { e ->
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            isUpdating = false,
+                            progress = 0f,
+                            errorMessage = e.message ?: "更新失败",
+                            statusMessage = ""
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun resetCliToBundled() {
+        if (_uiState.value.cliUpdate.isUpdating) return
+        AgyBinaryResolver.resetToBundled(getApplication())
+        val spec = AgyBinaryResolver.resolve(getApplication())
+        val hasNewer = cachedManifest?.let { AgyBinaryResolver.compareSemVer(it.version, spec.version) > 0 } ?: false
+        _uiState.update {
+            it.copy(
+                cliUpdate = it.cliUpdate.copy(
+                    currentVersion = spec.version,
+                    isHotUpdated = false,
+                    hasUpdate = hasNewer,
+                    errorMessage = null,
+                    statusMessage = "已还原为 APK 内置内核 v${spec.version}"
+                )
+            )
+        }
+        _settingsState.update { it.copy(feedbackMessage = "已还原为内置 CLI v${spec.version}") }
+        loadCliUpdateChangelog(force = true)
+        connectJob?.cancel()
+        connectJob = null
+        client.stop()
+        connectAndReady()
+    }
+
+    fun loadCliUpdateChangelog(force: Boolean = false) {
+        val curVer = AgyBinaryResolver.resolve(getApplication()).version
+        val curState = _uiState.value.cliUpdate
+        if (!force && changelogLoadedForVersion == curVer && curState.changelogSections.isNotEmpty()) {
+            return
+        }
+        changelogJob?.cancel()
+        changelogJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    cliUpdate = it.cliUpdate.copy(
+                        isLoadingChangelog = true,
+                        changelogError = null
+                    )
+                )
+            }
+            val st = _uiState.value
+            val res = cliManager.getChangelog(st.mode, st.proxyUrl, st.apiKey)
+            res.onSuccess { raw ->
+                val initialSections = parseCliChangelog(raw, maxVersions = 5).map { sec ->
+                    val cachedZh = prefs.getCachedZhChangelog(sec.version).orEmpty()
+                    val condensedEn = sec.items.map { item ->
+                        val (tag, core) = condenseChangelogBullet(item)
+                        "$tag: $core"
+                    }
+                    sec.copy(items = condensedEn, zhItems = cachedZh)
+                }
+                changelogLoadedForVersion = curVer
+                val needTranslate = initialSections.take(2).any { it.zhItems.isEmpty() }
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            changelogSections = initialSections,
+                            isLoadingChangelog = needTranslate,
+                            changelogError = if (initialSections.isEmpty()) "暂未解析到版本变更记录" else null
+                        )
+                    )
+                }
+                if (needTranslate) {
+                    var updatedList = initialSections
+                    val targets = initialSections.take(2).filter { it.zhItems.isEmpty() }
+                    for (sec in targets) {
+                        val rawParsed = parseCliChangelog(raw, maxVersions = 5)
+                            .firstOrNull { it.version == sec.version }
+                            ?.items
+                            ?.take(10)
+                            ?: sec.items.take(10)
+                        val zhRes = updater.translateChangelogItemsToZh(rawParsed, st.proxyUrl)
+                        val zhBullets = zhRes.getOrNull().orEmpty()
+                        if (zhBullets.isNotEmpty()) {
+                            prefs.saveCachedZhChangelog(sec.version, zhBullets)
+                            updatedList = updatedList.map { cur ->
+                                if (cur.version == sec.version) cur.copy(zhItems = zhBullets) else cur
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    cliUpdate = it.cliUpdate.copy(
+                                        changelogSections = updatedList
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            cliUpdate = it.cliUpdate.copy(isLoadingChangelog = false)
+                        )
+                    }
+                }
+            }.onFailure { e ->
+                _uiState.update {
+                    it.copy(
+                        cliUpdate = it.cliUpdate.copy(
+                            isLoadingChangelog = false,
+                            changelogError = "读取更新日志失败: ${e.message}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveSettings(autoApprove: Boolean, proxyUrl: String, apiKey: String, themeMode: ThemeMode) {
+        prefs.autoApprovePermissions = autoApprove
+        prefs.proxyUrl = proxyUrl
+        prefs.apiKey = apiKey
+        prefs.themeMode = themeMode
+        _uiState.update {
+            it.copy(
+                autoApprove = autoApprove,
+                proxyUrl = proxyUrl.trim(),
+                apiKey = apiKey.trim(),
+                themeMode = themeMode
+            )
+        }
+        connectAndReady()
+    }
+
+    fun stopEngine() {
+        connectJob?.cancel()
+        connectJob = null
+        client.stop()
+        LiveTaskStateHolder.clear()
+        AgyEngineService.dismissLiveTask(getApplication())
+        AgyEngineService.stop(getApplication())
+        ++activeTurnToken
+        activeAssistantId = null
+        pendingSteeringQueue.clear()
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.DISCONNECTED,
+                isStreaming = false,
+                isSwitchingMode = false,
+                contextUsedTokens = 0L,
+                contextMaxTokens = 0L,
+                pendingElicitation = null,
+                statusText = "引擎已手动停止",
+                currentSessionId = null
+            )
+        }
+    }
+
+    private inline fun updateActiveMessages(transform: (List<ChatMessage>) -> List<ChatMessage>) {
+        if (replayingHistory) {
+            replayBuffer = transform(replayBuffer).toMutableList()
+        } else {
+            _uiState.update { st -> st.copy(messages = transform(st.messages)) }
+        }
+    }
+
+    private fun appendReplayedUserText(text: String) {
+        updateActiveMessages { msgs ->
+            val last = msgs.lastOrNull()
+            if (last is ChatMessage.UserMessage) {
+                msgs.dropLast(1) + last.copy(text = last.text + text)
+            } else {
+                activeAssistantId = null
+                msgs + ChatMessage.UserMessage(UUID.randomUUID().toString(), text)
+            }
+        }
+    }
+
+    private fun appendReplayedUserImage(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        updateActiveMessages { msgs ->
+            val last = msgs.lastOrNull()
+            if (last is ChatMessage.UserMessage) {
+                msgs.dropLast(1) + last.copy(imagePreviews = last.imagePreviews + bytes)
+            } else {
+                activeAssistantId = null
+                msgs + ChatMessage.UserMessage(
+                    id = UUID.randomUUID().toString(),
+                    text = "",
+                    imagePreviews = listOf(bytes)
+                )
+            }
+        }
+    }
+
+    private fun closeOpenThoughts(blocks: List<AssistantBlock>, nowMs: Long): List<AssistantBlock> {
+        var changed = false
+        val out = blocks.map { b ->
+            if (b is AssistantBlock.ThoughtBlock && b.startedAtMs > 0L && b.durationMs == 0L) {
+                changed = true
+                b.copy(durationMs = (nowMs - b.startedAtMs).coerceAtLeast(1000L))
+            } else b
+        }
+        return if (changed) out else blocks
+    }
+
+    private fun ensureActiveAssistantMessage(list: List<ChatMessage>): Pair<List<ChatMessage>, ChatMessage.AssistantMessage> {
+        val existing = list.lastOrNull()
+        if (existing is ChatMessage.AssistantMessage && existing.id == activeAssistantId) {
+            return list to existing
+        }
+        val newId = UUID.randomUUID().toString()
+        activeAssistantId = newId
+        val fresh = ChatMessage.AssistantMessage(
+            id = newId,
+            blocks = emptyList(),
+            isStreaming = !replayingHistory,
+            startedAtMs = if (replayingHistory) 0L else System.currentTimeMillis()
+        )
+        return (list + fresh) to fresh
+    }
+
+    private fun appendAssistantText(chunk: String) {
+        val now = System.currentTimeMillis()
+        updateActiveMessages { msgs ->
+            val (base, target) = ensureActiveAssistantMessage(msgs)
+            val blocks = (if (!replayingHistory) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
+            val last = blocks.lastOrNull()
+            if (last is AssistantBlock.TextBlock) {
+                blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
+            } else {
+                blocks.add(AssistantBlock.TextBlock(chunk))
+            }
+            base.dropLast(1) + target.copy(blocks = blocks)
+        }
+    }
+
+    private fun appendAssistantThought(chunk: String) {
+        val now = System.currentTimeMillis()
+        updateActiveMessages { msgs ->
+            val (base, target) = ensureActiveAssistantMessage(msgs)
+            val blocks = target.blocks.toMutableList()
+            val last = blocks.lastOrNull()
+            if (last is AssistantBlock.ThoughtBlock) {
+                blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
+            } else {
+                blocks.add(
+                    AssistantBlock.ThoughtBlock(
+                        text = chunk,
+                        startedAtMs = if (replayingHistory) 0L else now
+                    )
+                )
+            }
+            base.dropLast(1) + target.copy(blocks = blocks)
+        }
+    }
+
+    private fun upsertToolCall(tc: AssistantBlock.ToolCallBlock) {
+        val now = System.currentTimeMillis()
+        updateActiveMessages { msgs ->
+            val (base, target) = ensureActiveAssistantMessage(msgs)
+            val blocks = (if (!replayingHistory) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
+            val idx = blocks.indexOfLast { it is AssistantBlock.ToolCallBlock && it.toolCallId == tc.toolCallId }
+            if (idx >= 0) {
+                val prev = blocks[idx] as AssistantBlock.ToolCallBlock
+                blocks[idx] = prev.copy(
+                    title = tc.title.ifEmpty { prev.title },
+                    kind = tc.kind.ifEmpty { prev.kind },
+                    status = tc.status.ifEmpty { prev.status },
+                    input = tc.input.ifEmpty { prev.input },
+                    output = tc.output.ifEmpty { prev.output },
+                    diffPath = tc.diffPath.ifEmpty { prev.diffPath },
+                    diffOld = tc.diffOld.ifEmpty { prev.diffOld },
+                    diffNew = tc.diffNew.ifEmpty { prev.diffNew }
+                )
+            } else {
+                blocks.add(tc)
+            }
+            base.dropLast(1) + target.copy(blocks = blocks)
+        }
+    }
+
+    private fun upsertPlan(items: List<PlanItem>) {
+        val now = System.currentTimeMillis()
+        updateActiveMessages { msgs ->
+            val (base, target) = ensureActiveAssistantMessage(msgs)
+            val blocks = (if (!replayingHistory) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
+            val idx = blocks.indexOfLast { it is AssistantBlock.PlanBlock }
+            if (idx >= 0) {
+                blocks[idx] = AssistantBlock.PlanBlock(items)
+            } else {
+                blocks.add(AssistantBlock.PlanBlock(items))
+            }
+            base.dropLast(1) + target.copy(blocks = blocks)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        client.stop()
+    }
+}

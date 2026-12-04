@@ -1,0 +1,684 @@
+package com.antigravity.mobile.ui.components
+
+import android.graphics.BlurMaskFilter
+import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import com.antigravity.mobile.ui.theme.AgyMotion
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/**
+ * Popup host that stays mounted through both Apple Q-elastic spring enter and spring exit animations.
+ */
+@Composable
+fun AppleSpringPopup(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    alignment: Alignment,
+    offset: IntOffset = IntOffset.Zero,
+    transformOrigin: TransformOrigin,
+    content: @Composable () -> Unit
+) {
+    val visibleState = remember { MutableTransitionState(false) }
+    visibleState.targetState = expanded
+
+    if (visibleState.currentState || visibleState.targetState) {
+        Popup(
+            alignment = alignment,
+            offset = offset,
+            onDismissRequest = onDismissRequest,
+            properties = PopupProperties(focusable = true)
+        ) {
+            AnimatedVisibility(
+                visibleState = visibleState,
+                enter = scaleIn(
+                    initialScale = 0.76f,
+                    transformOrigin = transformOrigin,
+                    animationSpec = AgyMotion.ApplePopupScaleSpring
+                ) + fadeIn(tween(110)),
+                exit = scaleOut(
+                    targetScale = 0.84f,
+                    transformOrigin = transformOrigin,
+                    animationSpec = AgyMotion.ApplePopupExitSpring
+                ) + fadeOut(tween(120))
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+/**
+ * 2-layer concentric Apple popover shadow drawn via BlurMaskFilter without Android RenderNode smear.
+ */
+fun Modifier.applePopoverShadow(
+    cornerRadius: Dp,
+    isDark: Boolean
+): Modifier = composed {
+    val density = LocalDensity.current
+    val radiusPx = with(density) { cornerRadius.toPx() }
+    val ambientBlurPx = with(density) { 20.dp.toPx() }
+    val ambientOffsetYPx = with(density) { 8.dp.toPx() }
+    val contactBlurPx = with(density) { 5.dp.toPx() }
+    val contactOffsetYPx = with(density) { 2.dp.toPx() }
+    val ambientArgb = Color.Black.copy(alpha = if (isDark) 0.42f else 0.10f).toArgb()
+    val contactArgb = Color.Black.copy(alpha = if (isDark) 0.22f else 0.05f).toArgb()
+
+    val ambientPaint = remember(isDark, ambientBlurPx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = ambientArgb
+            maskFilter = BlurMaskFilter(ambientBlurPx.coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+        }
+    }
+    val contactPaint = remember(isDark, contactBlurPx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = contactArgb
+            maskFilter = BlurMaskFilter(contactBlurPx.coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+        }
+    }
+
+    this.drawBehind {
+        drawIntoCanvas { canvas ->
+            val nc = canvas.nativeCanvas
+            nc.drawRoundRect(
+                0f,
+                ambientOffsetYPx,
+                size.width,
+                size.height + ambientOffsetYPx,
+                radiusPx,
+                radiusPx,
+                ambientPaint
+            )
+            nc.drawRoundRect(
+                0f,
+                contactOffsetYPx,
+                size.width,
+                size.height + contactOffsetYPx,
+                radiusPx,
+                radiusPx,
+                contactPaint
+            )
+        }
+    }
+}
+
+class AppleSheetScope(
+    private val onRequestDismiss: (() -> Unit) -> Unit
+) {
+    fun dismiss(afterDismiss: () -> Unit = {}) {
+        onRequestDismiss(afterDismiss)
+    }
+}
+
+/**
+ * Custom bottom sheet with Q-elastic spring entrance, smooth animated dismiss on button clicks,
+ * nested-scroll / drag-handle swipe dismissal, and an 80dp bottom overshoot skirt.
+ */
+@Composable
+fun AppleBottomSheet(
+    onDismiss: () -> Unit,
+    containerColor: Color,
+    handleColor: Color,
+    cornerRadius: Dp = 28.dp,
+    content: @Composable AppleSheetScope.() -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val onDismissLatest by rememberUpdatedState(onDismiss)
+
+    var sheetHeightPx by remember { mutableFloatStateOf(0f) }
+    var entered by remember { mutableStateOf(false) }
+    var isClosing by remember { mutableStateOf(false) }
+    val offsetY = remember { Animatable(0f) }
+    val scrimAlpha = remember { Animatable(0f) }
+
+    fun requestDismiss(initialVelocity: Float = 0f, afterDismiss: () -> Unit = {}) {
+        if (isClosing) return
+        isClosing = true
+        scope.launch {
+            val targetY = (sheetHeightPx.takeIf { it > 0f } ?: 1200f) + 60f
+            val scrimJob = launch { scrimAlpha.animateTo(0f, tween(200)) }
+            val slideJob = launch {
+                offsetY.animateTo(
+                    targetValue = targetY,
+                    animationSpec = AgyMotion.AppleSheetCloseSpring,
+                    initialVelocity = initialVelocity
+                )
+            }
+            scrimJob.join()
+            slideJob.join()
+            onDismissLatest()
+            afterDismiss()
+        }
+    }
+
+    val sheetReady = sheetHeightPx > 0f
+    LaunchedEffect(sheetReady) {
+        if (sheetReady && !entered && !isClosing) {
+            offsetY.snapTo(sheetHeightPx + 40f)
+            entered = true
+            launch { scrimAlpha.animateTo(1f, tween(220)) }
+            launch { offsetY.animateTo(0f, AgyMotion.AppleSheetOpenSpring) }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { requestDismiss() },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.apply {
+                setDimAmount(0f)
+                clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+                setWindowAnimations(0)
+                setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                @Suppress("DEPRECATION")
+                statusBarColor = android.graphics.Color.TRANSPARENT
+                @Suppress("DEPRECATION")
+                navigationBarColor = android.graphics.Color.TRANSPARENT
+            }
+        }
+
+        val nestedScrollConnection = remember {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (isClosing || source != NestedScrollSource.UserInput) return Offset.Zero
+                    val deltaY = available.y
+                    if (deltaY < 0f && offsetY.value > 0f) {
+                        val consumed = deltaY.coerceAtLeast(-offsetY.value)
+                        scope.launch { offsetY.snapTo((offsetY.value + consumed).coerceAtLeast(0f)) }
+                        return Offset(0f, consumed)
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource
+                ): Offset {
+                    if (isClosing || source != NestedScrollSource.UserInput) return Offset.Zero
+                    val deltaY = available.y
+                    if (deltaY > 0f) {
+                        scope.launch { offsetY.snapTo((offsetY.value + deltaY).coerceAtLeast(0f)) }
+                        return Offset(0f, deltaY)
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    if (isClosing) return Velocity.Zero
+                    if (offsetY.value > 0f) {
+                        if (offsetY.value > sheetHeightPx * 0.28f || available.y > 1200f) {
+                            requestDismiss(initialVelocity = available.y)
+                        } else {
+                            scope.launch {
+                                offsetY.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = AgyMotion.AppleSheetOpenSpring,
+                                    initialVelocity = available.y
+                                )
+                            }
+                        }
+                        return available
+                    }
+                    return Velocity.Zero
+                }
+            }
+        }
+
+        val skirtPx = with(density) { 80.dp.toPx() }
+        val sheetShape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.44f * scrimAlpha.value.coerceIn(0f, 1f)))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        enabled = !isClosing
+                    ) { requestDismiss() }
+            )
+
+            Surface(
+                shape = sheetShape,
+                color = containerColor,
+                shadowElevation = 0.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { sheetHeightPx = it.height.toFloat() }
+                    .graphicsLayer {
+                        alpha = if (entered) 1f else 0f
+                        translationY = offsetY.value
+                    }
+                    .drawBehind {
+                        if (entered) {
+                            drawRect(
+                                color = containerColor,
+                                topLeft = Offset(0f, size.height - 2f),
+                                size = Size(size.width, skirtPx)
+                            )
+                        }
+                    }
+                    .nestedScroll(nestedScrollConnection)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .draggable(
+                                orientation = Orientation.Vertical,
+                                enabled = !isClosing,
+                                state = rememberDraggableState { delta ->
+                                    scope.launch {
+                                        val cur = offsetY.value
+                                        val next = if (cur + delta < 0f) {
+                                            (cur + delta * 0.18f).coerceAtLeast(-skirtPx * 0.7f)
+                                        } else {
+                                            cur + delta
+                                        }
+                                        offsetY.snapTo(next)
+                                    }
+                                },
+                                onDragStopped = { velocity ->
+                                    if (!isClosing) {
+                                        if (offsetY.value > sheetHeightPx * 0.28f || velocity > 1200f) {
+                                            requestDismiss(initialVelocity = velocity)
+                                        } else {
+                                            scope.launch {
+                                                offsetY.animateTo(
+                                                    targetValue = 0f,
+                                                    animationSpec = AgyMotion.AppleSheetOpenSpring,
+                                                    initialVelocity = velocity
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                            .padding(top = 10.dp, bottom = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(36.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(handleColor)
+                        )
+                    }
+
+                    val sheetScope = remember {
+                        AppleSheetScope { after -> requestDismiss(afterDismiss = after) }
+                    }
+                    sheetScope.content()
+                }
+            }
+        }
+    }
+}
+
+class AppleDrawerState(initialOpen: Boolean = false) {
+    internal val animatable = Animatable(if (initialOpen) 1f else 0f)
+    var isDragging by mutableStateOf(false)
+        internal set
+
+    val progress: Float
+        get() = animatable.value
+
+    val isOpen: Boolean
+        get() = animatable.targetValue >= 0.5f
+
+    suspend fun open(initialVelocity: Float = 0f) {
+        isDragging = false
+        animatable.animateTo(
+            targetValue = 1f,
+            animationSpec = AgyMotion.AppleDrawerOpenSpring,
+            initialVelocity = initialVelocity
+        )
+    }
+
+    suspend fun close(initialVelocity: Float = 0f) {
+        isDragging = false
+        animatable.animateTo(
+            targetValue = 0f,
+            animationSpec = AgyMotion.AppleDrawerCloseSpring,
+            initialVelocity = initialVelocity
+        )
+    }
+}
+
+@Composable
+fun rememberAppleDrawerState(initialOpen: Boolean = false): AppleDrawerState {
+    return remember { AppleDrawerState(initialOpen) }
+}
+
+/**
+ * Q-elastic spring drawer with parallax + scale main content coupling, interactive edge drag,
+ * and a 56dp left overscroll skirt so overshoot never exposes a gap at the left edge.
+ */
+@Composable
+fun AppleSpringDrawer(
+    drawerState: AppleDrawerState,
+    drawerWidth: Dp = 304.dp,
+    drawerContainerColor: Color,
+    drawerCornerRadius: Dp = 28.dp,
+    gesturesEnabled: Boolean = true,
+    drawerContent: @Composable () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val skirtDp = 56.dp
+    val drawerWidthPx = with(density) { drawerWidth.toPx() }.coerceAtLeast(1f)
+    val skirtPx = with(density) { skirtDp.toPx() }
+    val isDarkContainer = drawerContainerColor.luminance() < 0.5f
+
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
+
+    fun snapDrag(deltaPx: Float) {
+        scope.launch {
+            drawerState.isDragging = true
+            val cur = drawerState.animatable.value
+            val deltaProgress = deltaPx / drawerWidthPx
+            val next = if (cur + deltaProgress > 1f) {
+                (1f + ((cur + deltaProgress) - 1f) * 0.22f).coerceAtMost(1.12f)
+            } else {
+                (cur + deltaProgress).coerceAtLeast(0f)
+            }
+            drawerState.animatable.snapTo(next)
+        }
+    }
+
+    fun finishDrag(velocityPx: Float) {
+        scope.launch {
+            val vNorm = velocityPx / drawerWidthPx
+            val shouldOpen = when {
+                velocityPx > 650f -> true
+                velocityPx < -650f -> false
+                else -> drawerState.animatable.value >= 0.40f
+            }
+            if (shouldOpen) {
+                drawerState.open(initialVelocity = vNorm)
+            } else {
+                drawerState.close(initialVelocity = vNorm)
+            }
+        }
+    }
+
+    val p = drawerState.progress
+    val drawerMounted = p > 0.002f || drawerState.isDragging
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (abs(p) > 0.0005f || drawerState.isDragging) {
+                        translationX = drawerWidthPx * 0.16f * p
+                        val s = (1f - 0.035f * p).coerceIn(0.95f, 1.015f)
+                        scaleX = s
+                        scaleY = s
+                    }
+                }
+        ) {
+            content()
+        }
+
+        if (gesturesEnabled && p <= 0.002f && !drawerState.isDragging) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .padding(top = 110.dp, bottom = 140.dp)
+                    .width(24.dp)
+                    .draggable(
+                        orientation = Orientation.Horizontal,
+                        state = rememberDraggableState { snapDrag(it) },
+                        onDragStarted = { drawerState.isDragging = true },
+                        onDragStopped = { finishDrag(it) }
+                    )
+            )
+        }
+
+        if (drawerMounted) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f * p.coerceIn(0f, 1f)))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { scope.launch { drawerState.close() } }
+                    .then(
+                        if (gesturesEnabled) {
+                            Modifier.draggable(
+                                orientation = Orientation.Horizontal,
+                                state = rememberDraggableState { snapDrag(it) },
+                                onDragStarted = { drawerState.isDragging = true },
+                                onDragStopped = { finishDrag(it) }
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+            )
+
+            Surface(
+                shape = RoundedCornerShape(topEnd = drawerCornerRadius, bottomEnd = drawerCornerRadius),
+                color = drawerContainerColor,
+                shadowElevation = 0.dp,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .width(drawerWidth + skirtDp)
+                    .graphicsLayer {
+                        translationX = -skirtPx + (p - 1f) * drawerWidthPx
+                    }
+                    .applePopoverShadow(cornerRadius = drawerCornerRadius, isDark = isDarkContainer)
+                    .then(
+                        if (gesturesEnabled) {
+                            Modifier.draggable(
+                                orientation = Orientation.Horizontal,
+                                state = rememberDraggableState { snapDrag(it) },
+                                onDragStarted = { drawerState.isDragging = true },
+                                onDragStopped = { finishDrag(it) }
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = skirtDp)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
+                    drawerContent()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Elastic Apple spring pop-in entrance for AlertDialogs and custom Dialog Surfaces.
+ */
+fun Modifier.appleDialogEntrance(): Modifier = composed {
+    val density = LocalDensity.current
+    val scale = remember { Animatable(0.84f) }
+    val alpha = remember { Animatable(0f) }
+    val offsetY = remember { Animatable(14f) }
+
+    LaunchedEffect(Unit) {
+        launch { scale.animateTo(1f, AgyMotion.AppleDialogScaleSpring) }
+        launch { alpha.animateTo(1f, tween(120)) }
+        launch { offsetY.animateTo(0f, AgyMotion.AppleDialogScaleSpring) }
+    }
+
+    val offsetPx = with(density) { offsetY.value.dp.toPx() }
+    this.graphicsLayer {
+        scaleX = scale.value
+        scaleY = scale.value
+        this.alpha = alpha.value
+        translationY = offsetPx
+    }
+}
+
+/**
+ * Tactile spring bounce entrance for ModalBottomSheet contents.
+ */
+fun Modifier.appleSheetEntrance(): Modifier = composed {
+    val density = LocalDensity.current
+    val scale = remember { Animatable(0.95f) }
+    val offsetY = remember { Animatable(28f) }
+
+    LaunchedEffect(Unit) {
+        launch { scale.animateTo(1f, AgyMotion.AppleSheetSpring) }
+        launch { offsetY.animateTo(0f, AgyMotion.AppleSheetSpring) }
+    }
+
+    val offsetPx = with(density) { offsetY.value.dp.toPx() }
+    this.graphicsLayer {
+        transformOrigin = TransformOrigin(0.5f, 1f)
+        scaleX = scale.value
+        scaleY = scale.value
+        translationY = offsetPx
+    }
+}
+
+/**
+ * Clickable modifier with Apple iOS Q-elastic spring press scale feedback.
+ */
+fun Modifier.appleSpringPress(
+    pressedScale: Float = 0.93f,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+): Modifier = composed {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (enabled && isPressed) pressedScale else 1f,
+        animationSpec = AgyMotion.ApplePressScaleSpring,
+        label = "appleSpringPressScale"
+    )
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .clickable(
+            enabled = enabled,
+            interactionSource = interactionSource,
+            indication = null,
+            onClick = onClick
+        )
+}
+
+/**
+ * Pure spring press-scale modifier for IconButtons or controls that manage their own InteractionSource.
+ */
+fun Modifier.applePressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.90f,
+    enabled: Boolean = true
+): Modifier = composed {
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (enabled && isPressed) pressedScale else 1f,
+        animationSpec = AgyMotion.ApplePressScaleSpring,
+        label = "applePressScale"
+    )
+    this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}

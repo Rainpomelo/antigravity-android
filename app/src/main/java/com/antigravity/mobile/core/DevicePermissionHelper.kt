@@ -1,0 +1,458 @@
+package com.antigravity.mobile.core
+
+import android.Manifest
+import android.app.AppOpsManager
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import android.os.Process
+import android.provider.Settings
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
+
+data class DevicePermissionItem(
+    val id: String,
+    val title: String,
+    val purpose: String,
+    val granted: Boolean?,
+    val grantedLabel: String = "已授权",
+    val deniedLabel: String = "未授权",
+    val unknownLabel: String = "去设置"
+)
+
+object DevicePermissionHelper {
+
+    const val ID_ACCESSIBILITY = "accessibility"
+    const val ADB_GRANT_SECURE_SETTINGS_CMD =
+        "adb shell pm grant com.antigravity.mobile android.permission.WRITE_SECURE_SETTINGS"
+
+    private const val ID_NOTIFICATIONS = "notifications"
+    private const val ID_PROMOTED_NOTIFICATIONS = "promoted_notifications"
+    private const val ID_BATTERY = "battery"
+    private const val ID_STORAGE = "storage"
+    private const val ID_MIUI_AUTOSTART = "miui_autostart"
+    private const val ID_MIUI_BG_POPUP = "miui_bg_popup"
+    private const val ID_ROOT = "root"
+
+    private const val OP_MIUI_AUTO_START = 10008
+    private const val OP_MIUI_BACKGROUND_START_ACTIVITY = 10021
+    private const val ACTION_MIUI_AUTO_START = "miui.intent.action.OP_AUTO_START"
+    private const val ACTION_MIUI_APP_PERM_EDITOR = "miui.intent.action.APP_PERM_EDITOR"
+    private const val ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS =
+        "android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS"
+
+    private val accRestoreMutex = Mutex()
+
+    private val ROOT_MANAGER_PACKAGES = listOf(
+        "com.sukisu.nova",
+        "com.rifsxd.ksunext",
+        "me.weishu.kernelsu",
+        "com.topjohnwu.magisk",
+        "me.bmax.apatch"
+    )
+
+    fun inspectSyncPermissions(
+        context: Context,
+        rootGranted: Boolean? = null,
+        autoKeepEnabled: Boolean = true
+    ): List<DevicePermissionItem> {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val pkg = context.packageName
+
+        val items = mutableListOf<DevicePermissionItem>()
+
+        val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED && (nm?.areNotificationsEnabled() != false)
+        } else {
+            nm?.areNotificationsEnabled() ?: true
+        }
+        items += DevicePermissionItem(
+            id = ID_NOTIFICATIONS,
+            title = "通知权限",
+            purpose = "用于显示任务完成提醒、前台引擎运行状态及超级岛通知通道",
+            granted = notifGranted
+        )
+
+        if (Build.VERSION.SDK_INT >= 36) {
+            val promotedGranted = runCatching { nm?.canPostPromotedNotifications() }.getOrNull()
+            items += DevicePermissionItem(
+                id = ID_PROMOTED_NOTIFICATIONS,
+                title = "超级岛 / 实时焦点通知",
+                purpose = "用于在状态栏与锁屏展示超级岛实时胶囊进度，随时点击呼出浮窗",
+                granted = promotedGranted
+            )
+        }
+
+        val accEnabled = isAccessibilityEnabled(context)
+        val accModeLabel = when {
+            autoKeepEnabled && rootGranted == true -> "已开启 · ROOT"
+            autoKeepEnabled && hasWriteSecureSettings(context) -> "已开启 · ADB"
+            else -> "已开启 · 手动"
+        }
+        items += DevicePermissionItem(
+            id = ID_ACCESSIBILITY,
+            title = "无障碍权限检测",
+            purpose = "用于普通模式截屏、点击、滑动、中文输入，以及穿透浮窗和通知读取并直接点击底层控件",
+            granted = accEnabled,
+            grantedLabel = accModeLabel,
+            deniedLabel = "未开启"
+        )
+
+        val batteryIgnored = runCatching { pm?.isIgnoringBatteryOptimizations(pkg) == true }.getOrDefault(false)
+        items += DevicePermissionItem(
+            id = ID_BATTERY,
+            title = "忽略电池优化（后台保活）",
+            purpose = "用于防止息屏或切后台时系统杀掉本地引擎进程，保障长任务不断连",
+            granted = batteryIgnored
+        )
+
+        val storageGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+        items += DevicePermissionItem(
+            id = ID_STORAGE,
+            title = "所有文件访问权限",
+            purpose = "用于普通模式下直接读写手机存储 (/sdcard) 中的工作区项目与各类文件",
+            granted = storageGranted
+        )
+
+        if (hasMiuiPermEditor(context) || canResolveAction(context, ACTION_MIUI_AUTO_START)) {
+            items += DevicePermissionItem(
+                id = ID_MIUI_AUTOSTART,
+                title = "自启动（HyperOS / MIUI）",
+                purpose = "允许系统在后台自动拉起本地引擎与无障碍服务，降低被杀后掉线概率",
+                granted = checkMiuiOpAllowed(context, OP_MIUI_AUTO_START)
+            )
+        }
+
+        if (hasMiuiPermEditor(context)) {
+            items += DevicePermissionItem(
+                id = ID_MIUI_BG_POPUP,
+                title = "后台弹出界面（HyperOS / MIUI）",
+                purpose = "用于任务在后台执行时跨应用拉起目标软件、链接或快捷浮窗",
+                granted = checkMiuiOpAllowed(context, OP_MIUI_BACKGROUND_START_ACTIVITY)
+            )
+        }
+
+        return items
+    }
+
+    fun buildRootItem(rootGranted: Boolean?): DevicePermissionItem = DevicePermissionItem(
+        id = ID_ROOT,
+        title = "ROOT 超级用户权限",
+        purpose = "用于 ROOT 模式系统级终端、后台虚拟屏 (--vd)、单图层透视截图 (shot --app) 及系统开关控制",
+        granted = rootGranted,
+        unknownLabel = "检测中"
+    )
+
+    suspend fun checkRootGranted(): Boolean = withContext(Dispatchers.IO) {
+        val (code, out) = runSuCommand("id", timeoutMs = 1500L)
+        code == 0 && out.contains("uid=0")
+    }
+
+    /**
+     * Ensures AgyAccessibilityService is enabled in Settings.Secure (and bound),
+     * preserving all other enabled accessibility services intact.
+     * Self-grants WRITE_SECURE_SETTINGS via su once when available so later restores
+     * run directly in-process in a few milliseconds.
+     */
+    suspend fun ensureAccessibilityEnabledViaRoot(context: Context): Boolean = withContext(Dispatchers.IO) {
+        if (AgyAccessibilityService.instance != null && isAccessibilityServiceListedEnabled(context)) {
+            return@withContext true
+        }
+        accRestoreMutex.withLock {
+            if (AgyAccessibilityService.instance != null && isAccessibilityServiceListedEnabled(context)) {
+                return@withLock true
+            }
+            val appCtx = context.applicationContext
+            val pkg = appCtx.packageName
+            val targetEntry = "$pkg/.core.AgyAccessibilityService"
+            val targetClass = AgyAccessibilityService::class.java.name
+
+            val raw = Settings.Secure.getString(
+                appCtx.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ).orEmpty()
+
+            val entries = raw.split(':')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+            val others = entries.filter { entry ->
+                val cn = ComponentName.unflattenFromString(entry)
+                if (cn != null) cn.packageName != pkg else !entry.startsWith("$pkg/")
+            }
+            val alreadyListed = entries.any { entry ->
+                val cn = ComponentName.unflattenFromString(entry)
+                cn != null && cn.packageName == pkg && cn.className == targetClass
+            }
+
+            val withoutSelf = others.joinToString(":")
+            val withSelf = (others + targetEntry).joinToString(":")
+
+            if (!hasWriteSecureSettings(appCtx)) {
+                runSuCommand("pm grant $pkg android.permission.WRITE_SECURE_SETTINGS")
+            }
+
+            if (alreadyListed && AgyAccessibilityService.instance == null) {
+                writeSecureAccessibility(appCtx, withoutSelf, enabledFlag = if (others.isNotEmpty()) 1 else 0)
+                delay(150L)
+            }
+            return@withLock writeSecureAccessibility(appCtx, withSelf, enabledFlag = 1)
+        }
+    }
+
+    /**
+     * Disables only AgyAccessibilityService while keeping all other accessibility services intact.
+     * Returns true if disabled via WRITE_SECURE_SETTINGS or su; false if system Settings UI is needed.
+     */
+    suspend fun disableAccessibility(context: Context): Boolean = withContext(Dispatchers.IO) {
+        accRestoreMutex.withLock {
+            val appCtx = context.applicationContext
+            val pkg = appCtx.packageName
+            val raw = Settings.Secure.getString(
+                appCtx.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ).orEmpty()
+            val others = raw.split(':')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                .filter { entry ->
+                    val cn = ComponentName.unflattenFromString(entry)
+                    if (cn != null) cn.packageName != pkg else !entry.startsWith("$pkg/")
+                }
+            val withoutSelf = others.joinToString(":")
+            val enabledFlag = if (others.isNotEmpty()) 1 else 0
+            writeSecureAccessibility(appCtx, withoutSelf, enabledFlag = enabledFlag)
+        }
+    }
+
+    fun isAccessibilityEnabled(context: Context): Boolean =
+        AgyAccessibilityService.instance != null || isAccessibilityServiceListedEnabled(context)
+
+    fun openPermissionSettings(context: Context, id: String, currentlyGranted: Boolean?) {
+        val pkg = context.packageName
+        when (id) {
+            ID_NOTIFICATIONS -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg),
+                        appDetailsIntent(pkg)
+                    )
+                )
+            }
+
+            ID_PROMOTED_NOTIFICATIONS -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg),
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg),
+                        appDetailsIntent(pkg)
+                    )
+                )
+            }
+
+            ID_ACCESSIBILITY -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                        Intent(Settings.ACTION_SETTINGS)
+                    )
+                )
+            }
+
+            ID_BATTERY -> {
+                val candidates = if (currentlyGranted != true) {
+                    listOf(
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$pkg")),
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        appDetailsIntent(pkg)
+                    )
+                } else {
+                    listOf(
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        appDetailsIntent(pkg)
+                    )
+                }
+                startFirstResolvableIntent(context, candidates)
+            }
+
+            ID_STORAGE -> {
+                val candidates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    listOf(
+                        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$pkg")),
+                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        appDetailsIntent(pkg)
+                    )
+                } else {
+                    listOf(appDetailsIntent(pkg))
+                }
+                startFirstResolvableIntent(context, candidates)
+            }
+
+            ID_MIUI_AUTOSTART -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(ACTION_MIUI_AUTO_START),
+                        Intent(ACTION_MIUI_APP_PERM_EDITOR).putExtra("extra_pkgname", pkg),
+                        appDetailsIntent(pkg)
+                    )
+                )
+            }
+
+            ID_MIUI_BG_POPUP -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(ACTION_MIUI_APP_PERM_EDITOR).putExtra("extra_pkgname", pkg),
+                        appDetailsIntent(pkg)
+                    )
+                )
+            }
+
+            ID_ROOT -> {
+                val launchIntent = ROOT_MANAGER_PACKAGES.firstNotNullOfOrNull { managerPkg ->
+                    runCatching { context.packageManager.getLaunchIntentForPackage(managerPkg) }.getOrNull()
+                }
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val launched = runCatching { context.startActivity(launchIntent) }.isSuccess
+                    if (launched) return
+                }
+                Toast.makeText(
+                    context,
+                    "请在 SukiSU / KernelSU / Magisk 管理器中授予本应用 ROOT 权限",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun openDeveloperOptions(context: Context) {
+        startFirstResolvableIntent(
+            context,
+            listOf(
+                Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
+                Intent(Settings.ACTION_DEVICE_INFO_SETTINGS),
+                Intent(Settings.ACTION_SETTINGS)
+            )
+        )
+    }
+
+    fun hasWriteSecureSettings(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun writeSecureAccessibility(
+        context: Context,
+        servicesValue: String,
+        enabledFlag: Int = 1
+    ): Boolean {
+        if (hasWriteSecureSettings(context)) {
+            val directOk = runCatching {
+                val putServices = Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    servicesValue
+                )
+                val putEnabled = Settings.Secure.putInt(
+                    context.contentResolver,
+                    Settings.Secure.ACCESSIBILITY_ENABLED,
+                    enabledFlag
+                )
+                putServices && putEnabled
+            }.getOrDefault(false)
+            if (directOk) return true
+        }
+        val escaped = servicesValue.replace("'", "'\\''")
+        val (code, _) = runSuCommand(
+            "settings put secure enabled_accessibility_services '$escaped' && settings put secure accessibility_enabled $enabledFlag"
+        )
+        return code == 0
+    }
+
+    private fun runSuCommand(command: String, timeoutMs: Long = 1500L): Pair<Int, String> =
+        runCatching {
+            val proc = ProcessBuilder("su", "-c", command)
+                .redirectErrorStream(true)
+                .start()
+            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return@runCatching -1 to ""
+            }
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            proc.exitValue() to out
+        }.getOrDefault(-1 to "")
+
+    private fun isAccessibilityServiceListedEnabled(context: Context): Boolean {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        val targetClass = AgyAccessibilityService::class.java.name
+        return enabled.split(':').any { entry ->
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) return@any false
+            val cn = ComponentName.unflattenFromString(trimmed)
+            cn != null && cn.packageName == context.packageName && cn.className == targetClass
+        }
+    }
+
+    private fun hasMiuiPermEditor(context: Context): Boolean =
+        canResolveAction(context, ACTION_MIUI_APP_PERM_EDITOR)
+
+    private fun canResolveAction(context: Context, action: String): Boolean {
+        val intent = Intent(action)
+        return runCatching {
+            context.packageManager.resolveActivity(intent, 0) != null
+        }.getOrDefault(false)
+    }
+
+    private fun checkMiuiOpAllowed(context: Context, opCode: Int): Boolean? {
+        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return null
+        return runCatching {
+            val method = AppOpsManager::class.java.getMethod(
+                "checkOpNoThrow",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            )
+            val mode = method.invoke(appOps, opCode, Process.myUid(), context.packageName) as? Int
+                ?: return@runCatching null
+            mode == AppOpsManager.MODE_ALLOWED
+        }.getOrNull()
+    }
+
+    private fun appDetailsIntent(pkg: String): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
+
+    private fun startFirstResolvableIntent(context: Context, candidates: List<Intent>) {
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val launched = runCatching { context.startActivity(intent) }.isSuccess
+            if (launched) return
+        }
+    }
+}

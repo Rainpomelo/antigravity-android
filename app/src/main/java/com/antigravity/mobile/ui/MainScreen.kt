@@ -1,0 +1,1901 @@
+package com.antigravity.mobile.ui
+
+import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.antigravity.mobile.core.ChatMessage
+import com.antigravity.mobile.core.ConnectionState
+import com.antigravity.mobile.core.ExecutionMode
+import com.antigravity.mobile.core.ParticleScope
+import com.antigravity.mobile.core.QuickPermissionPreset
+import com.antigravity.mobile.core.SessionSummary
+import com.antigravity.mobile.core.ThemeMode
+import com.antigravity.mobile.ui.components.*
+import com.antigravity.mobile.ui.theme.AgyMotion
+import com.antigravity.mobile.ui.theme.agyColors
+import kotlinx.coroutines.launch
+import kotlin.random.Random
+
+private val WELCOME_GREETINGS = listOf(
+    "需要我为你做些什么？",
+    "你好，今天想做些什么？",
+    "有什么我可以帮你的？",
+    "今天想聊点什么？",
+    "今天想从哪里开始？",
+    "准备好开始了吗？",
+    "有什么新的想法？",
+    "今天有什么计划？"
+)
+
+@Composable
+fun MainScreen(vm: MainViewModel) {
+    val c = agyColors()
+    val state by vm.uiState.collectAsStateWithLifecycle()
+    val settingsState by vm.settingsState.collectAsStateWithLifecycle()
+    val logs by vm.logs.collectAsStateWithLifecycle()
+
+    val drawerState = rememberAppleDrawerState(initialOpen = false)
+    val scope = rememberCoroutineScope()
+    val listState = key(state.currentSessionId, state.sessionLoadedVersion) {
+        rememberLazyListState(initialFirstVisibleItemIndex = state.messages.size)
+    }
+
+    var inputText by remember { mutableStateOf("") }
+    var showModelSheet by remember { mutableStateOf(false) }
+    var showSettingsScreen by remember { mutableStateOf(false) }
+    var showCwdDialog by remember { mutableStateOf(false) }
+    var showPermissionMenu by remember { mutableStateOf(false) }
+    var showContextSheet by remember { mutableStateOf(false) }
+    var actionSheetSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var renameTargetSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var deleteTargetSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var showCliUpdateSheet by remember { mutableStateOf(false) }
+    var showAccountQuotaSheet by remember { mutableStateOf(false) }
+    val expandedWorkspaces = remember { mutableStateMapOf<String, Boolean>() }
+
+    var newChatNonce by remember { mutableIntStateOf(0) }
+    var greetingIndex by remember { mutableIntStateOf(Random.nextInt(WELCOME_GREETINGS.size)) }
+    var lastGreetingKey by remember { mutableStateOf<Triple<String?, Boolean, Int>?>(null) }
+    val isEmptyChat = state.messages.isEmpty() && !state.isLoadingSession
+    LaunchedEffect(state.currentSessionId, isEmptyChat, newChatNonce) {
+        val key = Triple(state.currentSessionId, isEmptyChat, newChatNonce)
+        if (lastGreetingKey != null && isEmptyChat && key != lastGreetingKey) {
+            var next = Random.nextInt(WELCOME_GREETINGS.size)
+            if (WELCOME_GREETINGS.size > 1 && next == greetingIndex) {
+                next = (next + 1) % WELCOME_GREETINGS.size
+            }
+            greetingIndex = next
+        }
+        lastGreetingKey = key
+    }
+
+    val filteredSlashCommands = remember(inputText, state.slashCommands) {
+        if (!inputText.startsWith("/") || inputText.contains(" ") || inputText.contains("\n")) {
+            emptyList()
+        } else {
+            val q = inputText.removePrefix("/")
+            state.slashCommands.filter {
+                q.isEmpty() ||
+                    it.name.contains(q, ignoreCase = true) ||
+                    it.description.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    fun openCliUpdateSheet() {
+        showCliUpdateSheet = true
+        if (state.cliUpdate.latestVersion == null) {
+            vm.checkCliUpdate()
+        }
+        vm.loadCliUpdateChangelog()
+    }
+
+    fun submitCurrentInput() {
+        val txt = inputText.trim()
+        when (txt) {
+            "/clear" -> {
+                inputText = ""
+                vm.newConversation()
+                return
+            }
+        }
+        if (txt.isNotEmpty() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty()) {
+            inputText = ""
+            if (state.isStreaming && state.attachedImages.isEmpty() && state.attachedFiles.isEmpty()) {
+                vm.sendSteeringMessage(txt)
+            } else {
+                vm.sendMessage(txt)
+            }
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.attachImageUri(uri)
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.attachFileUri(uri)
+    }
+
+    val settingsProgress by animateFloatAsState(
+        targetValue = if (showSettingsScreen) 1f else 0f,
+        animationSpec = AgyMotion.ApplePageSpringFloat,
+        label = "settingsPushPop"
+    )
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (settingsProgress > 0.001f) {
+                        translationX = -size.width * 0.22f * settingsProgress
+                        val s = 1f - 0.045f * settingsProgress
+                        scaleX = s
+                        scaleY = s
+                    }
+                }
+        ) {
+    val lastMsgKey = state.messages.lastOrNull()?.let {
+        when (it) {
+            is ChatMessage.UserMessage -> it.id + it.text.length
+            is ChatMessage.AssistantMessage -> it.id + it.blocks.sumOf { b -> b.toString().length }
+        }
+    }
+    var settledLoadedKey by remember { mutableStateOf<Pair<String?, Int>?>(null) }
+    LaunchedEffect(state.currentSessionId, state.sessionLoadedVersion, state.messages.size, lastMsgKey) {
+        if (state.isLoadingSession || state.messages.isEmpty()) return@LaunchedEffect
+        val loadedKey = state.currentSessionId to state.sessionLoadedVersion
+        if (settledLoadedKey != loadedKey) {
+            settledLoadedKey = loadedKey
+            listState.scrollToItem(state.messages.size)
+        } else {
+            val visibleLast = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            if ((state.isStreaming || visibleLast >= state.messages.size - 2) && !listState.isScrollInProgress) {
+                listState.scrollToItem(state.messages.size)
+            }
+        }
+    }
+
+    val currentModelName = remember(state.configOptions) {
+        val modelOpt = state.configOptions.firstOrNull {
+            it.category == "model" || it.id.contains("model", ignoreCase = true)
+        }
+        modelOpt?.choices?.firstOrNull { it.value == modelOpt.currentValue }?.name
+            ?: modelOpt?.currentValue?.takeIf { it.isNotBlank() }
+            ?: "默认模型"
+    }
+
+    val statusDotColor = when (state.connectionState) {
+        ConnectionState.READY -> c.green
+        ConnectionState.CONNECTING -> c.amber
+        ConnectionState.AUTH_REQUIRED, ConnectionState.ERROR -> c.red
+        ConnectionState.DISCONNECTED -> c.textMuted
+    }
+
+    AppleSpringDrawer(
+        drawerState = drawerState,
+        drawerWidth = 304.dp,
+        drawerContainerColor = c.surface,
+        drawerCornerRadius = 28.dp,
+        gesturesEnabled = !showSettingsScreen,
+        drawerContent = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GeminiSparkleIcon(size = 20.dp)
+                            Text(
+                                "Antigravity",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.textPrimary
+                            )
+                        }
+                        IconButton(onClick = { vm.refreshSessions() }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    // Google M3 Extended Tonal FAB ("发起新对话")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.secondaryContainer)
+                            .clickable {
+                                newChatNonce++
+                                vm.newConversation()
+                                scope.launch { drawerState.close() }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSecondaryContainer, modifier = Modifier.size(17.dp))
+                        Text("发起新对话", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.onSecondaryContainer)
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showCwdDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = "工作区", tint = c.textSecondary, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = state.workspaceCwd,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = c.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (state.additionalDirs.isNotEmpty()) {
+                            Text(
+                                text = "+${state.additionalDirs.size}",
+                                fontSize = 11.sp,
+                                color = c.textMuted
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(16.dp))
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 6.dp, top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "近期对话",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.textMuted
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { vm.toggleGroupSessionsByWorkspace() }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderCopy,
+                                contentDescription = null,
+                                tint = if (state.groupSessionsByWorkspace) c.accent else c.textMuted,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (state.groupSessionsByWorkspace) "按工作区" else "全部列表",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (state.groupSessionsByWorkspace) c.accent else c.textMuted
+                            )
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (state.sessions.isEmpty()) {
+                            item {
+                                Text(
+                                    text = "暂无历史对话",
+                                    fontSize = 13.sp,
+                                    color = c.textMuted,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
+                                )
+                            }
+                        } else if (state.groupSessionsByWorkspace) {
+                            val pinnedList = state.sessions.filter { it.isPinned }
+                            if (pinnedList.isNotEmpty()) {
+                                item(key = "hdr_pinned") {
+                                    Text(
+                                        text = "已置顶",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.accent,
+                                        modifier = Modifier.padding(start = 10.dp, top = 4.dp, bottom = 2.dp)
+                                    )
+                                }
+                                items(pinnedList, key = { "pin_${it.sessionId}" }) { s ->
+                                    DrawerSessionRow(
+                                        session = s,
+                                        selected = s.sessionId == state.currentSessionId,
+                                        showCwdSubtitle = true,
+                                        onClick = {
+                                            vm.openSession(s)
+                                            scope.launch { drawerState.close() }
+                                        },
+                                        onLongClick = { actionSheetSession = s },
+                                        onMoreClick = { actionSheetSession = s }
+                                    )
+                                }
+                            }
+
+                            val unpinnedList = state.sessions.filterNot { it.isPinned }
+                            val groups = unpinnedList
+                                .groupBy { it.cwd.ifBlank { "默认工作区" } }
+                                .entries
+                                .sortedWith(
+                                    compareByDescending<Map.Entry<String, List<SessionSummary>>> { it.key == state.workspaceCwd }
+                                        .thenByDescending { it.value.size }
+                                )
+
+                            groups.forEach { (cwdPath, groupList) ->
+                                val isExpanded = expandedWorkspaces[cwdPath] ?: (cwdPath == state.workspaceCwd || groups.size <= 3)
+                                val isActiveWs = cwdPath == state.workspaceCwd
+                                item(key = "wshdr_$cwdPath") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (isExpanded || isActiveWs) c.surfaceElevated else Color.Transparent)
+                                            .clickable { expandedWorkspaces[cwdPath] = !isExpanded }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.FolderOpen,
+                                                contentDescription = null,
+                                                tint = if (isActiveWs) c.accent else c.textMuted,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = cwdPath.substringAfterLast('/').ifEmpty { cwdPath },
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isActiveWs) c.textPrimary else c.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "${groupList.size}",
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = c.textMuted
+                                            )
+                                            val wsChevronRot by animateFloatAsState(
+                                                targetValue = if (isExpanded) 180f else 0f,
+                                                animationSpec = AgyMotion.AppleChevronSpring,
+                                                label = "wsChevronRot"
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.ExpandMore,
+                                                contentDescription = null,
+                                                tint = c.textMuted,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .graphicsLayer { rotationZ = wsChevronRot }
+                                            )
+                                        }
+                                    }
+                                }
+                                item(key = "ws_body_$cwdPath") {
+                                    AnimatedVisibility(
+                                        visible = isExpanded,
+                                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(130)),
+                                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            groupList.forEach { s ->
+                                                DrawerSessionRow(
+                                                    session = s,
+                                                    selected = s.sessionId == state.currentSessionId,
+                                                    showCwdSubtitle = false,
+                                                    onClick = {
+                                                        vm.openSession(s)
+                                                        scope.launch { drawerState.close() }
+                                                    },
+                                                    onLongClick = { actionSheetSession = s },
+                                                    onMoreClick = { actionSheetSession = s }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            items(state.sessions, key = { "flat_${it.sessionId}" }) { s ->
+                                DrawerSessionRow(
+                                    session = s,
+                                    selected = s.sessionId == state.currentSessionId,
+                                    showCwdSubtitle = true,
+                                    onClick = {
+                                        vm.openSession(s)
+                                        scope.launch { drawerState.close() }
+                                    },
+                                    onLongClick = { actionSheetSession = s },
+                                    onMoreClick = { actionSheetSession = s }
+                                )
+                            }
+                        }
+                    }
+
+                    // Compact Account Profile & Live Quota Card
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(c.surfaceElevated)
+                            .clickable {
+                                scope.launch { drawerState.close() }
+                                vm.refreshAccountAndQuota(force = false)
+                                showAccountQuotaSheet = true
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            AccountAvatar(profile = state.accountProfile, size = 34.dp)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    val accountTitle = state.accountProfile.displayName.ifBlank {
+                                        state.accountProfile.email.ifBlank {
+                                            if (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING) {
+                                                "正在读取账号..."
+                                            } else {
+                                                "未登录账号"
+                                            }
+                                        }
+                                    }
+                                    AnimatedEllipsisText(
+                                        text = accountTitle,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        animate = state.accountProfile.displayName.isBlank() &&
+                                            state.accountProfile.email.isBlank() &&
+                                            (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING)
+                                    )
+                                    if (state.accountProfile.tierName.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(c.accentContainer)
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = shortTierBadge(state.accountProfile.tierName),
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = c.onAccentContainer,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                                if (state.accountProfile.email.isNotBlank()) {
+                                    Text(
+                                        text = state.accountProfile.email,
+                                        fontSize = 11.sp,
+                                        color = c.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = "查看额度",
+                                tint = c.textMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        if (state.quotaSummary.groups.isNotEmpty()) {
+                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.65f))
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                state.quotaSummary.groups.take(3).forEach { grp ->
+                                    val shortGrp = when (grp.groupName.trim().lowercase()) {
+                                        "gemini models" -> "Gemini"
+                                        "claude and gpt models" -> "Claude·GPT"
+                                        else -> grp.displayName
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = shortGrp,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            @Composable
+                                            fun miniPct(prefix: String, pct: Int?) {
+                                                if (pct == null) return
+                                                val pColor = when {
+                                                    pct <= 15 -> c.red
+                                                    pct <= 35 -> c.amber
+                                                    else -> c.textSecondary
+                                                }
+                                                Text(
+                                                    text = "$prefix $pct%",
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = if (pct <= 15) FontWeight.SemiBold else FontWeight.Medium,
+                                                    color = pColor
+                                                )
+                                            }
+                                            miniPct("5h", grp.fiveHour?.remainingPercent)
+                                            if (grp.fiveHour != null && grp.weekly != null) {
+                                                Text("·", fontSize = 10.sp, color = c.textMuted)
+                                            }
+                                            miniPct("周", grp.weekly?.remainingPercent)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (state.quotaSummary.isLoading) {
+                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.65f))
+                            AnimatedEllipsisText(
+                                text = "正在读取实时额度...",
+                                fontSize = 11.sp,
+                                color = c.textMuted
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 0.6.dp, color = c.border)
+                    val verText = state.engineVersion.ifBlank { state.cliUpdate.currentVersion }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                scope.launch { drawerState.close() }
+                                vm.loadSettingsCenter()
+                                showSettingsScreen = true
+                            }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Icon(Icons.Rounded.Settings, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(19.dp))
+                            Text("设置", fontSize = 14.sp, color = c.textPrimary)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (state.cliUpdate.hasUpdate) c.accentContainer else c.surfaceElevated)
+                                    .clickable { openCliUpdateSheet() }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    "v$verText",
+                                    fontSize = 11.sp,
+                                    color = if (state.cliUpdate.hasUpdate) c.onAccentContainer else c.textMuted,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                if (state.cliUpdate.hasUpdate) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(c.accent)
+                                    )
+                                }
+                            }
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+        }
+    ) {
+        val isDarkTheme = when (state.themeMode) {
+            ThemeMode.DARK -> true
+            ThemeMode.LIGHT -> false
+            ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        }
+        val showParticles = !showSettingsScreen && settingsProgress < 0.95f && when (state.particleConfig.scope) {
+            ParticleScope.OFF -> false
+            ParticleScope.WELCOME_ONLY -> isEmptyChat
+            ParticleScope.ALL_CHAT -> true
+        }
+        val particleAlpha by animateFloatAsState(
+            targetValue = if (!showParticles) 0f else if (isEmptyChat) 1f else state.particleConfig.chatAlpha,
+            animationSpec = tween(durationMillis = 320),
+            label = "particleBgAlpha"
+        )
+        val particleTouch = remember { ParticleTouchController() }
+        val glassBackdrop = rememberSoftGlassBackdropState()
+        var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(c.bg)
+                .onSizeChanged { containerSize = it }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            val first = ev.changes.firstOrNull()
+                            if (first != null && containerSize.width > 0 && containerSize.height > 0) {
+                                val isDown = ev.changes.any { it.pressed }
+                                particleTouch.update(
+                                    nx = first.position.x / containerSize.width.toFloat(),
+                                    ny = first.position.y / containerSize.height.toFloat(),
+                                    isDown = isDown
+                                )
+                            }
+                        }
+                    }
+                }
+        ) {
+            if (particleAlpha > 0.01f) {
+                AntigravityParticlesLayer(
+                    isDark = isDarkTheme,
+                    config = state.particleConfig,
+                    alpha = particleAlpha,
+                    touchController = particleTouch,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(modifier = Modifier.fillMaxSize()) {
+                val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                val topBarClearanceDp = statusTopDp + 64.dp
+
+                // Main content area + persistent Gemini-Web centered-to-docked composer (backdrop source)
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .softGlassBackdropSource(glassBackdrop)
+                ) {
+                    val density = LocalDensity.current
+                    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+                    val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+                    val emptyRestingSpace by animateDpAsState(
+                        targetValue = if (isEmptyChat) (maxHeight * 0.34f).coerceAtLeast(0.dp) else 0.dp,
+                        animationSpec = tween(durationMillis = 420, easing = AgyMotion.EmphasizedDecelerate),
+                        label = "composerEmptyRestingSpace"
+                    )
+                    val imeLift = if (isEmptyChat && imeBottomDp > 0.dp) imeBottomDp + 8.dp else imeBottomDp
+                    val bottomSpacerHeight = maxOf(emptyRestingSpace + navBottomDp, imeLift)
+
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        val chatVisualMode = when {
+                            state.isLoadingSession -> 0
+                            isEmptyChat -> 1
+                            else -> 2
+                        }
+                        AnimatedContent(
+                            targetState = chatVisualMode,
+                            transitionSpec = {
+                                (fadeIn(tween(180)) + scaleIn(
+                                    initialScale = 0.96f,
+                                    animationSpec = AgyMotion.AppleTabScaleSpring
+                                )) togetherWith (fadeOut(tween(130)) + scaleOut(
+                                    targetScale = 0.97f,
+                                    animationSpec = tween(140)
+                                ))
+                            },
+                            label = "chatModeTransition",
+                            modifier = Modifier.weight(1f).fillMaxWidth()
+                        ) { mode ->
+                            when (mode) {
+                                0 -> Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(top = topBarClearanceDp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp,
+                                        color = c.accent
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = "正在加载历史消息...",
+                                        fontSize = 13.sp,
+                                        color = c.textMuted
+                                    )
+                                }
+                                1 -> Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(top = topBarClearanceDp)
+                                ) {
+                                    MinimalEmptyState(greetingIndex = greetingIndex)
+                                }
+                                else -> {
+                                    val canRetryNow = state.connectionState == ConnectionState.READY && !state.isStreaming
+                                    LazyColumn(
+                                        state = listState,
+                                        contentPadding = PaddingValues(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = topBarClearanceDp + 6.dp,
+                                            bottom = 14.dp
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        items(state.messages, key = { it.id }) { msg ->
+                                            when (msg) {
+                                                is ChatMessage.UserMessage -> UserMessageBubble(msg = msg)
+                                                is ChatMessage.AssistantMessage -> AssistantMessageCard(
+                                                    msg = msg,
+                                                    canRetry = canRetryNow,
+                                                    onRetry = { vm.retryAssistantMessage(msg.id) }
+                                                )
+                                            }
+                                        }
+                                        item(key = "__chat_bottom_anchor__") {
+                                            Spacer(Modifier.height(1.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                    // Slash commands auto-popup (only when typing /...)
+                    AnimatedVisibility(
+                        visible = filteredSlashCommands.isNotEmpty(),
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                    ) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                                .heightIn(max = 188.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(c.surfaceElevated)
+                        ) {
+                            items(filteredSlashCommands) { cmd ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            inputText = "/${cmd.name} "
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("/${cmd.name}", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = c.accent, fontFamily = FontFamily.Monospace)
+                                    Text(cmd.description, fontSize = 12.5.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+
+                    // Google Gemini Floating Composer Pill (borderless tonal elevation)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .clip(RoundedCornerShape(28.dp))
+                            .background(c.surfaceElevated)
+                    ) {
+                if (state.attachedFiles.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        itemsIndexed(state.attachedFiles) { idx, f ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.surfaceSubtle)
+                                    .clickable { vm.removeAttachedFile(idx) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(Icons.Rounded.Description, contentDescription = null, tint = c.accent, modifier = Modifier.size(13.dp))
+                                Text(f.name, fontSize = 12.sp, color = c.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    }
+                }
+
+                if (state.attachedImages.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(state.attachedImages) { idx, img ->
+                            Box(modifier = Modifier.size(58.dp)) {
+                                val bmp = remember(img.previewBytes) {
+                                    BitmapFactory.decodeByteArray(img.previewBytes, 0, img.previewBytes.size)?.asImageBitmap()
+                                }
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(14.dp))
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(3.dp)
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .clickable { vm.removeAttachedImage(idx) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 14.dp)
+                ) {
+                    if (inputText.isEmpty()) {
+                        Text(
+                            text = if (state.isStreaming) "运行中，可输入插话引导..." else "问问 Antigravity，或输入 / 命令",
+                            fontSize = 15.5.sp,
+                            color = c.textMuted
+                        )
+                    }
+                    BasicTextField(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        textStyle = TextStyle(
+                            fontSize = 15.5.sp,
+                            lineHeight = 23.sp,
+                            color = c.textPrimary
+                        ),
+                        cursorBrush = SolidColor(c.accent),
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        val imageBtnInteraction = remember { MutableInteractionSource() }
+                        val fileBtnInteraction = remember { MutableInteractionSource() }
+                        IconButton(
+                            onClick = {
+                                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                            interactionSource = imageBtnInteraction,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .applePressScale(imageBtnInteraction, pressedScale = 0.86f)
+                        ) {
+                            Icon(Icons.Rounded.Image, contentDescription = "添加图片", tint = c.textSecondary, modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                            interactionSource = fileBtnInteraction,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .applePressScale(fileBtnInteraction, pressedScale = 0.86f)
+                        ) {
+                            Icon(Icons.Rounded.AttachFile, contentDescription = "添加文件", tint = c.textSecondary, modifier = Modifier.size(20.dp))
+                        }
+                        if (state.connectionState == ConnectionState.READY || state.contextMaxTokens > 0L) {
+                            val fraction = if (state.contextMaxTokens > 0L) {
+                                (state.contextUsedTokens.toFloat() / state.contextMaxTokens.toFloat()).coerceIn(0f, 1f)
+                            } else 0f
+                            val pct = (fraction * 100f).toInt().coerceIn(0, 100)
+                            val ringColor = when {
+                                pct >= 90 -> c.red
+                                pct >= 75 -> c.amber
+                                else -> c.accent
+                            }
+                            val pctTextColor = when {
+                                pct >= 90 -> c.red
+                                pct >= 75 -> c.amber
+                                else -> c.textSecondary
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .appleSpringPress(pressedScale = 0.90f) { showContextSheet = true }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                val trackColor = c.borderStrong.copy(alpha = 0.55f)
+                                Canvas(modifier = Modifier.size(15.dp)) {
+                                    val strokeWidth = 2.dp.toPx()
+                                    drawArc(
+                                        color = trackColor,
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        style = Stroke(width = strokeWidth)
+                                    )
+                                    if (fraction > 0f) {
+                                        drawArc(
+                                            color = ringColor,
+                                            startAngle = -90f,
+                                            sweepAngle = 360f * fraction,
+                                            useCenter = false,
+                                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "$pct%",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                    color = pctTextColor
+                                )
+                            }
+                        }
+                    }
+
+                    val canSend = state.connectionState == ConnectionState.READY &&
+                        (inputText.isNotBlank() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty())
+                    val modeVal = state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
+                        ?.currentValue.orEmpty().lowercase()
+                    val activePreset = when {
+                        modeVal.contains("plan") -> QuickPermissionPreset.PLAN
+                        !state.autoApprove && modeVal.contains("accept") -> QuickPermissionPreset.ACCEPT_EDITS
+                        !state.autoApprove -> QuickPermissionPreset.DEFAULT
+                        else -> QuickPermissionPreset.TURBO
+                    }
+                    fun presetIcon(p: QuickPermissionPreset) = when (p) {
+                        QuickPermissionPreset.TURBO -> Icons.Rounded.Bolt
+                        QuickPermissionPreset.DEFAULT -> Icons.Rounded.Lock
+                        QuickPermissionPreset.ACCEPT_EDITS -> Icons.Rounded.EditNote
+                        QuickPermissionPreset.PLAN -> Icons.Rounded.Visibility
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.BottomEnd) {
+                            val permChevronRot by animateFloatAsState(
+                                targetValue = if (showPermissionMenu) 180f else 0f,
+                                animationSpec = AgyMotion.AppleChevronSpring,
+                                label = "permChevronRot"
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .appleSpringPress(
+                                        pressedScale = 0.90f,
+                                        enabled = !state.isSwitchingMode
+                                    ) {
+                                        showPermissionMenu = !showPermissionMenu
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = presetIcon(activePreset),
+                                    contentDescription = null,
+                                    tint = if (activePreset == QuickPermissionPreset.TURBO) c.accent else c.textSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = activePreset.label,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.textSecondary,
+                                    maxLines = 1
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = c.textMuted,
+                                    modifier = Modifier
+                                        .size(15.dp)
+                                        .graphicsLayer { rotationZ = permChevronRot }
+                                )
+                            }
+
+                            val density = LocalDensity.current
+                            AppleSpringPopup(
+                                expanded = showPermissionMenu,
+                                onDismissRequest = { showPermissionMenu = false },
+                                alignment = Alignment.BottomEnd,
+                                offset = IntOffset(
+                                    with(density) { 26.dp.roundToPx() },
+                                    -with(density) { 14.dp.roundToPx() }
+                                ),
+                                transformOrigin = TransformOrigin(0.92f, 1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(
+                                        start = 26.dp,
+                                        end = 26.dp,
+                                        top = 20.dp,
+                                        bottom = 28.dp
+                                    )
+                                ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(20.dp),
+                                                color = if (c.isDark) c.surfaceElevated else c.bg,
+                                                shadowElevation = 0.dp,
+                                                border = BorderStroke(
+                                                    0.6.dp,
+                                                    c.border.copy(alpha = if (c.isDark) 0.70f else 0.85f)
+                                                ),
+                                                modifier = Modifier
+                                                    .width(248.dp)
+                                                    .applePopoverShadow(cornerRadius = 20.dp, isDark = c.isDark)
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 6.dp)
+                                                ) {
+                                                    QuickPermissionPreset.entries.forEach { preset ->
+                                                    val isSel = preset == activePreset
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clip(RoundedCornerShape(14.dp))
+                                                                .background(
+                                                                    if (isSel) c.accentContainer.copy(alpha = 0.72f) else Color.Transparent
+                                                                )
+                                                                .clickable {
+                                                                    showPermissionMenu = false
+                                                                    vm.setQuickPermissionPreset(preset)
+                                                                }
+                                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = presetIcon(preset),
+                                                                contentDescription = null,
+                                                                tint = if (isSel) c.onAccentContainer else c.textSecondary,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Column(modifier = Modifier.weight(1f)) {
+                                                                Text(
+                                                                    text = preset.label,
+                                                                    fontSize = 13.sp,
+                                                                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                                                                    color = if (isSel) c.onAccentContainer else c.textPrimary
+                                                                )
+                                                                Text(
+                                                                    text = preset.subtitle,
+                                                                    fontSize = 11.sp,
+                                                                    lineHeight = 14.sp,
+                                                                    color = if (isSel) {
+                                                                        c.onAccentContainer.copy(alpha = 0.8f)
+                                                                    } else {
+                                                                        c.textMuted
+                                                                    },
+                                                                    maxLines = 2
+                                                                )
+                                                            }
+                                                            if (isSel) {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.Check,
+                                                                    contentDescription = null,
+                                                                    tint = c.onAccentContainer,
+                                                                    modifier = Modifier.size(16.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                        when {
+                            state.isStreaming -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (canSend) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(CircleShape)
+                                                .background(c.accent)
+                                                .appleSpringPress(pressedScale = 0.88f) { submitCurrentInput() },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Rounded.ArrowUpward, contentDescription = "插话引导", tint = c.onAccent, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(CircleShape)
+                                            .background(c.redBg)
+                                            .appleSpringPress(pressedScale = 0.88f) { vm.cancelGeneration() },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                            else -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(if (canSend) c.accent else c.surfaceSubtle)
+                                        .appleSpringPress(pressedScale = 0.88f, enabled = canSend) { submitCurrentInput() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.ArrowUpward,
+                                        contentDescription = "发送",
+                                        tint = if (canSend) c.onAccent else c.textMuted,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                    }
+
+                    Spacer(modifier = Modifier.height(bottomSpacerHeight))
+                }
+            }
+
+            // Subtle top status-bar mist so scrolled messages stay clear of clock/battery icons
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(statusTopDp + 16.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to c.bg.copy(alpha = 0.94f),
+                                0.62f to c.bg.copy(alpha = 0.72f),
+                                1.0f to Color.Transparent
+                            )
+                        )
+                    )
+            )
+
+            // Floating Header Overlay: 3 HyperOS 4 Soft-Glow Glass buttons + status banner
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box {
+                            HyperSoftGlassSurface(
+                                backdrop = glassBackdrop,
+                                isDark = isDarkTheme,
+                                baseBg = c.bg,
+                                shape = CircleShape,
+                                cornerRadiusDp = 20.dp,
+                                onClick = { scope.launch { drawerState.open() } },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Menu,
+                                    contentDescription = "菜单",
+                                    tint = c.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            if (state.cliUpdate.hasUpdate) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(c.accent)
+                                )
+                            }
+                        }
+
+                        Box(contentAlignment = Alignment.TopStart) {
+                            HyperSoftGlassSurface(
+                                backdrop = glassBackdrop,
+                                isDark = isDarkTheme,
+                                baseBg = c.bg,
+                                shape = RoundedCornerShape(999.dp),
+                                cornerRadiusDp = 20.dp,
+                                onClick = { showModelSheet = !showModelSheet },
+                                modifier = Modifier.height(40.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(statusDotColor)
+                                    )
+                                    Text(
+                                        text = currentModelName,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp)
+                                    )
+                                    val modelChevronRot by animateFloatAsState(
+                                        targetValue = if (showModelSheet) 180f else 0f,
+                                        animationSpec = AgyMotion.AppleChevronSpring,
+                                        label = "modelChevronRot"
+                                    )
+                                    Icon(
+                                        Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = null,
+                                        tint = c.textMuted,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .graphicsLayer { rotationZ = modelChevronRot }
+                                    )
+                                }
+                            }
+
+                            ModelDropdownPopup(
+                                expanded = showModelSheet,
+                                currentModelName = currentModelName,
+                                statusDotColor = statusDotColor,
+                                options = state.configOptions,
+                                onSelectOption = { cid, valId ->
+                                    vm.setConfigOption(cid, valId)
+                                },
+                                onDismiss = { showModelSheet = false }
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val isRoot = state.mode == ExecutionMode.ROOT
+                        val isModeBusy = state.isSwitchingMode || state.connectionState == ConnectionState.CONNECTING
+                        HyperSoftGlassSurface(
+                            backdrop = glassBackdrop,
+                            isDark = isDarkTheme,
+                            baseBg = c.bg,
+                            shape = RoundedCornerShape(999.dp),
+                            cornerRadiusDp = 20.dp,
+                            enabled = !isModeBusy,
+                            onClick = {
+                                vm.switchMode(if (isRoot) ExecutionMode.NORMAL else ExecutionMode.ROOT)
+                            },
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .alpha(if (isModeBusy) 0.55f else 1f)
+                                    .padding(horizontal = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (isModeBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = c.textPrimary
+                                    )
+                                } else if (isRoot) {
+                                    Icon(
+                                        Icons.Rounded.Shield,
+                                        contentDescription = null,
+                                        tint = c.accent,
+                                        modifier = Modifier.size(13.5.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (isRoot) "ROOT" else "普通",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Actionable status / auth banner directly below floating header
+                AnimatedVisibility(
+                    visible = state.connectionState != ConnectionState.READY || state.bannerMessage != null || state.authUrl != null,
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                ) {
+                    val isAlert = state.connectionState == ConnectionState.ERROR || state.connectionState == ConnectionState.AUTH_REQUIRED
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (isAlert) c.redBg else c.surfaceElevated)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AnimatedEllipsisText(
+                            text = state.bannerMessage ?: state.statusText,
+                            fontSize = 13.sp,
+                            color = if (isAlert) c.red else c.textSecondary,
+                            animate = !isAlert
+                        )
+                        if (state.connectionState == ConnectionState.AUTH_REQUIRED ||
+                            state.authUrl != null ||
+                            state.connectionState == ConnectionState.ERROR ||
+                            state.connectionState == ConnectionState.DISCONNECTED
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (state.connectionState == ConnectionState.AUTH_REQUIRED) {
+                                    if (state.mode == ExecutionMode.NORMAL) {
+                                        SmallActionPill("从 Root 同步账号", primary = true) { vm.syncRootAuth() }
+                                    }
+                                    SmallActionPill("Google 登录", primary = state.mode == ExecutionMode.ROOT) { vm.startOAuthLogin() }
+                                }
+                                state.authUrl?.let { url ->
+                                    SmallActionPill("打开浏览器授权", primary = true) { vm.openExternalUrl(url) }
+                                }
+                                if (state.connectionState == ConnectionState.ERROR || state.connectionState == ConnectionState.DISCONNECTED) {
+                                    SmallActionPill("重连", primary = true) { vm.connectAndReady() }
+                                    SmallActionPill("日志", primary = false) {
+                                        vm.loadSettingsCenter()
+                                        showSettingsScreen = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    state.pendingPermission?.let { req ->
+        PermissionApprovalDialog(req = req, onSelect = { vm.respondPermission(it) })
+    }
+
+    state.pendingElicitation?.let { req ->
+        ElicitationFormDialog(
+            req = req,
+            onSubmit = { content -> vm.respondElicitation("accept", content) },
+            onCancel = { vm.respondElicitation("cancel", null) }
+        )
+    }
+
+    if (showCwdDialog) {
+        WorkspaceDialog(
+            current = state.workspaceCwd,
+            additionalDirs = state.additionalDirs,
+            onConfirm = { cwd, extra ->
+                showCwdDialog = false
+                vm.updateWorkspaceAndDirs(cwd, extra)
+            },
+            onDismiss = { showCwdDialog = false }
+        )
+    }
+
+    if (showContextSheet) {
+        ContextUsageSheet(
+            usedTokens = state.contextUsedTokens,
+            maxTokens = state.contextMaxTokens,
+            usageStats = state.usageStats,
+            canCompact = state.connectionState == ConnectionState.READY && !state.isStreaming,
+            onCompact = {
+                showContextSheet = false
+                vm.sendMessage("/compact")
+            },
+            onDismiss = { showContextSheet = false }
+        )
+    }
+
+    actionSheetSession?.let { sess ->
+        SessionActionSheet(
+            session = sess,
+            onTogglePin = {
+                actionSheetSession = null
+                vm.togglePinSession(sess.sessionId)
+            },
+            onRename = {
+                actionSheetSession = null
+                renameTargetSession = sess
+            },
+            onDelete = {
+                actionSheetSession = null
+                deleteTargetSession = sess
+            },
+            onDismiss = { actionSheetSession = null }
+        )
+    }
+
+    renameTargetSession?.let { sess ->
+        RenameSessionDialog(
+            session = sess,
+            onConfirm = { newTitle ->
+                renameTargetSession = null
+                vm.renameSession(sess.sessionId, newTitle)
+            },
+            onDismiss = { renameTargetSession = null }
+        )
+    }
+
+    deleteTargetSession?.let { sess ->
+        DeleteSessionConfirmDialog(
+            session = sess,
+            onConfirm = {
+                deleteTargetSession = null
+                vm.deleteSession(sess.sessionId)
+            },
+            onDismiss = { deleteTargetSession = null }
+        )
+    }
+        }
+
+        if (settingsProgress > 0.001f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.20f * settingsProgress))
+            )
+        }
+
+        if (showSettingsScreen || settingsProgress > 0.005f) {
+            val density = LocalDensity.current
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = size.width * (1f - settingsProgress)
+                        shadowElevation = with(density) { 18.dp.toPx() } * (1f - settingsProgress).coerceIn(0f, 1f)
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+            ) {
+                SettingsScreen(
+                    uiState = state,
+                    settingsState = settingsState,
+                    logs = logs,
+                    onBack = { showSettingsScreen = false },
+                    onRefreshAll = { vm.loadSettingsCenter() },
+                    onSaveGeneralAndSecurity = { cli, auto, proxy, key, theme, agent ->
+                        vm.saveAllCliSettings(cli, auto, proxy, key, theme, agent)
+                    },
+                    onThemeChangeImmediate = { vm.setThemeMode(it) },
+                    onToggleDynamicColor = { vm.setUseDynamicColor(it) },
+                    onToggleAlwaysShowSuperIsland = { vm.setAlwaysShowSuperIsland(it) },
+                    onLightPaletteChange = { vm.setLightPalette(it) },
+                    onDarkPaletteChange = { vm.setDarkPalette(it) },
+                    onParticleConfigChange = { vm.setParticleConfig(it) },
+                    onOpenCliUpdate = { openCliUpdateSheet() },
+                    onFetchModels = { vm.fetchAvailableModels() },
+                    onFetchAgents = { vm.fetchAvailableAgents() },
+                    onRefreshPlugins = { vm.refreshPlugins() },
+                    onTogglePlugin = { n, en -> vm.togglePlugin(n, en) },
+                    onInstallPlugin = { t -> vm.installPlugin(t) },
+                    onUninstallPlugin = { n -> vm.uninstallPlugin(n) },
+                    onImportPlugins = { s -> vm.importPlugins(s) },
+                    onRefreshMcp = { vm.refreshMcpServers() },
+                    onAddMcp = { n, ty, tg, args, env, hdr -> vm.addMcpServer(n, ty, tg, args, env, hdr) },
+                    onToggleMcp = { n, en -> vm.toggleMcpServer(n, en) },
+                    onRemoveMcp = { n -> vm.removeMcpServer(n) },
+                    onSaveGlobalRules = { vm.saveGlobalRules(it) },
+                    onSaveHooksJson = { vm.saveHooksJson(it) },
+                    onRefreshSkills = { vm.refreshSkills() },
+                    onToggleSkill = { n, en -> vm.toggleSkill(n, en) },
+                    onSaveSkill = { n, content, en -> vm.saveSkill(n, content, en) },
+                    onDeleteSkill = { n, en -> vm.deleteSkill(n, en) },
+                    onValidatePlugin = { target, cb -> vm.validatePlugin(target, cb) },
+                    onSyncRootToNormal = { vm.syncRootAuth() },
+                    onSyncNormalToRoot = { vm.syncNormalAuthToRoot() },
+                    onLoginOAuth = { methodId -> vm.startOAuthLogin(methodId) },
+                    onLogout = { vm.logoutAccount() },
+                    onSaveGcpConfig = { proj, loc -> vm.saveGcpConfig(proj, loc) },
+                    onLoadChangelog = { cb -> vm.loadChangelog(cb) },
+                    onRestartEngine = { vm.connectAndReady() },
+                    onStopEngine = { vm.stopEngine() },
+                    onLoadRawJson = { isCfg, cb -> vm.loadRawJson(isCfg, cb) },
+                    onSaveRawJson = { isCfg, raw -> vm.saveRawJson(isCfg, raw) },
+                    onRefreshAccountQuota = { vm.refreshAccountAndQuota(force = true) },
+                    onClearToast = { vm.clearSettingsToast() }
+                )
+            }
+        }
+    }
+
+    if (showCliUpdateSheet) {
+        CliUpdateSheet(
+            state = state.cliUpdate,
+            onCheckUpdate = { vm.checkCliUpdate() },
+            onStartUpdate = { force -> vm.performCliUpdate(forceReinstall = force) },
+            onResetToBundled = { vm.resetCliToBundled() },
+            onDismiss = { showCliUpdateSheet = false }
+        )
+    }
+
+    if (showAccountQuotaSheet) {
+        AccountQuotaSheet(
+            profile = state.accountProfile,
+            quota = state.quotaSummary,
+            mode = state.mode,
+            onRefresh = { vm.refreshAccountAndQuota(force = true) },
+            onDismiss = { showAccountQuotaSheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DrawerSessionRow(
+    session: SessionSummary,
+    selected: Boolean,
+    showCwdSubtitle: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onMoreClick: () -> Unit
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) c.accentContainer else Color.Transparent)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            if (session.isPinned) {
+                Icon(
+                    imageVector = Icons.Rounded.PushPin,
+                    contentDescription = "已置顶",
+                    tint = if (selected) c.onAccentContainer else c.accent,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = session.title,
+                    fontSize = 13.5.sp,
+                    color = if (selected) c.onAccentContainer else c.textPrimary,
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (showCwdSubtitle && session.cwd.isNotBlank()) {
+                    Text(
+                        text = session.cwd.substringAfterLast('/').ifEmpty { session.cwd },
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (selected) c.onAccentContainer.copy(alpha = 0.72f) else c.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        IconButton(
+            onClick = onMoreClick,
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                Icons.Rounded.MoreVert,
+                contentDescription = "操作菜单",
+                tint = if (selected) c.onAccentContainer else c.textMuted,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SmallActionPill(
+    label: String,
+    primary: Boolean,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (primary) c.accent else c.surfaceSubtle)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (primary) c.onAccent else c.textPrimary
+        )
+    }
+}
+
+@Composable
+private fun MinimalEmptyState(greetingIndex: Int) {
+    val c = agyColors()
+    val greeting = WELCOME_GREETINGS[greetingIndex.coerceIn(WELCOME_GREETINGS.indices)]
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 24.dp, end = 24.dp, bottom = 22.dp),
+        verticalArrangement = Arrangement.Bottom,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        GeminiSparkleIcon(size = 42.dp)
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = greeting,
+            fontSize = 25.sp,
+            lineHeight = 33.sp,
+            fontWeight = FontWeight.Normal,
+            letterSpacing = (-0.3).sp,
+            color = c.textPrimary,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun WorkspaceDialog(
+    current: String,
+    additionalDirs: List<String>,
+    onConfirm: (String, List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    var path by remember(current) { mutableStateOf(current) }
+    var extraList by remember(additionalDirs) { mutableStateOf(additionalDirs) }
+    var extraInput by remember { mutableStateOf("") }
+    val presets = listOf("/sdcard", "/sdcard/Download", "/data/adb/agy-root")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.appleDialogEntrance(),
+        shape = RoundedCornerShape(28.dp),
+        containerColor = c.surfaceElevated,
+        titleContentColor = c.textPrimary,
+        textContentColor = c.textSecondary,
+        title = { Text("工作区与附加目录", fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = path,
+                    onValueChange = { path = it },
+                    label = { Text("主工作区") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    presets.forEach { p ->
+                        val active = path == p
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (active) c.accentContainer else c.surfaceSubtle)
+                                .clickable { path = p }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                p.substringAfterLast('/').ifEmpty { p },
+                                fontSize = 11.5.sp,
+                                color = if (active) c.onAccentContainer else c.textSecondary
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(thickness = 0.6.dp, color = c.border)
+                Text("附加目录 (--add-dir)", fontSize = 12.sp, color = c.accent, fontWeight = FontWeight.Medium)
+                extraList.forEachIndexed { idx, dir ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(dir, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = c.textPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconButton(onClick = { extraList = extraList.filterIndexed { i, _ -> i != idx } }, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = extraInput,
+                        onValueChange = { extraInput = it },
+                        placeholder = { Text("/data/adb") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        enabled = extraInput.isNotBlank(),
+                        onClick = {
+                            extraList = (extraList + extraInput.trim()).distinct()
+                            extraInput = ""
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accentContainer, contentColor = c.onAccentContainer)
+                    ) { Text("添加") }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(path, extraList) },
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+            ) { Text("应用") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) }
+        }
+    )
+}

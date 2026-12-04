@@ -1,0 +1,562 @@
+package com.antigravity.mobile.core
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+
+const val BUNDLED_CLI_VERSION = "1.5.18"
+const val CLI_MANIFEST_URL =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/android_arm64.json"
+
+data class BinaryLaunchSpec(
+    val commandPrefix: List<String>,
+    val binaryPath: String,
+    val version: String,
+    val isHotUpdated: Boolean
+)
+
+data class CliUpdateManifest(
+    val version: String,
+    val url: String,
+    val sha512: String
+)
+
+data class CliChangelogSection(
+    val version: String,
+    val items: List<String>,
+    val zhItems: List<String> = emptyList()
+)
+
+fun condenseChangelogBullet(raw: String): Pair<String, String> {
+    val trimmed = raw.trim()
+    val (tag, rest) = when {
+        trimmed.startsWith("Added ", ignoreCase = true) -> "新增" to trimmed.substring(6).trim()
+        trimmed.startsWith("Improved ", ignoreCase = true) -> "优化" to trimmed.substring(9).trim()
+        trimmed.startsWith("Fixed ", ignoreCase = true) -> "修复" to trimmed.substring(6).trim()
+        trimmed.startsWith("Changed ", ignoreCase = true) -> "调整" to trimmed.substring(8).trim()
+        trimmed.startsWith("Updated ", ignoreCase = true) -> "调整" to trimmed.substring(8).trim()
+        trimmed.startsWith("Removed ", ignoreCase = true) -> "调整" to trimmed.substring(8).trim()
+        else -> "调整" to trimmed
+    }
+    val cleanText = rest
+        .replace("`", "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    return tag to cleanText
+}
+
+data class CliUpdateState(
+    val currentVersion: String = BUNDLED_CLI_VERSION,
+    val isHotUpdated: Boolean = false,
+    val latestVersion: String? = null,
+    val hasUpdate: Boolean = false,
+    val isChecking: Boolean = false,
+    val isUpdating: Boolean = false,
+    val progress: Float = 0f,
+    val statusMessage: String = "",
+    val errorMessage: String? = null,
+    val changelogSections: List<CliChangelogSection> = emptyList(),
+    val isLoadingChangelog: Boolean = false,
+    val changelogError: String? = null
+)
+
+private val ANSI_REGEX = Regex("\\u001B\\[[0-9;]*[A-Za-z]")
+private val VERSION_HEADER_REGEX = Regex("^v?(\\d+\\.\\d+\\.\\d+[^:]*)\\s*:\\s*$")
+
+fun parseCliChangelog(raw: String, maxVersions: Int = 5): List<CliChangelogSection> {
+    val clean = ANSI_REGEX.replace(raw, "")
+    val sections = mutableListOf<CliChangelogSection>()
+    var curVersion: String? = null
+    var curItems = mutableListOf<String>()
+
+    fun flush() {
+        val ver = curVersion
+        if (!ver.isNullOrBlank() && curItems.isNotEmpty()) {
+            sections += CliChangelogSection(version = ver, items = curItems.toList())
+        }
+        curItems = mutableListOf()
+    }
+
+    for (rawLine in clean.lineSequence()) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) continue
+        if (trimmed.startsWith("ERROR: logging before google.Init:") ||
+            trimmed.startsWith("Initialized Android local timezone")
+        ) {
+            continue
+        }
+        val hdrMatch = VERSION_HEADER_REGEX.matchEntire(trimmed)
+        if (hdrMatch != null) {
+            flush()
+            if (sections.size >= maxVersions) {
+                curVersion = null
+                break
+            }
+            curVersion = hdrMatch.groupValues[1].trim()
+            continue
+        }
+        if (curVersion == null) continue
+        val bulletText = when {
+            trimmed.startsWith("·") -> trimmed.removePrefix("·").trim()
+            trimmed.startsWith("•") -> trimmed.removePrefix("•").trim()
+            trimmed.startsWith("- ") -> trimmed.removePrefix("- ").trim()
+            trimmed.startsWith("* ") -> trimmed.removePrefix("* ").trim()
+            else -> null
+        }
+        if (bulletText != null) {
+            if (bulletText.isNotEmpty()) curItems += bulletText
+        } else if (curItems.isNotEmpty()) {
+            val lastIdx = curItems.lastIndex
+            curItems[lastIdx] = "${curItems[lastIdx]} $trimmed"
+        }
+    }
+    flush()
+    return sections.take(maxVersions)
+}
+
+object AgyBinaryResolver {
+
+    private const val MIN_VALID_ELF_BYTES = 10L * 1024L * 1024L
+
+    private fun updatedBinaryFile(context: Context): File =
+        File(File(context.filesDir, "bin"), "agy-bin")
+
+    private fun updatedVersionFile(context: Context): File =
+        File(File(context.filesDir, "bin"), "agy-bin.version")
+
+    fun resolve(context: Context): BinaryLaunchSpec {
+        val bundledPath = File(context.applicationInfo.nativeLibraryDir, "libagy.so").absolutePath
+        val hotFile = updatedBinaryFile(context)
+        val verFile = updatedVersionFile(context)
+        val hotVer = runCatching { verFile.readText().trim() }.getOrDefault("")
+        if (hotFile.exists() &&
+            hotFile.length() >= MIN_VALID_ELF_BYTES &&
+            hotVer.isNotBlank() &&
+            compareSemVer(hotVer, BUNDLED_CLI_VERSION) >= 0
+        ) {
+            return BinaryLaunchSpec(
+                commandPrefix = listOf("/system/bin/linker64", hotFile.absolutePath),
+                binaryPath = hotFile.absolutePath,
+                version = hotVer,
+                isHotUpdated = true
+            )
+        }
+        return BinaryLaunchSpec(
+            commandPrefix = listOf(bundledPath),
+            binaryPath = bundledPath,
+            version = BUNDLED_CLI_VERSION,
+            isHotUpdated = false
+        )
+    }
+
+    fun resetToBundled(context: Context) {
+        runCatching { updatedBinaryFile(context).delete() }
+        runCatching { updatedVersionFile(context).delete() }
+    }
+
+    fun compareSemVer(a: String, b: String): Int {
+        fun parts(v: String): List<Int> = v.trim()
+            .removePrefix("v")
+            .substringBefore('-')
+            .substringBefore('+')
+            .split('.')
+            .map { it.toIntOrNull() ?: 0 }
+
+        val pa = parts(a)
+        val pb = parts(b)
+        val maxLen = maxOf(pa.size, pb.size)
+        for (i in 0 until maxLen) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
+}
+
+class AgyUpdater(private val context: Context) {
+
+    private fun parseProxy(proxyUrl: String): Proxy {
+        val trimmed = proxyUrl.trim()
+        if (trimmed.isEmpty()) return Proxy.NO_PROXY
+        return runCatching {
+            val normalized = if ("://" in trimmed) trimmed else "http://$trimmed"
+            val uri = URI(normalized)
+            val host = uri.host ?: return Proxy.NO_PROXY
+            val defaultPort = if (uri.scheme?.startsWith("socks", ignoreCase = true) == true) 1080 else 7890
+            val port = if (uri.port > 0) uri.port else defaultPort
+            val type = if (uri.scheme?.startsWith("socks", ignoreCase = true) == true) {
+                Proxy.Type.SOCKS
+            } else {
+                Proxy.Type.HTTP
+            }
+            Proxy(type, InetSocketAddress(host, port))
+        }.getOrDefault(Proxy.NO_PROXY)
+    }
+
+    private fun openConnection(urlStr: String, proxyUrl: String): HttpURLConnection {
+        val proxy = parseProxy(proxyUrl)
+        val url = URL(urlStr)
+        val conn = (if (proxy == Proxy.NO_PROXY) url.openConnection() else url.openConnection(proxy)) as HttpURLConnection
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 20_000
+        conn.readTimeout = 60_000
+        conn.setRequestProperty("User-Agent", "AntigravityMobile/${BUNDLED_CLI_VERSION}")
+        return conn
+    }
+
+    private fun hasCjk(text: String): Boolean =
+        text.any { it in '\u4E00'..'\u9FFF' }
+
+    private fun cleanZhBullet(tag: String, translated: String): String {
+        var s = translated.trim()
+            .removePrefix("·")
+            .removePrefix("•")
+            .replace(Regex("\\s+([，。；：！？、）])"), "$1")
+            .trimEnd('。', ' ')
+        for (prefix in listOf("已添加", "添加了", "新增了", "增加了", "已修复", "修复了", "改进了", "优化了", "已优化", "已调整", "调整了")) {
+            if (s.startsWith(prefix)) {
+                s = s.removePrefix(prefix).trimStart('：', ':', ' ')
+                break
+            }
+        }
+        return "$tag：$s"
+    }
+
+    private fun translateViaGoogle(
+        condensed: List<Pair<String, String>>,
+        proxyUrl: String
+    ): List<String>? = runCatching {
+        val payload = condensed.joinToString("\n") { it.second }
+        val endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t"
+        val conn = openConnection(endpoint, proxyUrl).apply {
+            connectTimeout = 3_500
+            readTimeout = 5_000
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        }
+        try {
+            val formBody = "q=" + URLEncoder.encode(payload, "UTF-8")
+            conn.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(formBody) }
+            val code = conn.responseCode
+            if (code !in 200..299) error("HTTP $code")
+            val rawResp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val segs = JSONArray(rawResp).getJSONArray(0)
+            val sb = StringBuilder()
+            for (i in 0 until segs.length()) {
+                val seg = segs.optJSONArray(i) ?: continue
+                sb.append(seg.optString(0, ""))
+            }
+            val lines = sb.toString().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            val mapped = condensed.mapIndexed { idx, (tag, orig) ->
+                val rawZh = lines.getOrNull(idx)?.takeIf { hasCjk(it) }
+                if (rawZh != null) cleanZhBullet(tag, rawZh) else "$tag: $orig"
+            }
+            mapped.takeIf { list -> list.any { hasCjk(it.substringAfter("：", "")) } }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
+    private fun splitForMyMemory(text: String, maxChars: Int = 420): List<String> {
+        if (text.length <= maxChars) return listOf(text)
+        val chunks = mutableListOf<String>()
+        var remaining = text.trim()
+        while (remaining.length > maxChars) {
+            val dotIdx = remaining.lastIndexOf(". ", maxChars)
+            val cutAt = when {
+                dotIdx >= 80 -> dotIdx + 1
+                else -> remaining.lastIndexOf(' ', maxChars).takeIf { it >= 80 } ?: maxChars
+            }
+            chunks += remaining.substring(0, cutAt).trim()
+            remaining = remaining.substring(cutAt).trim()
+        }
+        if (remaining.isNotEmpty()) chunks += remaining
+        return chunks
+    }
+
+    private fun translateChunkViaMyMemory(chunk: String, proxyUrl: String): String? = runCatching {
+        val endpoint = "https://api.mymemory.translated.net/get?q=" +
+            URLEncoder.encode(chunk, "UTF-8") +
+            "&langpair=en%7Czh-CN"
+        val conn = openConnection(endpoint, proxyUrl).apply {
+            connectTimeout = 6_000
+            readTimeout = 8_000
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val text = JSONObject(body)
+                .optJSONObject("responseData")
+                ?.optString("translatedText", "")
+                ?.trim()
+                .orEmpty()
+            text.takeIf { it.isNotBlank() && hasCjk(it) }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
+    private suspend fun translateViaMyMemory(
+        condensed: List<Pair<String, String>>,
+        proxyUrl: String
+    ): List<String>? = coroutineScope {
+        val results = condensed.map { (tag, orig) ->
+            async(Dispatchers.IO) {
+                val chunks = splitForMyMemory(orig)
+                val translatedChunks = chunks.mapNotNull { translateChunkViaMyMemory(it, proxyUrl) }
+                val zh = if (translatedChunks.size == chunks.size) {
+                    translatedChunks.joinToString(" ")
+                } else {
+                    null
+                }
+                if (zh != null) cleanZhBullet(tag, zh) else "$tag: $orig"
+            }
+        }.awaitAll()
+        results.takeIf { list -> list.any { hasCjk(it.substringAfter("：", "")) } }
+    }
+
+    suspend fun translateChangelogItemsToZh(
+        items: List<String>,
+        proxyUrl: String
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val condensed = items.map { condenseChangelogBullet(it) }
+            if (condensed.isEmpty()) return@runCatching emptyList()
+            translateViaGoogle(condensed, proxyUrl)
+                ?: translateViaMyMemory(condensed, proxyUrl)
+                ?: error("翻译服务暂不可达")
+        }
+    }
+
+    suspend fun fetchManifest(proxyUrl: String): Result<CliUpdateManifest> = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = openConnection(CLI_MANIFEST_URL, proxyUrl)
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("检查更新失败 (HTTP $code)")
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val json = JSONObject(body)
+                val version = json.getString("version").trim()
+                val url = json.getString("url").trim()
+                val sha512 = json.optString("sha512", "").trim()
+                if (version.isEmpty() || url.isEmpty()) {
+                    error("更新清单字段缺失")
+                }
+                CliUpdateManifest(version = version, url = url, sha512 = sha512)
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    suspend fun downloadAndInstall(
+        manifest: CliUpdateManifest,
+        proxyUrl: String,
+        onProgress: (fraction: Float, stageText: String) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val binDir = File(context.filesDir, "bin").apply { mkdirs() }
+        val tmpArchive = File(context.cacheDir, "agy_update_${System.currentTimeMillis()}.tar.gz")
+        val tmpBin = File(binDir, "agy-bin.new")
+        val targetBin = File(binDir, "agy-bin")
+        val targetVer = File(binDir, "agy-bin.version")
+
+        try {
+            onProgress(0.02f, "正在连接下载服务器...")
+            val conn = openConnection(manifest.url, proxyUrl)
+            val digest = MessageDigest.getInstance("SHA-512")
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("下载失败 (HTTP $code)")
+                }
+                val totalBytes = conn.contentLengthLong
+                var downloaded = 0L
+                var lastReportMs = 0L
+                val buf = ByteArray(64 * 1024)
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
+                    FileOutputStream(tmpArchive).use { out ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 200L) {
+                                lastReportMs = now
+                                val mbDone = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
+                                if (totalBytes > 0L) {
+                                    val mbTotal = String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))
+                                    val frac = (downloaded.toFloat() / totalBytes.toFloat() * 0.85f).coerceIn(0.02f, 0.85f)
+                                    onProgress(frac, "正在下载 v${manifest.version} ($mbDone / $mbTotal MB)")
+                                } else {
+                                    onProgress(0.45f, "正在下载 v${manifest.version} ($mbDone MB)")
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            onProgress(0.88f, "正在校验 SHA-512 完整性...")
+            if (manifest.sha512.isNotBlank()) {
+                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actualHex.equals(manifest.sha512.trim(), ignoreCase = true)) {
+                    error("SHA-512 校验不匹配，已中止安装")
+                }
+            }
+
+            onProgress(0.92f, "正在解压 CLI 内核...")
+            extractLargestElfFromTarGz(tmpArchive, tmpBin)
+            tmpBin.setReadable(true, false)
+            tmpBin.setExecutable(true, false)
+
+            onProgress(0.97f, "正在校验新内核...")
+            val checkProc = ProcessBuilder("/system/bin/linker64", tmpBin.absolutePath, "--version")
+                .redirectErrorStream(true)
+                .start()
+            val checkOut = checkProc.inputStream.bufferedReader().readText().trim()
+            val finished = checkProc.waitFor(10, TimeUnit.SECONDS)
+            if (!finished) {
+                checkProc.destroyForcibly()
+                error("新内核启动自检超时")
+            }
+            if (checkProc.exitValue() != 0) {
+                error("新内核自检失败 (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}")
+            }
+
+            if (targetBin.exists()) targetBin.delete()
+            if (!tmpBin.renameTo(targetBin)) {
+                tmpBin.copyTo(targetBin, overwrite = true)
+                tmpBin.delete()
+                targetBin.setReadable(true, false)
+                targetBin.setExecutable(true, false)
+            }
+            targetVer.writeText(manifest.version)
+            onProgress(1.0f, "更新完成")
+            Result.success(manifest.version)
+        } catch (e: Exception) {
+            runCatching { tmpBin.delete() }
+            Result.failure(e)
+        } finally {
+            runCatching { tmpArchive.delete() }
+        }
+    }
+
+    private fun extractLargestElfFromTarGz(archiveFile: File, destFile: File) {
+        var bestSize = 0L
+        val hdr = ByteArray(512)
+        val buf = ByteArray(64 * 1024)
+        GZIPInputStream(BufferedInputStream(FileInputStream(archiveFile), 64 * 1024), 64 * 1024).use { gis ->
+            while (readExact(gis, hdr, 512)) {
+                if (hdr.all { it == 0.toByte() }) break
+                val typeFlag = hdr[156].toInt().toChar()
+                val size = parseTarSize(hdr, 124, 12)
+                val pad = ((512L - (size % 512L)) % 512L)
+                val isRegular = typeFlag == '0' || typeFlag == '\u0000'
+
+                if (isRegular && size >= 4L && size > bestSize) {
+                    val magic = ByteArray(4)
+                    if (!readExact(gis, magic, 4)) error("压缩包损坏：提前结束")
+                    val isElf = magic[0] == 0x7F.toByte() &&
+                        magic[1] == 'E'.code.toByte() &&
+                        magic[2] == 'L'.code.toByte() &&
+                        magic[3] == 'F'.code.toByte()
+
+                    if (isElf) {
+                        FileOutputStream(destFile).use { out ->
+                            out.write(magic)
+                            var remaining = size - 4L
+                            while (remaining > 0L) {
+                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                val n = gis.read(buf, 0, toRead)
+                                if (n <= 0) error("压缩包损坏：ELF 数据截断")
+                                out.write(buf, 0, n)
+                                remaining -= n
+                            }
+                        }
+                        bestSize = size
+                    } else {
+                        skipExact(gis, size - 4L)
+                    }
+                    if (pad > 0L) skipExact(gis, pad)
+                } else {
+                    if (size > 0L) skipExact(gis, size)
+                    if (pad > 0L) skipExact(gis, pad)
+                }
+            }
+        }
+        if (bestSize < 10L * 1024L * 1024L || !destFile.exists()) {
+            error("未在安装包中找到有效的 ARM64 ELF 可执行文件")
+        }
+    }
+
+    private fun parseTarSize(hdr: ByteArray, offset: Int, length: Int): Long {
+        val first = hdr[offset].toInt() and 0xFF
+        if ((first and 0x80) != 0) {
+            // GNU base-256 size encoding
+            var value = 0L
+            for (i in 1 until length) {
+                value = (value shl 8) or (hdr[offset + i].toLong() and 0xFFL)
+            }
+            return value
+        }
+        val sb = StringBuilder()
+        for (i in 0 until length) {
+            val b = hdr[offset + i].toInt() and 0xFF
+            if (b == 0 || b == ' '.code) {
+                if (sb.isNotEmpty()) break
+                continue
+            }
+            sb.append(b.toChar())
+        }
+        return sb.toString().toLongOrNull(8) ?: 0L
+    }
+
+    private fun readExact(input: InputStream, buffer: ByteArray, count: Int): Boolean {
+        var offset = 0
+        while (offset < count) {
+            val n = input.read(buffer, offset, count - offset)
+            if (n < 0) return false
+            offset += n
+        }
+        return true
+    }
+
+    private fun skipExact(input: InputStream, count: Long) {
+        var remaining = count
+        val scratch = ByteArray(16 * 1024)
+        while (remaining > 0L) {
+            val toRead = minOf(scratch.size.toLong(), remaining).toInt()
+            val n = input.read(scratch, 0, toRead)
+            if (n < 0) break
+            remaining -= n
+        }
+    }
+}

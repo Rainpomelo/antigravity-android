@@ -1,0 +1,765 @@
+package com.antigravity.mobile.core
+
+import android.content.Context
+import android.system.Os
+import java.io.File
+import java.nio.file.Files
+
+object BundledTools {
+
+    private val DIRECT_TOOLS = listOf(
+        "bash" to "libbash.so",
+        "jq" to "libjq.so",
+        "rg" to "librg.so",
+        "busybox" to "libbusybox.so"
+    )
+
+    // Applets missing from stock Android /system/bin; avoids shadowing curl, sh, tar, ps, ip, etc.
+    private val BUSYBOX_APPLETS = listOf(
+        "awk", "wget", "unzip", "xz", "xzcat", "unxz",
+        "bzip2", "bunzip2", "patch", "tree", "less", "strings", "vi"
+    )
+
+    private fun ensureSymlink(linkFile: File, targetFile: File) {
+        if (!targetFile.exists()) return
+        runCatching {
+            val path = linkFile.toPath()
+            if (Files.isSymbolicLink(path) || !linkFile.exists()) {
+                Files.deleteIfExists(path)
+                Os.symlink(targetFile.absolutePath, linkFile.absolutePath)
+            }
+        }
+    }
+
+    fun ensureNormalToolsBin(context: Context, homeDir: File): File {
+        val binDir = File(homeDir, "bin").apply { mkdirs() }
+        val libDir = File(context.applicationInfo.nativeLibraryDir)
+        DIRECT_TOOLS.forEach { (cmdName, soName) ->
+            ensureSymlink(File(binDir, cmdName), File(libDir, soName))
+        }
+        val busyboxLib = File(libDir, "libbusybox.so")
+        BUSYBOX_APPLETS.forEach { applet ->
+            ensureSymlink(File(binDir, applet), busyboxLib)
+        }
+
+        val bashPath = File(libDir, "libbash.so").absolutePath
+        val phoneCtlScriptFile = File(binDir, "phone-ctl.sh")
+        writeIfChanged(phoneCtlScriptFile, buildPhoneCtlScript(bashPath), executable = false)
+
+        val phoneCtlBin = File(binDir, "phone-ctl")
+        if (phoneCtlBin.exists() && !Files.isSymbolicLink(phoneCtlBin.toPath())) {
+            runCatching { phoneCtlBin.delete() }
+        }
+        ensureSymlink(phoneCtlBin, File(libDir, "libphonectl.so"))
+
+        val staleBashEnv = File(binDir, ".bash_env")
+        if (staleBashEnv.exists()) {
+            runCatching { staleBashEnv.delete() }
+        }
+
+        ensureNormalDefaultAgentsMd(homeDir)
+        return binDir
+    }
+
+    private fun writeIfChanged(file: File, content: String, executable: Boolean) {
+        val existing = runCatching {
+            if (file.exists()) file.readText(Charsets.UTF_8) else ""
+        }.getOrDefault("")
+        if (existing != content) {
+            file.writeText(content, Charsets.UTF_8)
+        }
+        file.setReadable(true, false)
+        if (executable) {
+            file.setExecutable(true, false)
+        }
+    }
+
+    private fun ensureNormalDefaultAgentsMd(homeDir: File) {
+        runCatching {
+            val geminiDir = File(homeDir, ".gemini").apply { mkdirs() }
+            val agentsFile = File(geminiDir, "AGENTS.md")
+            if (agentsFile.exists() && agentsFile.readText(Charsets.UTF_8).isNotBlank()) {
+                return
+            }
+            agentsFile.writeText(NORMAL_DEFAULT_AGENTS_MD, Charsets.UTF_8)
+        }
+    }
+
+    fun ensurePhoneCtlStageFile(context: Context): File {
+        val stageFile = File(context.filesDir, "phone-ctl.sh")
+        val content = buildPhoneCtlScript("/data/adb/agy-root/bin/bash")
+        writeIfChanged(stageFile, content, executable = true)
+        return stageFile
+    }
+
+    fun rootToolsInitShellSnippet(context: Context, shellEscape: (String) -> String): String {
+        val libDir = context.applicationInfo.nativeLibraryDir
+        val phoneCtlStage = ensurePhoneCtlStageFile(context)
+        val pairs = buildList {
+            DIRECT_TOOLS.forEach { (cmdName, soName) ->
+                add(cmdName to File(libDir, soName).absolutePath)
+            }
+            val busyboxPath = File(libDir, "libbusybox.so").absolutePath
+            BUSYBOX_APPLETS.forEach { applet ->
+                add(applet to busyboxPath)
+            }
+        }
+        val linkSnippets = pairs.joinToString("; ") { (cmdName, targetPath) ->
+            val dst = shellEscape("/data/adb/agy-root/bin/$cmdName")
+            val src = shellEscape(targetPath)
+            "if [ -x $src ]; then if [ ! -e $dst ] || [ -L $dst ]; then ln -sf $src $dst; fi; fi"
+        }
+        val phoneCtlSrc = shellEscape(phoneCtlStage.absolutePath)
+        val phoneCtlDst = shellEscape("/data/adb/agy-root/bin/phone-ctl")
+        val stamp = "$libDir:${buildPhoneCtlScript("/data/adb/agy-root/bin/bash").hashCode()}"
+        val stampEsc = shellEscape(stamp)
+        val stampFile = shellEscape("/data/adb/agy-root/bin/.tools_stamp")
+        return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; printf '%s' $stampEsc > $stampFile; fi"
+    }
+
+    private fun buildPhoneCtlScript(bashPath: String): String = """
+#!$bashPath
+set -u
+
+IS_ROOT=0
+if [ "${'$'}(id -u 2>/dev/null || echo 1)" -eq 0 ]; then
+  IS_ROOT=1
+fi
+
+SCRIPT_DIR="${'$'}(cd "${'$'}(dirname "${'$'}{BASH_SOURCE[0]:-${'$'}0}")" 2>/dev/null && pwd || echo "")"
+EP_FILE="${'$'}{AGY_PHONE_CTL_EP:-/data/data/com.antigravity.mobile/cache/phone_ctl_endpoint.json}"
+if [ -n "${'$'}{AGY_JQ:-}" ] && [ -x "${'$'}AGY_JQ" ]; then
+  JQ="${'$'}AGY_JQ"
+elif [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/jq" ]; then
+  JQ="${'$'}SCRIPT_DIR/jq"
+elif command -v jq >/dev/null 2>&1; then
+  JQ="${'$'}(command -v jq)"
+elif command -v libjq.so >/dev/null 2>&1; then
+  JQ="${'$'}(command -v libjq.so)"
+elif [ "${'$'}IS_ROOT" -eq 1 ]; then
+  JQ="/data/adb/agy-root/bin/jq"
+else
+  echo "ERROR: jq binary not found" >&2
+  exit 1
+fi
+
+if command -v curl >/dev/null 2>&1; then
+  CURL="${'$'}(command -v curl)"
+else
+  CURL="/system/bin/curl"
+fi
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+die_resp() {
+  local prefix="${'$'}1"
+  local err
+  err=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.error // empty' 2>/dev/null || true)
+  if [ -n "${'$'}err" ]; then
+    die "${'$'}err"
+  elif [ -n "${'$'}RESP_BODY" ]; then
+    die "${'$'}RESP_BODY"
+  else
+    die "${'$'}prefix (HTTP ${'$'}RESP_CODE)"
+  fi
+}
+
+read_ep() {
+  if [ ! -f "${'$'}EP_FILE" ]; then
+    die "PhoneControlServer not running (missing ${'$'}EP_FILE). Open Antigravity app first."
+  fi
+  PORT=${'$'}("${'$'}JQ" -r '.port // empty' "${'$'}EP_FILE")
+  TOKEN=${'$'}("${'$'}JQ" -r '.token // empty' "${'$'}EP_FILE")
+  if [ -z "${'$'}PORT" ] || [ -z "${'$'}TOKEN" ]; then
+    die "Invalid endpoint metadata in ${'$'}EP_FILE"
+  fi
+}
+
+api_get() {
+  read_ep
+  "${'$'}CURL" -sS -w "\n%{http_code}" -H "X-Agy-Token: ${'$'}TOKEN" "http://127.0.0.1:${'$'}PORT${'$'}1"
+}
+
+api_post() {
+  read_ep
+  local path="${'$'}1"
+  local body="${'$'}{2:-}"
+  "${'$'}CURL" -sS -w "\n%{http_code}" -X POST -H "X-Agy-Token: ${'$'}TOKEN" -H "Content-Type: text/plain; charset=utf-8" --data-binary "${'$'}body" "http://127.0.0.1:${'$'}PORT${'$'}path"
+}
+
+split_resp() {
+  local raw="${'$'}1"
+  RESP_CODE="${'$'}{raw##*${'$'}'\n'}"
+  RESP_BODY="${'$'}{raw%${'$'}'\n'*}"
+  if [ "${'$'}RESP_CODE" = "${'$'}raw" ]; then
+    RESP_BODY=""
+  fi
+}
+
+url_enc() {
+  "${'$'}JQ" -rn --arg v "${'$'}1" '${'$'}v|@uri'
+}
+
+get_vd_id() {
+  local resp
+  resp=${'$'}(api_get "/health") || return 1
+  split_resp "${'$'}resp"
+  [ "${'$'}RESP_CODE" = "200" ] || return 1
+  local id
+  id=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.vdDisplayId // -1')
+  echo "${'$'}id"
+}
+
+ensure_vd() {
+  local cur
+  cur=${'$'}(get_vd_id 2>/dev/null || echo "-1")
+  if [ -n "${'$'}cur" ] && [ "${'$'}cur" -ge 1 ] 2>/dev/null; then
+    echo "${'$'}cur"
+    return 0
+  fi
+  local resp
+  resp=${'$'}(api_post "/vd/start" "") || die "Failed to start virtual display"
+  split_resp "${'$'}resp"
+  [ "${'$'}RESP_CODE" = "200" ] || die "VD start failed (${'$'}RESP_CODE): ${'$'}RESP_BODY"
+  printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.displayId'
+}
+
+resolve_main_size() {
+  if [ "${'$'}IS_ROOT" -eq 1 ]; then
+    local line
+    line=${'$'}(/system/bin/wm size 2>/dev/null | tail -n 1 || true)
+    if [[ "${'$'}line" =~ ([0-9]+)x([0-9]+) ]]; then
+      echo "${'$'}{BASH_REMATCH[1]} ${'$'}{BASH_REMATCH[2]}"
+      return 0
+    fi
+  fi
+  local resp sw sh
+  resp=${'$'}(api_get "/health" 2>/dev/null || true)
+  split_resp "${'$'}resp"
+  if [ "${'$'}RESP_CODE" = "200" ]; then
+    sw=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.screenWidth // empty' 2>/dev/null || true)
+    sh=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.screenHeight // empty' 2>/dev/null || true)
+    if [ -n "${'$'}sw" ] && [ -n "${'$'}sh" ]; then
+      echo "${'$'}sw ${'$'}sh"
+      return 0
+    fi
+  fi
+  echo "1200 2608"
+}
+
+USE_VD=0
+USE_APP=0
+USE_ALL=0
+NODE_ID=""
+ARGS=()
+SKIP_NEXT=0
+raw_args=("${'$'}@")
+idx=0
+while [ "${'$'}idx" -lt "${'$'}{#raw_args[@]}" ]; do
+  a="${'$'}{raw_args[${'$'}idx]}"
+  case "${'$'}a" in
+    --vd)  USE_VD=1 ;;
+    --app) USE_APP=1 ;;
+    --all) USE_ALL=1 ;;
+    --id=*) NODE_ID="${'$'}{a#--id=}" ;;
+    --id)
+      idx=$((idx + 1))
+      NODE_ID="${'$'}{raw_args[${'$'}idx]:-}"
+      ;;
+    *) ARGS+=("${'$'}a") ;;
+  esac
+  idx=$((idx + 1))
+done
+
+CMD="${'$'}{ARGS[0]:-help}"
+
+if [ "${'$'}USE_VD" -eq 1 ] && [ "${'$'}IS_ROOT" -eq 0 ]; then
+  die "后台虚拟屏 (--vd) 仅支持 ROOT 模式，普通模式请去掉 --vd 直接操作主屏"
+fi
+
+if [ "${'$'}USE_APP" -eq 1 ] && [ "${'$'}IS_ROOT" -eq 0 ]; then
+  die "单图层透视截图 (--app) 仅支持 ROOT 模式；普通模式请用 phone-ctl tree + phone-ctl click <编号> 穿透浮窗和通知"
+fi
+
+case "${'$'}CMD" in
+  status)
+    resp=${'$'}(api_get "/health") || die "Bridge unreachable"
+    split_resp "${'$'}resp"
+    [ "${'$'}RESP_CODE" = "200" ] || die_resp "Bridge error"
+    echo "mode: $([ "${'$'}IS_ROOT" -eq 1 ] && echo "root" || echo "normal")"
+    echo "bridge: ${'$'}RESP_BODY"
+    read -r MW MH <<< "${'$'}(resolve_main_size)"
+    echo "main_display: 0 (${'$'}{MW}x${'$'}{MH})"
+    if [ "${'$'}IS_ROOT" -eq 1 ]; then
+      focus=${'$'}(/system/bin/dumpsys window displays 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp" | head -n 2)
+      if [ -n "${'$'}focus" ]; then
+        echo "${'$'}focus"
+      fi
+    else
+      focus_pkg=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.focusPackage // empty' 2>/dev/null || true)
+      if [ -n "${'$'}focus_pkg" ]; then
+        echo "focus_package: ${'$'}focus_pkg"
+      fi
+    fi
+    ;;
+  apps)
+    q="${'$'}{ARGS[1]:-}"
+    enc=${'$'}(url_enc "${'$'}q")
+    resp=${'$'}(api_get "/apps?q=${'$'}enc") || die "Failed to query apps"
+    split_resp "${'$'}resp"
+    [ "${'$'}RESP_CODE" = "200" ] || die "Error (${'$'}RESP_CODE): ${'$'}RESP_BODY"
+    if [ -z "${'$'}RESP_BODY" ]; then
+      echo "(no matching apps)"
+    else
+      printf '%s\n' "${'$'}RESP_BODY" | awk -F'\t' '{printf "%s | %s | %s\n", ${'$'}1, ${'$'}2, ${'$'}3}'
+    fi
+    ;;
+  open)
+    target="${'$'}{ARGS[1]:-}"
+    [ -n "${'$'}target" ] || die "Usage: phone-ctl open <app_name_or_pkg> [--vd]"
+    comp=""
+    if [[ "${'$'}target" == *"/"* ]]; then
+      comp="${'$'}target"
+    elif [[ "${'$'}target" == *.* ]]; then
+      enc=${'$'}(url_enc "${'$'}target")
+      resp=${'$'}(api_get "/apps?q=${'$'}enc") || true
+      split_resp "${'$'}resp"
+      comp=${'$'}(printf '%s\n' "${'$'}RESP_BODY" | awk -F'\t' -v p="${'$'}target" '${'$'}2==p {print ${'$'}3; exit}')
+      [ -z "${'$'}comp" ] && comp="${'$'}(printf '%s\n' "${'$'}RESP_BODY" | head -n 1 | cut -f3)"
+    else
+      enc=${'$'}(url_enc "${'$'}target")
+      resp=${'$'}(api_get "/apps?q=${'$'}enc") || die "Failed to query apps"
+      split_resp "${'$'}resp"
+      comp=${'$'}(printf '%s\n' "${'$'}RESP_BODY" | awk -F'\t' -v q="${'$'}target" '${'$'}1==q {print ${'$'}3; exit}')
+      [ -z "${'$'}comp" ] && comp=${'$'}(printf '%s\n' "${'$'}RESP_BODY" | head -n 1 | cut -f3)
+    fi
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      e_t=${'$'}(url_enc "${'$'}target")
+      e_c=${'$'}(url_enc "${'$'}comp")
+      resp=${'$'}(api_post "/open?target=${'$'}e_t&comp=${'$'}e_c" "") || die "open request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "open failed"
+      opened=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.target // empty' 2>/dev/null || true)
+      echo "OPENED target=${'$'}{opened:-${'$'}{comp:-${'$'}target}} display=0"
+    elif [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(ensure_vd) || exit 1
+      if [ -n "${'$'}comp" ]; then
+        /system/bin/am start --display "${'$'}DID" -n "${'$'}comp" >/dev/null
+      else
+        /system/bin/am start --display "${'$'}DID" "${'$'}target" >/dev/null
+      fi
+      echo "OPENED target=${'$'}{comp:-${'$'}target} display=${'$'}DID (vd)"
+    else
+      /system/bin/input keyevent 224 2>/dev/null || true
+      if [ -n "${'$'}comp" ]; then
+        /system/bin/am start --display 0 -n "${'$'}comp" >/dev/null
+      elif [[ "${'$'}target" == *.* ]]; then
+        /system/bin/monkey -p "${'$'}target" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || /system/bin/am start -a android.intent.action.MAIN -p "${'$'}target" >/dev/null
+      else
+        die "App not found: ${'$'}target"
+      fi
+      echo "OPENED target=${'$'}{comp:-${'$'}target} display=0"
+    fi
+    ;;
+  url)
+    uri="${'$'}{ARGS[1]:-}"
+    [ -n "${'$'}uri" ] || die "Usage: phone-ctl url <uri> [--vd]"
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      e_u=${'$'}(url_enc "${'$'}uri")
+      resp=${'$'}(api_post "/url?uri=${'$'}e_u" "") || die "url request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "open url failed"
+      echo "OPENED url=${'$'}uri display=0"
+    elif [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(ensure_vd) || exit 1
+      /system/bin/am start --display "${'$'}DID" -a android.intent.action.VIEW -d "${'$'}uri" >/dev/null
+      echo "OPENED url=${'$'}uri display=${'$'}DID (vd)"
+    else
+      /system/bin/input keyevent 224 2>/dev/null || true
+      /system/bin/am start --display 0 -a android.intent.action.VIEW -d "${'$'}uri" >/dev/null
+      echo "OPENED url=${'$'}uri display=0"
+    fi
+    ;;
+  shot)
+    if [ "${'$'}IS_ROOT" -eq 1 ]; then
+      default_out="/data/adb/agy-root/tmp/screen.jpg"
+    else
+      default_out="${'$'}{TMPDIR:-${'$'}HOME/tmp}/screen.jpg"
+    fi
+    out="${'$'}{ARGS[1]:-${'$'}default_out}"
+    mkdir -p "${'$'}(dirname "${'$'}out")"
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay is not started. Run phone-ctl vd start or open <app> --vd first."
+      resp=${'$'}(api_post "/vd/shot" "") || die "Failed vd shot"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die "vd shot failed (${'$'}RESP_CODE): ${'$'}RESP_BODY"
+      src_path=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
+      cp -f "${'$'}src_path" "${'$'}out"
+      chmod 644 "${'$'}out"
+      echo "OK path=${'$'}out display=${'$'}DID size=720x1560 (vd)"
+    elif [ "${'$'}USE_APP" -eq 1 ]; then
+      apk_path=${'$'}(/system/bin/pm path com.antigravity.mobile 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')
+      [ -n "${'$'}apk_path" ] && [ -f "${'$'}apk_path" ] || die "无法定位 Antigravity APK 路径"
+      CLASSPATH="${'$'}apk_path" /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 "${'$'}out" 600 || die "单图层透视截图失败"
+      chmod 644 "${'$'}out" 2>/dev/null || true
+    elif [ "${'$'}IS_ROOT" -eq 0 ]; then
+      resp=${'$'}(api_post "/shot?maxW=600" "") || die "shot request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "shot failed"
+      comp_path=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
+      imgW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgW')
+      imgH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgH')
+      origW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origW')
+      origH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origH')
+      if [ "${'$'}comp_path" != "${'$'}out" ]; then
+        cp -f "${'$'}comp_path" "${'$'}out"
+      fi
+      chmod 644 "${'$'}out" 2>/dev/null || true
+      echo "OK path=${'$'}out display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
+    else
+      raw_png="/data/data/com.antigravity.mobile/cache/raw_shot.png"
+      /system/bin/screencap -p "${'$'}raw_png" || die "screencap failed"
+      chmod 644 "${'$'}raw_png"
+      enc_src=${'$'}(url_enc "${'$'}raw_png")
+      resp=${'$'}(api_post "/compress?src=${'$'}enc_src&maxW=600" "") || die "compress failed"
+      split_resp "${'$'}resp"
+      rm -f "${'$'}raw_png"
+      [ "${'$'}RESP_CODE" = "200" ] || die "compress failed (${'$'}RESP_CODE): ${'$'}RESP_BODY"
+      comp_path=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
+      imgW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgW')
+      imgH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgH')
+      origW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origW')
+      origH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origH')
+      cp -f "${'$'}comp_path" "${'$'}out"
+      chmod 644 "${'$'}out"
+      echo "OK path=${'$'}out display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
+    fi
+    ;;
+  tree)
+    DID=0
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay is not started"
+    fi
+    resp=${'$'}(api_get "/tree?display=${'$'}DID&all=${'$'}USE_ALL") || die "tree request failed"
+    split_resp "${'$'}resp"
+    if [ "${'$'}RESP_CODE" != "200" ]; then
+      echo "${'$'}RESP_BODY" >&2
+      exit 1
+    fi
+    printf '%s\n' "${'$'}RESP_BODY"
+    ;;
+  click)
+    nid="${'$'}{ARGS[1]:-}"
+    [ -n "${'$'}nid" ] || die "Usage: phone-ctl click <node_id>"
+    resp=${'$'}(api_post "/click?id=${'$'}nid" "") || die "click request failed"
+    split_resp "${'$'}resp"
+    [ "${'$'}RESP_CODE" = "200" ] || die_resp "click failed"
+    echo "CLICK [${'$'}nid]"
+    ;;
+  scroll-node)
+    sdir="${'$'}{ARGS[1]:-down}"
+    nid="${'$'}{ARGS[2]:--1}"
+    resp=${'$'}(api_post "/scroll-node?dir=${'$'}sdir&id=${'$'}nid" "") || die "scroll-node request failed"
+    split_resp "${'$'}resp"
+    [ "${'$'}RESP_CODE" = "200" ] || die_resp "scroll-node failed"
+    echo "SCROLL_NODE ${'$'}sdir"
+    ;;
+  tap)
+    x="${'$'}{ARGS[1]:-}"
+    y="${'$'}{ARGS[2]:-}"
+    [ -n "${'$'}x" ] && [ -n "${'$'}y" ] || die "Usage: phone-ctl tap <x> <y> [--vd]"
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      resp=${'$'}(api_post "/tap?x=${'$'}x&y=${'$'}y" "") || die "tap request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "tap failed"
+    elif [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+      /system/bin/input -d "${'$'}DID" tap "${'$'}x" "${'$'}y"
+    else
+      /system/bin/input tap "${'$'}x" "${'$'}y"
+    fi
+    echo "TAP ${'$'}x ${'$'}y"
+    ;;
+  tap-norm)
+    nx="${'$'}{ARGS[1]:-}"
+    ny="${'$'}{ARGS[2]:-}"
+    [ -n "${'$'}nx" ] && [ -n "${'$'}ny" ] || die "Usage: phone-ctl tap-norm <0..1000> <0..1000> [--vd]"
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+      W=720
+      H=1560
+      px=$(( nx * W / 1000 ))
+      py=$(( ny * H / 1000 ))
+      /system/bin/input -d "${'$'}DID" tap "${'$'}px" "${'$'}py"
+      echo "TAP_NORM (${'$'}nx,${'$'}ny) -> ${'$'}px,${'$'}py display=${'$'}DID"
+    else
+      read -r W H <<< "${'$'}(resolve_main_size)"
+      px=$(( nx * W / 1000 ))
+      py=$(( ny * H / 1000 ))
+      if [ "${'$'}IS_ROOT" -eq 0 ]; then
+        resp=${'$'}(api_post "/tap?x=${'$'}px&y=${'$'}py" "") || die "tap-norm request failed"
+        split_resp "${'$'}resp"
+        [ "${'$'}RESP_CODE" = "200" ] || die_resp "tap-norm failed"
+      else
+        /system/bin/input tap "${'$'}px" "${'$'}py"
+      fi
+      echo "TAP_NORM (${'$'}nx,${'$'}ny) -> ${'$'}px,${'$'}py display=0"
+    fi
+    ;;
+  swipe)
+    x1="${'$'}{ARGS[1]:-}"
+    y1="${'$'}{ARGS[2]:-}"
+    x2="${'$'}{ARGS[3]:-}"
+    y2="${'$'}{ARGS[4]:-}"
+    ms="${'$'}{ARGS[5]:-350}"
+    [ -n "${'$'}x1" ] && [ -n "${'$'}y2" ] || die "Usage: phone-ctl swipe <x1> <y1> <x2> <y2> [ms] [--vd]"
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      resp=${'$'}(api_post "/swipe?x1=${'$'}x1&y1=${'$'}y1&x2=${'$'}x2&y2=${'$'}y2&ms=${'$'}ms" "") || die "swipe request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "swipe failed"
+    elif [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+      /system/bin/input -d "${'$'}DID" swipe "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2" "${'$'}ms"
+    else
+      /system/bin/input swipe "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2" "${'$'}ms"
+    fi
+    echo "SWIPE ${'$'}x1,${'$'}y1 -> ${'$'}x2,${'$'}y2"
+    ;;
+  scroll)
+    dir="${'$'}{ARGS[1]:-down}"
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+      W=720; H=1560
+      DFLAG="-d ${'$'}DID"
+    else
+      read -r W H <<< "${'$'}(resolve_main_size)"
+      DFLAG=""
+    fi
+    cx=$(( W / 2 )); cy=$(( H / 2 ))
+    case "${'$'}dir" in
+      down)  sx1=${'$'}cx; sy1=$(( H * 72 / 100 )); sx2=${'$'}cx; sy2=$(( H * 28 / 100 )); sms=350 ;;
+      up)    sx1=${'$'}cx; sy1=$(( H * 28 / 100 )); sx2=${'$'}cx; sy2=$(( H * 72 / 100 )); sms=350 ;;
+      left)  sx1=$(( W * 82 / 100 )); sy1=${'$'}cy; sx2=$(( W * 18 / 100 )); sy2=${'$'}cy; sms=320 ;;
+      right) sx1=$(( W * 18 / 100 )); sy1=${'$'}cy; sx2=$(( W * 82 / 100 )); sy2=${'$'}cy; sms=320 ;;
+      *) die "Unknown scroll dir: ${'$'}dir (use up|down|left|right)" ;;
+    esac
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      resp=${'$'}(api_post "/swipe?x1=${'$'}sx1&y1=${'$'}sy1&x2=${'$'}sx2&y2=${'$'}sy2&ms=${'$'}sms" "") || die "scroll request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "scroll failed"
+    else
+      /system/bin/input ${'$'}DFLAG swipe "${'$'}sx1" "${'$'}sy1" "${'$'}sx2" "${'$'}sy2" "${'$'}sms"
+    fi
+    echo "SCROLL ${'$'}dir"
+    ;;
+  type)
+    txt="${'$'}{ARGS[1]:-}"
+    [ -n "${'$'}txt" ] || die "Usage: phone-ctl type <text> [--id <node_id>] [--vd]"
+    DID=0
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+    fi
+    type_q="display=${'$'}DID"
+    [ -n "${'$'}NODE_ID" ] && type_q="${'$'}type_q&id=${'$'}NODE_ID"
+    resp=${'$'}(api_post "/type?${'$'}type_q" "${'$'}txt") || die "type failed"
+    split_resp "${'$'}resp"
+    [ "${'$'}RESP_CODE" = "200" ] || die "type error (${'$'}RESP_CODE): ${'$'}RESP_BODY"
+    meth=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.method')
+    if [ "${'$'}meth" = "clipboard" ]; then
+      if [ "${'$'}IS_ROOT" -eq 1 ]; then
+        sleep 0.15
+        if [ "${'$'}USE_VD" -eq 1 ]; then
+          /system/bin/input -d "${'$'}DID" keyevent 279
+        else
+          /system/bin/input keyevent 279
+        fi
+        echo "TYPED method=clipboard"
+      else
+        echo "TYPED method=clipboard (文本已复制到剪贴板；开启无障碍服务并聚焦输入框可自动填入)"
+      fi
+    else
+      echo "TYPED method=${'$'}meth"
+    fi
+    ;;
+  key)
+    k="${'$'}{ARGS[1]:-}"
+    case "${'$'}k" in
+      back)    code=4 ;;
+      home)    code=3 ;;
+      enter)   code=66 ;;
+      recents) code=187 ;;
+      del)     code=67 ;;
+      wakeup)  code=224 ;;
+      *) die "Unknown key: ${'$'}k (use back|home|enter|recents|del|wakeup)" ;;
+    esac
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      resp=${'$'}(api_post "/key?k=${'$'}k" "") || die "key request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "key failed"
+      echo "KEY ${'$'}k (accessibility)"
+    elif [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+      /system/bin/input -d "${'$'}DID" keyevent "${'$'}code"
+      echo "KEY ${'$'}k (${'$'}code)"
+    else
+      /system/bin/input keyevent "${'$'}code"
+      echo "KEY ${'$'}k (${'$'}code)"
+    fi
+    ;;
+  vd)
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      die "后台虚拟屏 (vd) 仅支持 ROOT 模式"
+    fi
+    sub="${'$'}{ARGS[1]:-status}"
+    case "${'$'}sub" in
+      start)
+        DID=${'$'}(ensure_vd) || exit 1
+        echo "VD_STARTED displayId=${'$'}DID"
+        ;;
+      stop)
+        resp=${'$'}(api_post "/vd/stop" "")
+        split_resp "${'$'}resp"
+        echo "${'$'}RESP_BODY"
+        ;;
+      to-front)
+        DID=${'$'}(get_vd_id)
+        [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+        comp=${'$'}(/system/bin/dumpsys activity containers 2>/dev/null | awk -v d="#${'$'}DID " 'index(${'$'}0,d)>0{f=1;next} f&&/#[0-9]+ /{f=0} f&&/ActivityRecord/{print}' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1)
+        if [ -z "${'$'}comp" ]; then
+          comp=${'$'}(/system/bin/dumpsys activity activities 2>/dev/null | awk -v d="displayId=${'$'}DID" 'index(${'$'}0,d)>0{f=1} f&&/topResumedActivity=|mResumedActivity:/{print;exit}' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1)
+        fi
+        [ -n "${'$'}comp" ] || die "No active activity found on display ${'$'}DID"
+        /system/bin/input keyevent 224 2>/dev/null || true
+        /system/bin/am start --display 0 -n "${'$'}comp" >/dev/null
+        echo "MOVED_TO_FRONT component=${'$'}comp"
+        ;;
+      status)
+        DID=${'$'}(get_vd_id 2>/dev/null || echo "-1")
+        echo "VD displayId=${'$'}DID"
+        ;;
+      *)
+        die "Usage: phone-ctl vd <start|stop|to-front|status>"
+        ;;
+    esac
+    ;;
+  sys)
+    sub="${'$'}{ARGS[1]:-}"
+    val="${'$'}{ARGS[2]:-}"
+    if [ "${'$'}IS_ROOT" -eq 0 ]; then
+      [ -n "${'$'}sub" ] || die "Usage: phone-ctl sys volume <0..max> (普通模式支持媒体音量调节，HyperOS 为 0..150，原生为 0..15)"
+      if [ "${'$'}sub" = "volume" ] && [ -z "${'$'}val" ]; then
+        die "Usage: phone-ctl sys volume <0..max>"
+      fi
+      e_s=${'$'}(url_enc "${'$'}sub")
+      e_v=${'$'}(url_enc "${'$'}val")
+      resp=${'$'}(api_post "/sys?sub=${'$'}e_s&val=${'$'}e_v" "") || die "sys request failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "sys failed"
+      new_v=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.val // empty' 2>/dev/null || true)
+      max_v=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.max // empty' 2>/dev/null || true)
+      echo "VOLUME=${'$'}{new_v:-${'$'}val}/${'$'}{max_v:-15}"
+    else
+      case "${'$'}sub" in
+        brightness)
+          [ -n "${'$'}val" ] || die "Usage: phone-ctl sys brightness <0..100>"
+          /system/bin/cmd display set-brightness "${'$'}val" --unit percentage 2>/dev/null || /system/bin/settings put system screen_brightness $(( val * 255 / 100 ))
+          echo "BRIGHTNESS=${'$'}val"
+          ;;
+        volume)
+          [ -n "${'$'}val" ] || die "Usage: phone-ctl sys volume <0..max>"
+          /system/bin/cmd media_session volume --stream 3 --set "${'$'}val"
+          echo "VOLUME=${'$'}val"
+          ;;
+        wifi)
+          [ "${'$'}val" = "on" ] && /system/bin/svc wifi enable || /system/bin/svc wifi disable
+          echo "WIFI=${'$'}val"
+          ;;
+        bt)
+          [ "${'$'}val" = "on" ] && /system/bin/svc bluetooth enable || /system/bin/svc bluetooth disable
+          echo "BT=${'$'}val"
+          ;;
+        *)
+          die "Usage: phone-ctl sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>"
+          ;;
+      esac
+    fi
+    ;;
+  island)
+    st="${'$'}{ARGS[1]:-执行中}"
+    dt="${'$'}{ARGS[2]:-正在操控手机}"
+    pg="${'$'}{ARGS[3]:-55}"
+    e_st=${'$'}(url_enc "${'$'}st")
+    e_dt=${'$'}(url_enc "${'$'}dt")
+    resp=${'$'}(api_post "/island?status=${'$'}e_st&detail=${'$'}e_dt&progress=${'$'}pg" "")
+    split_resp "${'$'}resp"
+    echo "${'$'}RESP_BODY"
+    ;;
+  *)
+    cat << 'EOF'
+phone-ctl commands:
+  status
+  apps [query]
+  open <app_name_or_pkg> [--vd]
+  url <uri> [--vd]
+  shot [--app | --vd] [out.jpg]
+  tree [--all] [--vd]
+  click <node_id>
+  scroll-node <up|down> [node_id]
+  tap <x> <y> [--vd]
+  tap-norm <0..1000> <0..1000> [--vd]
+  swipe <x1> <y1> <x2> <y2> [ms] [--vd]
+  scroll <up|down|left|right> [--vd]
+  type <utf8_text> [--id <node_id>] [--vd]
+  key <back|home|enter|recents|del|wakeup> [--vd]
+  vd <start|stop|to-front|status>
+  sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>
+  island <short_status> <detail> [progress]
+EOF
+    ;;
+esac
+""".trimStart()
+
+    private val NORMAL_DEFAULT_AGENTS_MD = """
+# Android Device Runtime Environment (Normal User Mode)
+
+- **OS**: Android ARM64 (`aarch64`). Termux is NOT installed; there is no `/bin/sh`, `/usr/bin/env`, or glibc.
+- **Pre-installed tools on `PATH`**:
+  `bash`, `sh`, `curl`, `tar`, `gzip`, `jq`, `rg` (ripgrep), `busybox`, `awk`, `wget`, `unzip`, `xz`, `bzip2`, `patch`, `tree`, `less`, `strings`, `vi`, `phone-ctl`.
+- **Running `.sh` scripts**: Always invoke with `bash script.sh` or `sh script.sh` instead of relying on `#!/usr/bin/env` shebangs (`phone-ctl` is a native executable symlink on `PATH` and works directly from any shell).
+
+## Phone GUI Control (`phone-ctl`)
+
+In Normal User Mode, `phone-ctl` operates the main screen via Antigravity's foreground bridge + Accessibility Service (`Antigravity 手机操控助手`). When the Accessibility Service is enabled in Android Settings (Settings -> Accessibility -> Downloaded apps -> Antigravity 手机操控助手, or Settings -> General inside Antigravity), you have GUI automation on the main screen:
+
+### Supported Commands
+- `phone-ctl status` — check bridge health, screen resolution, and whether the Accessibility service is enabled.
+- `phone-ctl apps [query]` — fuzzy-search installed apps by Chinese/English display name or package name.
+- `phone-ctl open <app_name_or_pkg>` — launch an app on the main screen.
+- `phone-ctl url <uri>` — open a deep link or URL.
+- `phone-ctl tree [--all]` — dump visible interactive UI nodes `[idx]` with `(cx,cy)` and flags; automatically filters out Antigravity's floating overlay & system notifications (pass `--all` to include overlays).
+- `phone-ctl click <node_id>` — directly trigger Accessibility `ACTION_CLICK` on node `[node_id]` from `tree`, penetrating any floating overlay or heads-up notification above it without coordinate mis-taps!
+- `phone-ctl scroll-node <up|down> [node_id]` — scroll the underlying scrollable container directly without touch coordinate interference.
+- `phone-ctl shot [out_path]` — capture compressed JPEG screenshot via Accessibility (Android 11+, ~600px wide, rate-limited ~1s/shot; default saved under `${'$'}TMPDIR/screen.jpg`). Inspect with `read_file`.
+- `phone-ctl tap <x> <y>` & `phone-ctl tap-norm <0..1000> <0..1000>` — tap display coordinates or normalized `0..1000` coordinates.
+- `phone-ctl swipe <x1> <y1> <x2> <y2> [ms]` & `phone-ctl scroll <up|down|left|right>` — perform touch swipes/scrolls.
+- `phone-ctl type "<text>" [--id <node_id>]` — enter UTF-8 / Chinese text directly into focused input fields of the underlying app (or specific `node_id`) via Accessibility (falls back to clipboard if unavailable).
+- `phone-ctl key <back|home|enter|recents|del|wakeup>` — global navigation (`back`, `home`, `recents`), IME enter / backspace edit.
+- `phone-ctl sys volume <0..max>` — adjust media volume (`0..150` on HyperOS, `0..15` on AOSP; brightness / WiFi / Bluetooth / background `--vd` / `--app` layer capture require ROOT mode).
+- `phone-ctl island "<short>" "<detail>" [progress]` — update the live HyperOS Super Island capsule text/progress during multi-step tasks.
+
+### Strict Safety Red Lines
+- **NEVER** tap Final Payment / Pay Now / Submit Order / Confirm Transfer / Send Message / Delete / Uninstall / Grant Sensitive Permissions without stopping right before that final action and asking the user to confirm!
+- Never enter passwords, PINs, or solve CAPTCHAs — stop immediately and hand over to the user.
+""".trimStart()
+}
