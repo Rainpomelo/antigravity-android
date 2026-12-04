@@ -2,6 +2,12 @@
 
 Antigravity CLI 的原生 Android 客户端（Jetpack Compose，ARM64）。
 
+## 界面预览
+
+| 主界面 | 侧边栏与额度 | 桌面悬浮窗 |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/home.jpg" width="240" alt="主界面" /> | <img src="docs/screenshots/drawer.png" width="240" alt="侧边栏与额度" /> | <img src="docs/screenshots/overlay.jpg" width="240" alt="桌面悬浮窗" /> |
+
 ## 主要功能
 
 - **双模式本地引擎**：在手机本地通过 ACP 协议运行 Antigravity CLI，支持普通模式与 Root 模式切换，可随时重连、停启及查看日志。
