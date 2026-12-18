@@ -133,7 +133,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var replayBuffer: MutableList<ChatMessage> = mutableListOf()
     private var openSessionJob: Job? = null
     private var replayGeneration: Long = 0L
-    private var activeTurnToken: Long = 0L
+    private val sessionTurnTokens = mutableMapOf<String, Long>()
+    private val inFlightPrompts = mutableMapOf<String, Int>()
+    private val backgroundSessions = mutableMapOf<String, BackgroundSession>()
     private var rawSessions: List<SessionSummary> = emptyList()
     private var connectJob: Job? = null
     private var cachedManifest: CliUpdateManifest? = null
@@ -151,11 +153,200 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var turnHadToolCall: Boolean = false
     private var lastLiveSpeedUpdateMs: Long = 0L
     private var lastIslandUpdateMs: Long = 0L
-    private val pendingSteeringQueue = ArrayDeque<String>()
+    private data class QueuedPrompt(
+        val text: String,
+        val images: List<AttachedImage>,
+        val files: List<AttachedFile>
+    )
+
+    private val pendingSteeringQueue = ArrayDeque<QueuedPrompt>()
     private var lastQuotaRefreshMs: Long = 0L
     private var accountQuotaJob: Job? = null
     private var changelogLoadedForVersion: String? = null
     private var changelogJob: Job? = null
+
+    private data class BackgroundSession(
+        val sessionId: String,
+        val title: String,
+        val cwd: String,
+        val messages: List<ChatMessage>,
+        val activeAssistantId: String?,
+        val configOptions: List<ConfigOption>,
+        val contextUsedTokens: Long,
+        val contextMaxTokens: Long,
+        val usageStats: TurnUsageStats,
+        val pendingSteeringQueue: List<QueuedPrompt>,
+        val turnStartMs: Long,
+        val turnFirstTokenMs: Long,
+        val turnLastChunkMs: Long,
+        val turnActiveGenMs: Long,
+        val turnMeasuredTokens: Double,
+        val turnVisibleEstTokens: Double,
+        val turnThoughtEstTokens: Double,
+        val turnBurstIntervals: Int,
+        val turnToolRunning: Boolean,
+        val turnHadToolCall: Boolean
+    )
+
+    private fun nextTurnToken(sessionId: String): Long {
+        val next = (sessionTurnTokens[sessionId] ?: 0L) + 1L
+        sessionTurnTokens[sessionId] = next
+        return next
+    }
+
+    private fun detachCurrentSessionIfStreaming() {
+        val st = _uiState.value
+        val sid = st.currentSessionId ?: return
+        if (!st.isStreaming) return
+        backgroundSessions[sid] = BackgroundSession(
+            sessionId = sid,
+            title = st.currentSessionTitle,
+            cwd = st.workspaceCwd,
+            messages = st.messages,
+            activeAssistantId = activeAssistantId,
+            configOptions = st.configOptions,
+            contextUsedTokens = st.contextUsedTokens,
+            contextMaxTokens = st.contextMaxTokens,
+            usageStats = st.usageStats,
+            pendingSteeringQueue = pendingSteeringQueue.toList(),
+            turnStartMs = turnStartMs,
+            turnFirstTokenMs = turnFirstTokenMs,
+            turnLastChunkMs = turnLastChunkMs,
+            turnActiveGenMs = turnActiveGenMs,
+            turnMeasuredTokens = turnMeasuredTokens,
+            turnVisibleEstTokens = turnVisibleEstTokens,
+            turnThoughtEstTokens = turnThoughtEstTokens,
+            turnBurstIntervals = turnBurstIntervals,
+            turnToolRunning = turnToolRunning,
+            turnHadToolCall = turnHadToolCall
+        )
+    }
+
+    private fun restoreBackgroundSession(bg: BackgroundSession) {
+        activeAssistantId = bg.activeAssistantId
+        pendingSteeringQueue.clear()
+        pendingSteeringQueue.addAll(bg.pendingSteeringQueue)
+        turnStartMs = bg.turnStartMs
+        turnFirstTokenMs = bg.turnFirstTokenMs
+        turnLastChunkMs = bg.turnLastChunkMs
+        turnActiveGenMs = bg.turnActiveGenMs
+        turnMeasuredTokens = bg.turnMeasuredTokens
+        turnVisibleEstTokens = bg.turnVisibleEstTokens
+        turnThoughtEstTokens = bg.turnThoughtEstTokens
+        turnBurstIntervals = bg.turnBurstIntervals
+        turnToolRunning = bg.turnToolRunning
+        turnHadToolCall = bg.turnHadToolCall
+        replayingHistory = false
+        replayBuffer.clear()
+        _uiState.update { st ->
+            st.copy(
+                currentSessionId = bg.sessionId,
+                currentSessionTitle = bg.title,
+                workspaceCwd = bg.cwd.ifEmpty { st.workspaceCwd },
+                messages = bg.messages,
+                configOptions = bg.configOptions.ifEmpty { st.configOptions },
+                isLoadingSession = false,
+                isStreaming = true,
+                contextUsedTokens = bg.contextUsedTokens,
+                contextMaxTokens = bg.contextMaxTokens,
+                usageStats = bg.usageStats,
+                pendingElicitation = null,
+                sessionLoadedVersion = st.sessionLoadedVersion + 1,
+                statusText = "${st.mode.label} · 生成中"
+            )
+        }
+    }
+
+    private fun recordBackgroundChunk(bg: BackgroundSession, text: String, isThought: Boolean): BackgroundSession {
+        if (text.isEmpty()) return bg
+        val now = System.currentTimeMillis()
+        val startMs = if (bg.turnStartMs > 0L) bg.turnStartMs else now
+        val firstMs = if (bg.turnFirstTokenMs > 0L) bg.turnFirstTokenMs else now
+        val chunkToks = estimateTokenCount(text)
+        val visEst = if (isThought) bg.turnVisibleEstTokens else bg.turnVisibleEstTokens + chunkToks
+        val thEst = if (isThought) bg.turnThoughtEstTokens + chunkToks else bg.turnThoughtEstTokens
+        var activeGen = bg.turnActiveGenMs
+        var measured = bg.turnMeasuredTokens
+        var bursts = bg.turnBurstIntervals
+        if (!bg.turnToolRunning && bg.turnLastChunkMs > 0L) {
+            val gap = now - bg.turnLastChunkMs
+            if (gap in 1L..2500L) {
+                activeGen += gap
+                measured += chunkToks
+                bursts += 1
+            }
+        }
+        return bg.copy(
+            turnStartMs = startMs,
+            turnFirstTokenMs = firstMs,
+            turnLastChunkMs = now,
+            turnActiveGenMs = activeGen,
+            turnMeasuredTokens = measured,
+            turnVisibleEstTokens = visEst,
+            turnThoughtEstTokens = thEst,
+            turnBurstIntervals = bursts,
+            turnToolRunning = false
+        )
+    }
+
+    private fun computeFinalTurnUsage(
+        prev: TurnUsageStats,
+        promptRes: PromptResult,
+        now: Long,
+        startMs: Long,
+        firstMs: Long,
+        activeGenMs: Long,
+        measuredTokens: Double,
+        visibleEst: Double,
+        thoughtEst: Double,
+        burstIntervals: Int,
+        hadToolCall: Boolean
+    ): TurnUsageStats {
+        val durationMs = (now - startMs).coerceAtLeast(1L)
+        val ttftMs = if (firstMs > startMs) firstMs - startMs else 0L
+        val totalEst = visibleEst + thoughtEst
+        val serverGen = promptRes.outputTokens + promptRes.thoughtTokens
+        val estVis = visibleEst.roundToLong().coerceAtLeast(if (visibleEst > 0.0) 1L else 0L)
+        val estThought = thoughtEst.roundToLong()
+        val visibleOut = if (promptRes.outputTokens > 0L) promptRes.outputTokens else estVis
+        val thoughtOut = if (promptRes.thoughtTokens > 0L) promptRes.thoughtTokens else estThought
+        val totalOutForSession = if (serverGen > 0L) serverGen else (estVis + estThought)
+        val speed = when {
+            activeGenMs >= 150L && burstIntervals >= 1 && measuredTokens > 0.0 -> {
+                val effectiveToks = if (serverGen > 0L && totalEst > 0.0) {
+                    val ratio = (measuredTokens / totalEst).coerceIn(0.25, 1.0)
+                    serverGen.toDouble() * ratio
+                } else {
+                    measuredTokens
+                }
+                (effectiveToks / (activeGenMs.toDouble() / 1000.0)).coerceIn(0.1, 999.9)
+            }
+            !hadToolCall && promptRes.outputTokens > 0L && promptRes.thoughtTokens > 0L -> {
+                (serverGen.toDouble() / (durationMs.coerceAtLeast(200L).toDouble() / 1000.0))
+                    .coerceIn(0.1, 999.9)
+            }
+            else -> 0.0
+        }
+        val turnTotal = if (promptRes.totalTokens > 0L) {
+            promptRes.totalTokens
+        } else {
+            promptRes.inputTokens + totalOutForSession
+        }
+        return prev.copy(
+            lastInputTokens = promptRes.inputTokens,
+            lastOutputTokens = visibleOut,
+            lastCachedReadTokens = promptRes.cachedReadTokens,
+            lastThoughtTokens = thoughtOut,
+            lastTotalTokens = turnTotal,
+            sessionInputTokens = prev.sessionInputTokens + promptRes.inputTokens,
+            sessionOutputTokens = prev.sessionOutputTokens + totalOutForSession,
+            sessionTotalTokens = prev.sessionTotalTokens + turnTotal,
+            lastTokensPerSec = speed,
+            lastTtftMs = ttftMs,
+            lastDurationMs = durationMs,
+            speedIsEstimated = (serverGen == 0L && totalOutForSession > 0L)
+        )
+    }
 
     private fun mergeAccountProfile(
         prev: AccountProfile,
@@ -424,8 +615,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is AcpEvent.AgentTextChunk -> {
-                        if (ev.sessionId == _uiState.value.currentSessionId) {
-                            if (!replayingHistory && _uiState.value.isStreaming) {
+                        if (ev.sessionId == _uiState.value.currentSessionId && (replayingHistory || _uiState.value.isStreaming)) {
+                            if (!replayingHistory) {
                                 recordStreamChunk(ev.text, isThought = false)
                                 LiveTaskStateHolder.updatePhase("回复中", "正在生成回复…", 80)
                                 val now = System.currentTimeMillis()
@@ -442,11 +633,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             appendAssistantText(ev.text)
+                        } else {
+                            val bg = backgroundSessions[ev.sessionId]
+                            if (bg != null) {
+                                val (nextMsgs, nextAid) = appendAssistantTextTo(
+                                    bg.messages, bg.activeAssistantId, ev.text, replaying = false, now = System.currentTimeMillis()
+                                )
+                                backgroundSessions[ev.sessionId] = recordBackgroundChunk(bg, ev.text, isThought = false)
+                                    .copy(messages = nextMsgs, activeAssistantId = nextAid)
+                            }
                         }
                     }
                     is AcpEvent.AgentThoughtChunk -> {
-                        if (ev.sessionId == _uiState.value.currentSessionId) {
-                            if (!replayingHistory && _uiState.value.isStreaming) {
+                        if (ev.sessionId == _uiState.value.currentSessionId && (replayingHistory || _uiState.value.isStreaming)) {
+                            if (!replayingHistory) {
                                 recordStreamChunk(ev.text, isThought = true)
                                 LiveTaskStateHolder.appendThought(ev.text)
                                 val now = System.currentTimeMillis()
@@ -463,11 +663,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             appendAssistantThought(ev.text)
+                        } else {
+                            val bg = backgroundSessions[ev.sessionId]
+                            if (bg != null) {
+                                val (nextMsgs, nextAid) = appendAssistantThoughtTo(
+                                    bg.messages, bg.activeAssistantId, ev.text, replaying = false, now = System.currentTimeMillis()
+                                )
+                                backgroundSessions[ev.sessionId] = recordBackgroundChunk(bg, ev.text, isThought = true)
+                                    .copy(messages = nextMsgs, activeAssistantId = nextAid)
+                            }
                         }
                     }
                     is AcpEvent.ToolCallEvent -> {
-                        if (ev.sessionId == _uiState.value.currentSessionId) {
-                            if (!replayingHistory && _uiState.value.isStreaming) {
+                        if (ev.sessionId == _uiState.value.currentSessionId && (replayingHistory || _uiState.value.isStreaming)) {
+                            if (!replayingHistory) {
                                 val now = System.currentTimeMillis()
                                 if (turnFirstTokenMs <= 0L && turnStartMs > 0L) turnFirstTokenMs = now
                                 turnHadToolCall = true
@@ -493,11 +702,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                             upsertToolCall(ev.block)
+                        } else {
+                            val bg = backgroundSessions[ev.sessionId]
+                            if (bg != null) {
+                                val now = System.currentTimeMillis()
+                                val (nextMsgs, nextAid) = upsertToolCallIn(
+                                    bg.messages, bg.activeAssistantId, ev.block, replaying = false, now = now
+                                )
+                                backgroundSessions[ev.sessionId] = bg.copy(
+                                    messages = nextMsgs,
+                                    activeAssistantId = nextAid,
+                                    turnFirstTokenMs = if (bg.turnFirstTokenMs <= 0L && bg.turnStartMs > 0L) now else bg.turnFirstTokenMs,
+                                    turnHadToolCall = true,
+                                    turnToolRunning = true
+                                )
+                            }
                         }
                     }
                     is AcpEvent.PlanEvent -> {
-                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                        if (ev.sessionId == _uiState.value.currentSessionId && (replayingHistory || _uiState.value.isStreaming)) {
                             upsertPlan(ev.items)
+                        } else {
+                            val bg = backgroundSessions[ev.sessionId]
+                            if (bg != null) {
+                                val (nextMsgs, nextAid) = upsertPlanIn(
+                                    bg.messages, bg.activeAssistantId, ev.items, replaying = false, now = System.currentTimeMillis()
+                                )
+                                backgroundSessions[ev.sessionId] = bg.copy(messages = nextMsgs, activeAssistantId = nextAid)
+                            }
                         }
                     }
                     is AcpEvent.CommandsUpdated -> {
@@ -524,8 +756,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is AcpEvent.SessionInfoUpdated -> {
-                        if (ev.sessionId == _uiState.value.currentSessionId && ev.title != null) {
-                            _uiState.update { it.copy(currentSessionTitle = ev.title) }
+                        if (ev.title != null) {
+                            if (ev.sessionId == _uiState.value.currentSessionId) {
+                                _uiState.update { it.copy(currentSessionTitle = ev.title) }
+                            } else {
+                                backgroundSessions[ev.sessionId]?.let { bg ->
+                                    backgroundSessions[ev.sessionId] = bg.copy(title = ev.title)
+                                }
+                            }
                         }
                     }
                     is AcpEvent.PermissionRequested -> {
@@ -542,6 +780,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     contextMaxTokens = if (ev.maxTokens > 0L) ev.maxTokens else it.contextMaxTokens
                                 )
                             }
+                        } else {
+                            backgroundSessions[ev.sessionId]?.let { bg ->
+                                backgroundSessions[ev.sessionId] = bg.copy(
+                                    contextUsedTokens = ev.usedTokens,
+                                    contextMaxTokens = if (ev.maxTokens > 0L) ev.maxTokens else bg.contextMaxTokens
+                                )
+                            }
                         }
                     }
                     is AcpEvent.AuthUrlDetected -> {
@@ -553,6 +798,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is AcpEvent.ProcessExited -> {
                         activeAssistantId = null
+                        backgroundSessions.clear()
+                        sessionTurnTokens.clear()
+                        inFlightPrompts.clear()
                         LiveTaskStateHolder.clear()
                         AgyEngineService.dismissLiveTask(getApplication())
                         _uiState.update {
@@ -730,6 +978,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.workspaceCwd = suggestedCwd
         lastQuotaRefreshMs = 0L
         accountQuotaJob?.cancel()
+        backgroundSessions.clear()
+        sessionTurnTokens.clear()
+        inFlightPrompts.clear()
         val cachedProfile = prefs.loadCachedAccountProfile(target)
         val cachedQuota = prefs.loadCachedQuotaSummary(target)
         _uiState.update {
@@ -932,19 +1183,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun newConversation() {
         openSessionJob?.cancel()
-        ++replayGeneration
+        val gen = ++replayGeneration
         replayingHistory = false
         replayBuffer.clear()
-        viewModelScope.launch {
+        openSessionJob = viewModelScope.launch {
             if (_uiState.value.connectionState != ConnectionState.READY) {
                 connectAndReady()
                 return@launch
             }
-            ++activeTurnToken
+            // Keep any currently streaming session alive in the background so switching back resumes seamlessly
+            detachCurrentSessionIfStreaming()
             activeAssistantId = null
             pendingSteeringQueue.clear()
             _uiState.update {
                 it.copy(
+                    currentSessionId = null,
+                    currentSessionTitle = "新对话",
                     statusText = "正在新建对话...",
                     messages = emptyList(),
                     isLoadingSession = false,
@@ -956,9 +1210,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val res = client.newSession(_uiState.value.workspaceCwd, _uiState.value.additionalDirs)
+            if (replayGeneration != gen) return@launch
             if (res.isSuccess) {
                 val (sid, opts) = res.getOrThrow()
                 val appliedOpts = applyConfiguredSessionDefaults(sid, opts)
+                if (replayGeneration != gen) return@launch
                 _uiState.update {
                     it.copy(
                         currentSessionId = sid,
@@ -1037,6 +1293,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.removeSessionUsageStats(sessionId)
 
         rawSessions = rawSessions.filterNot { it.sessionId == sessionId }
+        backgroundSessions.remove(sessionId)
+        sessionTurnTokens.remove(sessionId)
+        inFlightPrompts.remove(sessionId)
         val wasCurrent = _uiState.value.currentSessionId == sessionId
         _uiState.update { it.copy(sessions = applySessionMetadata(rawSessions)) }
 
@@ -1063,10 +1322,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSession(session: SessionSummary) {
+        if (session.sessionId == _uiState.value.currentSessionId && !_uiState.value.isLoadingSession) {
+            return
+        }
         openSessionJob?.cancel()
+        val gen = ++replayGeneration
+        // Preserve the outgoing session if it is still streaming so returning does not interrupt or reload it
+        detachCurrentSessionIfStreaming()
+        val liveBg = backgroundSessions.remove(session.sessionId)
+        if (liveBg != null) {
+            restoreBackgroundSession(liveBg)
+            return
+        }
         openSessionJob = viewModelScope.launch {
-            val gen = ++replayGeneration
-            ++activeTurnToken
             activeAssistantId = null
             pendingSteeringQueue.clear()
             replayBuffer = mutableListOf()
@@ -1164,6 +1432,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage(text: String) {
         val st = _uiState.value
+        if (st.isStreaming) {
+            sendSteeringMessage(text)
+            return
+        }
         val imgs = st.attachedImages
         val files = st.attachedFiles
         if (text.isBlank() && imgs.isEmpty() && files.isEmpty()) return
@@ -1172,147 +1444,241 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         persistSessionConfig(sid, st.configOptions)
+        dispatchPromptTurn(sid, text, imgs, files, appendUserMessage = true)
+    }
 
-        val myToken = ++activeTurnToken
-        turnStartMs = System.currentTimeMillis()
-        turnFirstTokenMs = 0L
-        turnLastChunkMs = 0L
-        turnActiveGenMs = 0L
-        turnMeasuredTokens = 0.0
-        turnVisibleEstTokens = 0.0
-        turnThoughtEstTokens = 0.0
-        turnBurstIntervals = 0
-        turnToolRunning = false
-        turnHadToolCall = false
-        lastLiveSpeedUpdateMs = 0L
-        lastIslandUpdateMs = turnStartMs
-        LiveTaskStateHolder.startTurn(text)
-        AgyEngineService.updateLiveTask(
-            context = getApplication(),
-            shortStatus = "思考中",
-            title = "Antigravity",
-            detail = text.trim().ifEmpty { "处理附件中" }.take(36),
-            progress = 15,
-            isRunning = true
-        )
-
-        val attachedVideosFromFiles = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
-            VideoAttachmentPreview(
-                uri = f.localPath,
-                mimeType = f.mimeType,
-                displayName = f.name,
-                requiresRootCopy = false,
-                thumbnailBytes = f.thumbnailBytes
-            )
-        }
-        val nonVideoFileNames = files.filterNot { it.isVideo && it.localPath.isNotBlank() }.map { it.name }
-        val userMsg = ChatMessage.UserMessage(
-            id = UUID.randomUUID().toString(),
-            text = text,
-            imagePreviews = imgs.map { it.previewBytes },
-            videoPreviews = attachedVideosFromFiles,
-            attachedFileNames = nonVideoFileNames
-        )
+    private fun dispatchPromptTurn(
+        sid: String,
+        text: String,
+        imgs: List<AttachedImage>,
+        files: List<AttachedFile>,
+        appendUserMessage: Boolean
+    ) {
+        val myToken = nextTurnToken(sid)
+        inFlightPrompts[sid] = 1
+        val now = System.currentTimeMillis()
         val assistantId = UUID.randomUUID().toString()
-        activeAssistantId = assistantId
         val placeholder = ChatMessage.AssistantMessage(
             id = assistantId,
             blocks = emptyList(),
             isStreaming = true,
-            startedAtMs = turnStartMs
+            startedAtMs = now
         )
 
-        _uiState.update { cur ->
-            val finishedPrevious = cur.messages.map { m ->
+        if (_uiState.value.currentSessionId == sid) {
+            turnStartMs = now
+            turnFirstTokenMs = 0L
+            turnLastChunkMs = 0L
+            turnActiveGenMs = 0L
+            turnMeasuredTokens = 0.0
+            turnVisibleEstTokens = 0.0
+            turnThoughtEstTokens = 0.0
+            turnBurstIntervals = 0
+            turnToolRunning = false
+            turnHadToolCall = false
+            lastLiveSpeedUpdateMs = 0L
+            lastIslandUpdateMs = now
+            activeAssistantId = assistantId
+            LiveTaskStateHolder.startTurn(text)
+            AgyEngineService.updateLiveTask(
+                context = getApplication(),
+                shortStatus = "思考中",
+                title = "Antigravity",
+                detail = text.trim().ifEmpty { "处理附件中" }.take(36),
+                progress = 15,
+                isRunning = true
+            )
+
+            val attachedVideosFromFiles = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
+                VideoAttachmentPreview(
+                    uri = f.localPath,
+                    mimeType = f.mimeType,
+                    displayName = f.name,
+                    requiresRootCopy = false,
+                    thumbnailBytes = f.thumbnailBytes
+                )
+            }
+            val nonVideoFileNames = files.filterNot { it.isVideo && it.localPath.isNotBlank() }.map { it.name }
+            val userMsg = if (appendUserMessage) {
+                ChatMessage.UserMessage(
+                    id = UUID.randomUUID().toString(),
+                    text = text,
+                    imagePreviews = imgs.map { it.previewBytes },
+                    videoPreviews = attachedVideosFromFiles,
+                    attachedFileNames = nonVideoFileNames
+                )
+            } else null
+
+            _uiState.update { cur ->
+                val finishedPrevious = cur.messages.map { m ->
+                    if (m is ChatMessage.AssistantMessage && m.isStreaming) m.copy(isStreaming = false) else m
+                }
+                val nextMsgs = if (userMsg != null) {
+                    finishedPrevious + userMsg + placeholder
+                } else {
+                    finishedPrevious + placeholder
+                }
+                cur.copy(
+                    messages = nextMsgs,
+                    attachedImages = if (appendUserMessage) emptyList() else cur.attachedImages,
+                    attachedFiles = if (appendUserMessage) emptyList() else cur.attachedFiles,
+                    isStreaming = true,
+                    bannerMessage = null,
+                    statusText = "${cur.mode.label} · 生成中"
+                )
+            }
+        } else {
+            val bg = backgroundSessions[sid] ?: return
+            val finishedPrev = bg.messages.map { m ->
                 if (m is ChatMessage.AssistantMessage && m.isStreaming) m.copy(isStreaming = false) else m
             }
-            cur.copy(
-                messages = finishedPrevious + userMsg + placeholder,
-                attachedImages = emptyList(),
-                attachedFiles = emptyList(),
-                isStreaming = true,
-                bannerMessage = null
+            backgroundSessions[sid] = bg.copy(
+                messages = finishedPrev + placeholder,
+                activeAssistantId = assistantId,
+                pendingSteeringQueue = emptyList(),
+                turnStartMs = now,
+                turnFirstTokenMs = 0L,
+                turnLastChunkMs = 0L,
+                turnActiveGenMs = 0L,
+                turnMeasuredTokens = 0.0,
+                turnVisibleEstTokens = 0.0,
+                turnThoughtEstTokens = 0.0,
+                turnBurstIntervals = 0,
+                turnToolRunning = false,
+                turnHadToolCall = false
             )
         }
 
+        launchTrackedPromptRpc(
+            sid = sid,
+            myToken = myToken,
+            text = text,
+            imgs = imgs,
+            files = files,
+            isSteering = false
+        )
+    }
+
+    private fun launchTrackedPromptRpc(
+        sid: String,
+        myToken: Long,
+        text: String,
+        imgs: List<AttachedImage>,
+        files: List<AttachedFile>,
+        isSteering: Boolean
+    ) {
         viewModelScope.launch {
             val res = client.sendPrompt(sid, text, imgs, files)
             res.onSuccess { promptRes ->
-                if (activeTurnToken == myToken) {
-                    val now = System.currentTimeMillis()
-                    val durationMs = (now - turnStartMs).coerceAtLeast(1L)
-                    val ttftMs = if (turnFirstTokenMs > turnStartMs) turnFirstTokenMs - turnStartMs else 0L
-                    val totalEst = turnVisibleEstTokens + turnThoughtEstTokens
-                    val serverGen = promptRes.outputTokens + promptRes.thoughtTokens
-                    val estVis = turnVisibleEstTokens.roundToLong()
-                        .coerceAtLeast(if (turnVisibleEstTokens > 0.0) 1L else 0L)
-                    val estThought = turnThoughtEstTokens.roundToLong()
-                    val visibleOut = if (promptRes.outputTokens > 0L) promptRes.outputTokens else estVis
-                    val thoughtOut = if (promptRes.thoughtTokens > 0L) promptRes.thoughtTokens else estThought
-                    val totalOutForSession = if (serverGen > 0L) serverGen else (estVis + estThought)
-                    val speed = when {
-                        turnActiveGenMs >= 150L && turnBurstIntervals >= 1 && turnMeasuredTokens > 0.0 -> {
-                            val effectiveToks = if (serverGen > 0L && totalEst > 0.0) {
-                                val ratio = (turnMeasuredTokens / totalEst).coerceIn(0.25, 1.0)
-                                serverGen.toDouble() * ratio
-                            } else {
-                                turnMeasuredTokens
-                            }
-                            (effectiveToks / (turnActiveGenMs.toDouble() / 1000.0)).coerceIn(0.1, 999.9)
+                val hasRealUsage = promptRes.totalTokens > 0L || promptRes.outputTokens > 0L || promptRes.inputTokens > 0L
+                if (sessionTurnTokens[sid] == myToken && hasRealUsage) {
+                    val doneAt = System.currentTimeMillis()
+                    if (_uiState.value.currentSessionId == sid) {
+                        var latestSaved: TurnUsageStats? = null
+                        _uiState.update { st ->
+                            val nextUsage = computeFinalTurnUsage(
+                                prev = st.usageStats,
+                                promptRes = promptRes,
+                                now = doneAt,
+                                startMs = turnStartMs,
+                                firstMs = turnFirstTokenMs,
+                                activeGenMs = turnActiveGenMs,
+                                measuredTokens = turnMeasuredTokens,
+                                visibleEst = turnVisibleEstTokens,
+                                thoughtEst = turnThoughtEstTokens,
+                                burstIntervals = turnBurstIntervals,
+                                hadToolCall = turnHadToolCall
+                            )
+                            latestSaved = nextUsage
+                            st.copy(usageStats = nextUsage)
                         }
-                        !turnHadToolCall && promptRes.outputTokens > 0L && promptRes.thoughtTokens > 0L -> {
-                            (serverGen.toDouble() / (durationMs.coerceAtLeast(200L).toDouble() / 1000.0))
-                                .coerceIn(0.1, 999.9)
-                        }
-                        else -> 0.0
-                    }
-                    val turnTotal = if (promptRes.totalTokens > 0L) {
-                        promptRes.totalTokens
+                        latestSaved?.let { prefs.saveSessionUsageStats(sid, it) }
                     } else {
-                        promptRes.inputTokens + totalOutForSession
+                        backgroundSessions[sid]?.let { bg ->
+                            val nextUsage = computeFinalTurnUsage(
+                                prev = bg.usageStats,
+                                promptRes = promptRes,
+                                now = doneAt,
+                                startMs = bg.turnStartMs,
+                                firstMs = bg.turnFirstTokenMs,
+                                activeGenMs = bg.turnActiveGenMs,
+                                measuredTokens = bg.turnMeasuredTokens,
+                                visibleEst = bg.turnVisibleEstTokens,
+                                thoughtEst = bg.turnThoughtEstTokens,
+                                burstIntervals = bg.turnBurstIntervals,
+                                hadToolCall = bg.turnHadToolCall
+                            )
+                            backgroundSessions[sid] = bg.copy(usageStats = nextUsage)
+                            prefs.saveSessionUsageStats(sid, nextUsage)
+                        }
                     }
-                    var latestSaved: TurnUsageStats? = null
-                    _uiState.update { st ->
-                        val prev = st.usageStats
-                        val nextUsage = prev.copy(
-                            lastInputTokens = promptRes.inputTokens,
-                            lastOutputTokens = visibleOut,
-                            lastCachedReadTokens = promptRes.cachedReadTokens,
-                            lastThoughtTokens = thoughtOut,
-                            lastTotalTokens = turnTotal,
-                            sessionInputTokens = prev.sessionInputTokens + promptRes.inputTokens,
-                            sessionOutputTokens = prev.sessionOutputTokens + totalOutForSession,
-                            sessionTotalTokens = prev.sessionTotalTokens + turnTotal,
-                            lastTokensPerSec = speed,
-                            lastTtftMs = ttftMs,
-                            lastDurationMs = durationMs,
-                            speedIsEstimated = (serverGen == 0L && totalOutForSession > 0L)
-                        )
-                        latestSaved = nextUsage
-                        st.copy(usageStats = nextUsage)
-                    }
-                    latestSaved?.let { prefs.saveSessionUsageStats(sid, it) }
                 }
             }.onFailure { e ->
-                if (activeTurnToken == myToken) {
-                    appendAssistantText("\n\n⚠️ 请求出错：${e.message}")
+                if (sessionTurnTokens[sid] == myToken) {
+                    if (isSteering) {
+                        // Server rejected concurrent steering RPC; fall back to sending right after current turn finishes
+                        val queuedItem = QueuedPrompt(text = text, images = imgs, files = files)
+                        if (_uiState.value.currentSessionId == sid) {
+                            pendingSteeringQueue.addLast(queuedItem)
+                        } else {
+                            backgroundSessions[sid]?.let { bg ->
+                                backgroundSessions[sid] = bg.copy(
+                                    pendingSteeringQueue = bg.pendingSteeringQueue + queuedItem
+                                )
+                            }
+                        }
+                    } else if (_uiState.value.currentSessionId == sid) {
+                        appendAssistantText("\n\n⚠️ 请求出错：${e.message}")
+                    }
                 }
             }
             client.awaitEventsDrained()
-            if (activeTurnToken == myToken) {
-                finishStreaming(assistantId)
-                if (pendingSteeringQueue.isNotEmpty()) {
-                    val combined = buildList {
-                        while (pendingSteeringQueue.isNotEmpty()) {
-                            add(pendingSteeringQueue.removeFirst())
+            if (sessionTurnTokens[sid] == myToken) {
+                val remaining = ((inFlightPrompts[sid] ?: 1) - 1).coerceAtLeast(0)
+                if (remaining > 0) {
+                    // Another prompt RPC is still steering/continuing this exact turn; keep streaming alive
+                    inFlightPrompts[sid] = remaining
+                    return@launch
+                }
+                inFlightPrompts.remove(sid)
+                if (_uiState.value.currentSessionId == sid) {
+                    finishStreaming(activeAssistantId)
+                    if (pendingSteeringQueue.isNotEmpty()) {
+                        val queued = buildList {
+                            while (pendingSteeringQueue.isNotEmpty()) {
+                                add(pendingSteeringQueue.removeFirst())
+                            }
                         }
-                    }.joinToString("\n")
-                    sendMessage(combined)
+                        val combinedText = queued.mapNotNull { it.text.takeIf(String::isNotBlank) }.joinToString("\n")
+                        val combinedImgs = queued.flatMap { it.images }
+                        val combinedFiles = queued.flatMap { it.files }
+                        dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false)
+                    } else {
+                        _uiState.update { it.copy(statusText = "${it.mode.label} · 就绪") }
+                        if (backgroundSessions.isEmpty()) {
+                            LiveTaskStateHolder.finishTurn("点击查看回复")
+                            AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
+                        }
+                        refreshSessions()
+                        refreshAccountAndQuota(force = false)
+                    }
                 } else {
-                    LiveTaskStateHolder.finishTurn("点击查看回复")
-                    AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
-                    refreshSessions()
-                    refreshAccountAndQuota(force = false)
+                    val bg = backgroundSessions[sid]
+                    val queued = bg?.pendingSteeringQueue.orEmpty()
+                    if (bg != null && queued.isNotEmpty()) {
+                        val combinedText = queued.mapNotNull { it.text.takeIf(String::isNotBlank) }.joinToString("\n")
+                        val combinedImgs = queued.flatMap { it.images }
+                        val combinedFiles = queued.flatMap { it.files }
+                        dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false)
+                    } else {
+                        backgroundSessions.remove(sid)
+                        if (backgroundSessions.isEmpty() && !_uiState.value.isStreaming) {
+                            LiveTaskStateHolder.finishTurn("点击查看回复")
+                            AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
+                        }
+                        refreshSessions()
+                        refreshAccountAndQuota(force = false)
+                    }
                 }
             }
         }
@@ -1333,6 +1699,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        // agy acp v1.6.0 natively steers a running turn when another session/prompt is sent on the same session.
+        // Keep the same turnToken and ref-count inFlightPrompts so an early return from prompt #1 never stops streaming.
+        val now = System.currentTimeMillis()
+        val myToken = sessionTurnTokens[sid] ?: nextTurnToken(sid)
+        inFlightPrompts[sid] = (inFlightPrompts[sid] ?: 1) + 1
+
         val noteText = clean.ifEmpty { "附加图片/文件 (${imgs.size + files.size})" }
         LiveTaskStateHolder.appendSteeringNote(noteText)
         val steerVideos = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
@@ -1352,33 +1724,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             videoPreviews = steerVideos,
             attachedFileNames = steerFileNames
         )
+        val steerAssistantId = UUID.randomUUID().toString()
+        val steerPlaceholder = ChatMessage.AssistantMessage(
+            id = steerAssistantId,
+            blocks = emptyList(),
+            isStreaming = true,
+            startedAtMs = now
+        )
+        val prevAid = activeAssistantId
+        activeAssistantId = steerAssistantId
         _uiState.update { cur ->
-            val aIdx = cur.messages.indexOfLast { it.id == activeAssistantId }
-            val nextMsgs = if (aIdx >= 0) {
-                cur.messages.toMutableList().apply { add(aIdx, userMsg) }
-            } else {
-                cur.messages + userMsg
+            val closedPrev = cur.messages.map { m ->
+                if (m is ChatMessage.AssistantMessage && (m.id == prevAid || m.isStreaming)) {
+                    val closedBlocks = closeOpenActivities(m.blocks, now)
+                    val dur = if (m.startedAtMs > 0L && m.durationMs == 0L) (now - m.startedAtMs).coerceAtLeast(1000L) else m.durationMs
+                    m.copy(isStreaming = false, blocks = closedBlocks, durationMs = dur)
+                } else m
             }
             cur.copy(
-                messages = nextMsgs,
+                messages = closedPrev + userMsg + steerPlaceholder,
                 attachedImages = emptyList(),
-                attachedFiles = emptyList()
+                attachedFiles = emptyList(),
+                isStreaming = true,
+                statusText = "${cur.mode.label} · 已插入引导"
             )
         }
 
-        viewModelScope.launch {
-            val res = client.sendPrompt(sid, clean, imgs, files)
-            res.onFailure {
-                if (_uiState.value.isStreaming && clean.isNotEmpty()) {
-                    pendingSteeringQueue.addLast(clean)
-                }
-            }
-        }
+        launchTrackedPromptRpc(
+            sid = sid,
+            myToken = myToken,
+            text = clean,
+            imgs = imgs,
+            files = files,
+            isSteering = true
+        )
     }
 
     fun cancelGeneration() {
         val sid = _uiState.value.currentSessionId ?: return
-        ++activeTurnToken
+        nextTurnToken(sid)
+        inFlightPrompts.remove(sid)
+        backgroundSessions.remove(sid)
         pendingSteeringQueue.clear()
         client.cancelPrompt(sid)
         finishStreaming(activeAssistantId)
@@ -2413,7 +2799,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         LiveTaskStateHolder.clear()
         AgyEngineService.dismissLiveTask(getApplication())
         AgyEngineService.stop(getApplication())
-        ++activeTurnToken
+        ++replayGeneration
+        backgroundSessions.clear()
+        sessionTurnTokens.clear()
+        inFlightPrompts.clear()
         activeAssistantId = null
         pendingSteeringQueue.clear()
         _uiState.update {
@@ -2530,111 +2919,163 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return if (changed) out else blocks
     }
 
-    private fun ensureActiveAssistantMessage(list: List<ChatMessage>): Pair<List<ChatMessage>, ChatMessage.AssistantMessage> {
+    private fun ensureActiveAssistantMessageFor(
+        list: List<ChatMessage>,
+        currentAid: String?,
+        replaying: Boolean,
+        now: Long
+    ): Triple<List<ChatMessage>, ChatMessage.AssistantMessage, String> {
         val existing = list.lastOrNull()
-        if (existing is ChatMessage.AssistantMessage && existing.id == activeAssistantId) {
-            return list to existing
+        if (existing is ChatMessage.AssistantMessage && existing.id == currentAid) {
+            return Triple(list, existing, existing.id)
         }
         val newId = UUID.randomUUID().toString()
-        activeAssistantId = newId
         val fresh = ChatMessage.AssistantMessage(
             id = newId,
             blocks = emptyList(),
-            isStreaming = !replayingHistory,
-            startedAtMs = if (replayingHistory) 0L else System.currentTimeMillis()
+            isStreaming = !replaying,
+            startedAtMs = if (replaying) 0L else now
         )
-        return (list + fresh) to fresh
+        return Triple(list + fresh, fresh, newId)
+    }
+
+    private fun appendAssistantTextTo(
+        msgs: List<ChatMessage>,
+        currentAid: String?,
+        chunk: String,
+        replaying: Boolean,
+        now: Long
+    ): Pair<List<ChatMessage>, String> {
+        val (base, target, nextAid) = ensureActiveAssistantMessageFor(msgs, currentAid, replaying, now)
+        val blocks = (if (!replaying) closeOpenActivities(target.blocks, now) else target.blocks).toMutableList()
+        val last = blocks.lastOrNull()
+        if (last is AssistantBlock.TextBlock) {
+            blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
+        } else {
+            blocks.add(AssistantBlock.TextBlock(chunk))
+        }
+        return (base.dropLast(1) + target.copy(blocks = blocks)) to nextAid
+    }
+
+    private fun appendAssistantThoughtTo(
+        msgs: List<ChatMessage>,
+        currentAid: String?,
+        chunk: String,
+        replaying: Boolean,
+        now: Long
+    ): Pair<List<ChatMessage>, String> {
+        val (base, target, nextAid) = ensureActiveAssistantMessageFor(msgs, currentAid, replaying, now)
+        val blocks = target.blocks.toMutableList()
+        val last = blocks.lastOrNull()
+        if (last is AssistantBlock.ThoughtBlock) {
+            blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
+        } else {
+            blocks.add(
+                AssistantBlock.ThoughtBlock(
+                    text = chunk,
+                    startedAtMs = if (replaying) 0L else now
+                )
+            )
+        }
+        return (base.dropLast(1) + target.copy(blocks = blocks)) to nextAid
+    }
+
+    private fun upsertToolCallIn(
+        msgs: List<ChatMessage>,
+        currentAid: String?,
+        tc: AssistantBlock.ToolCallBlock,
+        replaying: Boolean,
+        now: Long
+    ): Pair<List<ChatMessage>, String> {
+        val (base, target, nextAid) = ensureActiveAssistantMessageFor(msgs, currentAid, replaying, now)
+        val blocks = (if (!replaying) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
+        val idx = blocks.indexOfLast { it is AssistantBlock.ToolCallBlock && it.toolCallId == tc.toolCallId }
+        if (idx >= 0) {
+            val prev = blocks[idx] as AssistantBlock.ToolCallBlock
+            val newStatus = tc.status.ifEmpty { prev.status }
+            val newStart = if (prev.startedAtMs > 0L) prev.startedAtMs else if (!replaying) now else 0L
+            val newDur = when {
+                prev.durationMs > 0L -> prev.durationMs
+                !replaying && newStart > 0L && isTerminalToolStatus(newStatus) -> (now - newStart).coerceAtLeast(1L)
+                else -> 0L
+            }
+            blocks[idx] = prev.copy(
+                title = tc.title.ifEmpty { prev.title },
+                kind = tc.kind.ifEmpty { prev.kind },
+                status = newStatus,
+                input = tc.input.ifEmpty { prev.input },
+                output = tc.output.ifEmpty { prev.output },
+                diffPath = tc.diffPath.ifEmpty { prev.diffPath },
+                diffOld = tc.diffOld.ifEmpty { prev.diffOld },
+                diffNew = tc.diffNew.ifEmpty { prev.diffNew },
+                locationPath = tc.locationPath.ifEmpty { prev.locationPath },
+                locationLine = if (tc.locationLine > 0) tc.locationLine else prev.locationLine,
+                startedAtMs = newStart,
+                durationMs = newDur
+            )
+        } else {
+            val stamped = if (!replaying) {
+                tc.copy(
+                    startedAtMs = now,
+                    durationMs = if (isTerminalToolStatus(tc.status)) 1L else 0L
+                )
+            } else tc
+            blocks.add(stamped)
+        }
+        return (base.dropLast(1) + target.copy(blocks = blocks)) to nextAid
+    }
+
+    private fun upsertPlanIn(
+        msgs: List<ChatMessage>,
+        currentAid: String?,
+        items: List<PlanItem>,
+        replaying: Boolean,
+        now: Long
+    ): Pair<List<ChatMessage>, String> {
+        val (base, target, nextAid) = ensureActiveAssistantMessageFor(msgs, currentAid, replaying, now)
+        val blocks = (if (!replaying) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
+        val idx = blocks.indexOfLast { it is AssistantBlock.PlanBlock }
+        if (idx >= 0) {
+            blocks[idx] = AssistantBlock.PlanBlock(items)
+        } else {
+            blocks.add(AssistantBlock.PlanBlock(items))
+        }
+        return (base.dropLast(1) + target.copy(blocks = blocks)) to nextAid
     }
 
     private fun appendAssistantText(chunk: String) {
         val now = System.currentTimeMillis()
         updateActiveMessages { msgs ->
-            val (base, target) = ensureActiveAssistantMessage(msgs)
-            val blocks = (if (!replayingHistory) closeOpenActivities(target.blocks, now) else target.blocks).toMutableList()
-            val last = blocks.lastOrNull()
-            if (last is AssistantBlock.TextBlock) {
-                blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
-            } else {
-                blocks.add(AssistantBlock.TextBlock(chunk))
-            }
-            base.dropLast(1) + target.copy(blocks = blocks)
+            val (nextMsgs, nextAid) = appendAssistantTextTo(msgs, activeAssistantId, chunk, replayingHistory, now)
+            activeAssistantId = nextAid
+            nextMsgs
         }
     }
 
     private fun appendAssistantThought(chunk: String) {
         val now = System.currentTimeMillis()
         updateActiveMessages { msgs ->
-            val (base, target) = ensureActiveAssistantMessage(msgs)
-            val blocks = target.blocks.toMutableList()
-            val last = blocks.lastOrNull()
-            if (last is AssistantBlock.ThoughtBlock) {
-                blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
-            } else {
-                blocks.add(
-                    AssistantBlock.ThoughtBlock(
-                        text = chunk,
-                        startedAtMs = if (replayingHistory) 0L else now
-                    )
-                )
-            }
-            base.dropLast(1) + target.copy(blocks = blocks)
+            val (nextMsgs, nextAid) = appendAssistantThoughtTo(msgs, activeAssistantId, chunk, replayingHistory, now)
+            activeAssistantId = nextAid
+            nextMsgs
         }
     }
 
     private fun upsertToolCall(tc: AssistantBlock.ToolCallBlock) {
         val now = System.currentTimeMillis()
         updateActiveMessages { msgs ->
-            val (base, target) = ensureActiveAssistantMessage(msgs)
-            val blocks = (if (!replayingHistory) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
-            val idx = blocks.indexOfLast { it is AssistantBlock.ToolCallBlock && it.toolCallId == tc.toolCallId }
-            if (idx >= 0) {
-                val prev = blocks[idx] as AssistantBlock.ToolCallBlock
-                val newStatus = tc.status.ifEmpty { prev.status }
-                val newStart = if (prev.startedAtMs > 0L) prev.startedAtMs else if (!replayingHistory) now else 0L
-                val newDur = when {
-                    prev.durationMs > 0L -> prev.durationMs
-                    !replayingHistory && newStart > 0L && isTerminalToolStatus(newStatus) -> (now - newStart).coerceAtLeast(1L)
-                    else -> 0L
-                }
-                blocks[idx] = prev.copy(
-                    title = tc.title.ifEmpty { prev.title },
-                    kind = tc.kind.ifEmpty { prev.kind },
-                    status = newStatus,
-                    input = tc.input.ifEmpty { prev.input },
-                    output = tc.output.ifEmpty { prev.output },
-                    diffPath = tc.diffPath.ifEmpty { prev.diffPath },
-                    diffOld = tc.diffOld.ifEmpty { prev.diffOld },
-                    diffNew = tc.diffNew.ifEmpty { prev.diffNew },
-                    locationPath = tc.locationPath.ifEmpty { prev.locationPath },
-                    locationLine = if (tc.locationLine > 0) tc.locationLine else prev.locationLine,
-                    startedAtMs = newStart,
-                    durationMs = newDur
-                )
-            } else {
-                val stamped = if (!replayingHistory) {
-                    tc.copy(
-                        startedAtMs = now,
-                        durationMs = if (isTerminalToolStatus(tc.status)) 1L else 0L
-                    )
-                } else tc
-                blocks.add(stamped)
-            }
-            base.dropLast(1) + target.copy(blocks = blocks)
+            val (nextMsgs, nextAid) = upsertToolCallIn(msgs, activeAssistantId, tc, replayingHistory, now)
+            activeAssistantId = nextAid
+            nextMsgs
         }
     }
 
     private fun upsertPlan(items: List<PlanItem>) {
         val now = System.currentTimeMillis()
         updateActiveMessages { msgs ->
-            val (base, target) = ensureActiveAssistantMessage(msgs)
-            val blocks = (if (!replayingHistory) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
-            val idx = blocks.indexOfLast { it is AssistantBlock.PlanBlock }
-            if (idx >= 0) {
-                blocks[idx] = AssistantBlock.PlanBlock(items)
-            } else {
-                blocks.add(AssistantBlock.PlanBlock(items))
-            }
-            base.dropLast(1) + target.copy(blocks = blocks)
+            val (nextMsgs, nextAid) = upsertPlanIn(msgs, activeAssistantId, items, replayingHistory, now)
+            activeAssistantId = nextAid
+            nextMsgs
         }
     }
 

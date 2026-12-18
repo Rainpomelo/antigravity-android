@@ -172,7 +172,7 @@ fun MainScreen(vm: MainViewModel) {
         }
         if (txt.isNotEmpty() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty()) {
             inputText = ""
-            if (state.isStreaming && state.attachedImages.isEmpty() && state.attachedFiles.isEmpty()) {
+            if (state.isStreaming) {
                 vm.sendSteeringMessage(txt)
             } else {
                 vm.sendMessage(txt)
