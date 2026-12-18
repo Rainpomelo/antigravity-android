@@ -183,7 +183,7 @@ fun MainScreen(vm: MainViewModel) {
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) vm.attachImageUri(uri)
+        if (uri != null) vm.attachMediaUri(uri)
     }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -198,6 +198,17 @@ fun MainScreen(vm: MainViewModel) {
         label = "settingsPushPop"
     )
 
+    var previewRequest by remember { mutableStateOf<Pair<List<MediaPreviewItem>, Int>?>(null) }
+    val mediaPreviewController = remember(vm) {
+        MediaPreviewController(
+            open = { items, idx ->
+                if (items.isNotEmpty()) previewRequest = items to idx.coerceIn(0, items.lastIndex)
+            },
+            resolveFile = { path, isVideo -> vm.resolvePreviewFile(path, isVideo) }
+        )
+    }
+
+    CompositionLocalProvider(LocalMediaPreviewState provides mediaPreviewController) {
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -250,114 +261,132 @@ fun MainScreen(vm: MainViewModel) {
 
     AppleSpringDrawer(
         drawerState = drawerState,
-        drawerWidth = 304.dp,
+        drawerWidth = 280.dp,
         drawerContainerColor = c.surface,
-        drawerCornerRadius = 28.dp,
+        drawerCornerRadius = 24.dp,
         gesturesEnabled = !showSettingsScreen,
         drawerContent = {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GeminiSparkleIcon(size = 20.dp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            GeminiSparkleIcon(size = 18.dp)
                             Text(
                                 "Antigravity",
-                                fontSize = 18.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.textPrimary
                             )
                         }
-                        IconButton(onClick = { vm.refreshSessions() }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textMuted, modifier = Modifier.size(18.dp))
+                        IconButton(onClick = { vm.refreshSessions() }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textMuted, modifier = Modifier.size(16.dp))
                         }
                     }
 
-                    // Google M3 Extended Tonal FAB ("发起新对话")
+                    // Compact action row: New Chat + Workspace picker side by side
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(c.secondaryContainer)
-                            .clickable {
-                                newChatNonce++
-                                vm.newConversation()
-                                scope.launch { drawerState.close() }
-                            }
-                            .padding(horizontal = 16.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSecondaryContainer, modifier = Modifier.size(17.dp))
-                        Text("发起新对话", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.onSecondaryContainer)
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { showCwdDialog = true }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = "工作区", tint = c.textSecondary, modifier = Modifier.size(16.dp))
-                        Text(
-                            text = state.workspaceCwd,
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = c.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (state.additionalDirs.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.secondaryContainer)
+                                .clickable {
+                                    newChatNonce++
+                                    vm.newConversation()
+                                    scope.launch { drawerState.close() }
+                                }
+                                .padding(horizontal = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSecondaryContainer, modifier = Modifier.size(15.dp))
                             Text(
-                                text = "+${state.additionalDirs.size}",
-                                fontSize = 11.sp,
-                                color = c.textMuted
+                                "新对话",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.onSecondaryContainer,
+                                maxLines = 1
                             )
                         }
-                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(16.dp))
+
+                        val cwdLabel = state.workspaceCwd.trimEnd('/').substringAfterLast('/').ifEmpty { state.workspaceCwd }
+                        Row(
+                            modifier = Modifier
+                                .widthIn(max = 118.dp)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.surfaceElevated.copy(alpha = 0.8f))
+                                .clickable { showCwdDialog = true }
+                                .padding(horizontal = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = "工作区", tint = c.textSecondary, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = cwdLabel,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = c.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (state.additionalDirs.isNotEmpty()) {
+                                Text(
+                                    text = "+${state.additionalDirs.size}",
+                                    fontSize = 10.5.sp,
+                                    color = c.textMuted
+                                )
+                            }
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(13.dp))
+                        }
                     }
 
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 10.dp, end = 6.dp, top = 4.dp),
+                            .padding(start = 6.dp, end = 2.dp, top = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             "近期对话",
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = c.textMuted
                         )
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(7.dp))
                                 .clickable { vm.toggleGroupSessionsByWorkspace() }
-                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.FolderCopy,
                                 contentDescription = null,
                                 tint = if (state.groupSessionsByWorkspace) c.accent else c.textMuted,
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(12.dp)
                             )
                             Text(
                                 text = if (state.groupSessionsByWorkspace) "按工作区" else "全部列表",
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = if (state.groupSessionsByWorkspace) c.accent else c.textMuted
                             )
@@ -366,15 +395,15 @@ fun MainScreen(vm: MainViewModel) {
 
                     LazyColumn(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
                     ) {
                         if (state.sessions.isEmpty()) {
                             item {
                                 Text(
                                     text = "暂无历史对话",
-                                    fontSize = 13.sp,
+                                    fontSize = 12.5.sp,
                                     color = c.textMuted,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
                                 )
                             }
                         } else if (state.groupSessionsByWorkspace) {
@@ -383,10 +412,10 @@ fun MainScreen(vm: MainViewModel) {
                                 item(key = "hdr_pinned") {
                                     Text(
                                         text = "已置顶",
-                                        fontSize = 11.5.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = c.accent,
-                                        modifier = Modifier.padding(start = 10.dp, top = 4.dp, bottom = 2.dp)
+                                        modifier = Modifier.padding(start = 8.dp, top = 2.dp, bottom = 1.dp)
                                     )
                                 }
                                 items(pinnedList, key = { "pin_${it.sessionId}" }) { s ->
@@ -420,27 +449,27 @@ fun MainScreen(vm: MainViewModel) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(if (isExpanded || isActiveWs) c.surfaceElevated else Color.Transparent)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isExpanded || isActiveWs) c.surfaceElevated.copy(alpha = 0.6f) else Color.Transparent)
                                             .clickable { expandedWorkspaces[cwdPath] = !isExpanded }
-                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            .padding(horizontal = 8.dp, vertical = 5.5.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             modifier = Modifier.weight(1f)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.FolderOpen,
                                                 contentDescription = null,
                                                 tint = if (isActiveWs) c.accent else c.textMuted,
-                                                modifier = Modifier.size(16.dp)
+                                                modifier = Modifier.size(14.dp)
                                             )
                                             Text(
                                                 text = cwdPath.substringAfterLast('/').ifEmpty { cwdPath },
-                                                fontSize = 13.sp,
+                                                fontSize = 12.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = if (isActiveWs) c.textPrimary else c.textSecondary,
                                                 maxLines = 1,
@@ -449,11 +478,11 @@ fun MainScreen(vm: MainViewModel) {
                                         }
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                                         ) {
                                             Text(
                                                 text = "${groupList.size}",
-                                                fontSize = 11.5.sp,
+                                                fontSize = 11.sp,
                                                 fontFamily = FontFamily.Monospace,
                                                 color = c.textMuted
                                             )
@@ -467,7 +496,7 @@ fun MainScreen(vm: MainViewModel) {
                                                 contentDescription = null,
                                                 tint = c.textMuted,
                                                 modifier = Modifier
-                                                    .size(16.dp)
+                                                    .size(14.dp)
                                                     .graphicsLayer { rotationZ = wsChevronRot }
                                             )
                                         }
@@ -482,8 +511,8 @@ fun MainScreen(vm: MainViewModel) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(start = 10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                .padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp)
                                         ) {
                                             groupList.forEach { s ->
                                                 DrawerSessionRow(
@@ -519,30 +548,32 @@ fun MainScreen(vm: MainViewModel) {
                         }
                     }
 
+                    HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+
                     // Compact Account Profile & Live Quota Card
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(c.surfaceElevated)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.surfaceElevated.copy(alpha = 0.72f))
                             .clickable {
                                 scope.launch { drawerState.close() }
                                 vm.refreshAccountAndQuota(force = false)
                                 showAccountQuotaSheet = true
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            AccountAvatar(profile = state.accountProfile, size = 34.dp)
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            AccountAvatar(profile = state.accountProfile, size = 28.dp)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     val accountTitle = state.accountProfile.displayName.ifBlank {
                                         state.accountProfile.email.ifBlank {
@@ -555,7 +586,7 @@ fun MainScreen(vm: MainViewModel) {
                                     }
                                     AnimatedEllipsisText(
                                         text = accountTitle,
-                                        fontSize = 13.5.sp,
+                                        fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = c.textPrimary,
                                         maxLines = 1,
@@ -570,11 +601,11 @@ fun MainScreen(vm: MainViewModel) {
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(c.accentContainer)
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                .padding(horizontal = 5.dp, vertical = 0.5.dp)
                                         ) {
                                             Text(
                                                 text = shortTierBadge(state.accountProfile.tierName),
-                                                fontSize = 9.5.sp,
+                                                fontSize = 9.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = c.onAccentContainer,
                                                 maxLines = 1
@@ -585,7 +616,7 @@ fun MainScreen(vm: MainViewModel) {
                                 if (state.accountProfile.email.isNotBlank()) {
                                     Text(
                                         text = state.accountProfile.email,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         color = c.textMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -596,13 +627,13 @@ fun MainScreen(vm: MainViewModel) {
                                 Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                 contentDescription = "查看额度",
                                 tint = c.textMuted,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(14.dp)
                             )
                         }
 
                         if (state.quotaSummary.groups.isNotEmpty()) {
-                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.65f))
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 state.quotaSummary.groups.take(3).forEach { grp ->
                                     val shortGrp = when (grp.groupName.trim().lowercase()) {
                                         "gemini models" -> "Gemini"
@@ -616,7 +647,7 @@ fun MainScreen(vm: MainViewModel) {
                                     ) {
                                         Text(
                                             text = shortGrp,
-                                            fontSize = 11.sp,
+                                            fontSize = 10.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = c.textSecondary,
                                             maxLines = 1,
@@ -625,7 +656,7 @@ fun MainScreen(vm: MainViewModel) {
                                         )
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                                         ) {
                                             @Composable
                                             fun miniPct(prefix: String, pct: Int?) {
@@ -637,7 +668,7 @@ fun MainScreen(vm: MainViewModel) {
                                                 }
                                                 Text(
                                                     text = "$prefix $pct%",
-                                                    fontSize = 11.sp,
+                                                    fontSize = 10.5.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = if (pct <= 15) FontWeight.SemiBold else FontWeight.Medium,
                                                     color = pColor
@@ -645,7 +676,7 @@ fun MainScreen(vm: MainViewModel) {
                                             }
                                             miniPct("5h", grp.fiveHour?.remainingPercent)
                                             if (grp.fiveHour != null && grp.weekly != null) {
-                                                Text("·", fontSize = 10.sp, color = c.textMuted)
+                                                Text("·", fontSize = 9.5.sp, color = c.textMuted)
                                             }
                                             miniPct("周", grp.weekly?.remainingPercent)
                                         }
@@ -653,60 +684,59 @@ fun MainScreen(vm: MainViewModel) {
                                 }
                             }
                         } else if (state.quotaSummary.isLoading) {
-                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.65f))
+                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
                             AnimatedEllipsisText(
                                 text = "正在读取实时额度...",
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 color = c.textMuted
                             )
                         }
                     }
 
-                    HorizontalDivider(thickness = 0.6.dp, color = c.border)
                     val verText = state.engineVersion.ifBlank { state.cliUpdate.currentVersion }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(999.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .clickable {
                                 scope.launch { drawerState.close() }
                                 vm.loadSettingsCenter()
                                 showSettingsScreen = true
                             }
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Icon(Icons.Rounded.Settings, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(19.dp))
-                            Text("设置", fontSize = 14.sp, color = c.textPrimary)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            Icon(Icons.Rounded.Settings, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(17.dp))
+                            Text("设置", fontSize = 13.sp, color = c.textPrimary)
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(if (state.cliUpdate.hasUpdate) c.accentContainer else c.surfaceElevated)
                                     .clickable { openCliUpdateSheet() }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
                                     "v$verText",
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     color = if (state.cliUpdate.hasUpdate) c.onAccentContainer else c.textMuted,
                                     fontFamily = FontFamily.Monospace
                                 )
                                 if (state.cliUpdate.hasUpdate) {
                                     Box(
                                         modifier = Modifier
-                                            .size(6.dp)
+                                            .size(5.dp)
                                             .clip(CircleShape)
                                             .background(c.accent)
                                     )
                                 }
                             }
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(15.dp))
                         }
                     }
                 }
@@ -907,18 +937,57 @@ fun MainScreen(vm: MainViewModel) {
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         itemsIndexed(state.attachedFiles) { idx, f ->
+                            val sizeSuffix = if (f.sizeBytes >= 1024L * 1024L) {
+                                String.format(java.util.Locale.US, " · %.1fMB", f.sizeBytes / (1024.0 * 1024.0))
+                            } else if (f.sizeBytes >= 1024L) {
+                                String.format(java.util.Locale.US, " · %.0fKB", f.sizeBytes / 1024.0)
+                            } else ""
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(c.surfaceSubtle)
-                                    .clickable { vm.removeAttachedFile(idx) }
+                                    .clickable {
+                                        if (f.isVideo && f.localPath.isNotBlank()) {
+                                            mediaPreviewController.open(
+                                                listOf(
+                                                    MediaPreviewItem.VideoSource(
+                                                        pathOrUri = f.localPath,
+                                                        title = f.name,
+                                                        mimeType = f.mimeType
+                                                    )
+                                                ),
+                                                0
+                                            )
+                                        } else {
+                                            vm.removeAttachedFile(idx)
+                                        }
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Icon(Icons.Rounded.Description, contentDescription = null, tint = c.accent, modifier = Modifier.size(13.dp))
-                                Text(f.name, fontSize = 12.sp, color = c.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(13.dp))
+                                Icon(
+                                    imageVector = if (f.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = c.accent,
+                                    modifier = Modifier.size(13.5.dp)
+                                )
+                                Text(
+                                    text = "${f.name}$sizeSuffix",
+                                    fontSize = 12.sp,
+                                    color = c.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 180.dp)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "移除",
+                                    tint = c.textMuted,
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { vm.removeAttachedFile(idx) }
+                                )
                             }
                         }
                     }
@@ -937,11 +1006,21 @@ fun MainScreen(vm: MainViewModel) {
                                 if (bmp != null) {
                                     Image(
                                         bitmap = bmp,
-                                        contentDescription = null,
+                                        contentDescription = "点击预览图片",
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .clip(RoundedCornerShape(14.dp))
+                                            .appleSpringPress(pressedScale = 0.92f) {
+                                                val items = state.attachedImages.mapIndexed { i, att ->
+                                                    MediaPreviewItem.ImageBytes(
+                                                        bytes = att.previewBytes,
+                                                        title = "待发送图片 ${i + 1}",
+                                                        mimeType = att.mimeType
+                                                    )
+                                                }
+                                                mediaPreviewController.open(items, idx)
+                                            }
                                     )
                                 }
                                 Box(
@@ -999,14 +1078,14 @@ fun MainScreen(vm: MainViewModel) {
                         val fileBtnInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = {
-                                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             },
                             interactionSource = imageBtnInteraction,
                             modifier = Modifier
                                 .size(36.dp)
                                 .applePressScale(imageBtnInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.Rounded.Image, contentDescription = "添加图片", tint = c.textSecondary, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.Image, contentDescription = "添加图片或视频", tint = c.textSecondary, modifier = Modifier.size(20.dp))
                         }
                         IconButton(
                             onClick = { filePicker.launch(arrayOf("*/*")) },
@@ -1154,7 +1233,7 @@ fun MainScreen(vm: MainViewModel) {
                                     )
                                 ) {
                                             Surface(
-                                                shape = RoundedCornerShape(20.dp),
+                                                shape = RoundedCornerShape(15.dp),
                                                 color = if (c.isDark) c.surfaceElevated else c.bg,
                                                 shadowElevation = 0.dp,
                                                 border = BorderStroke(
@@ -1162,59 +1241,60 @@ fun MainScreen(vm: MainViewModel) {
                                                     c.border.copy(alpha = if (c.isDark) 0.70f else 0.85f)
                                                 ),
                                                 modifier = Modifier
-                                                    .width(248.dp)
-                                                    .applePopoverShadow(cornerRadius = 20.dp, isDark = c.isDark)
+                                                    .width(232.dp)
+                                                    .applePopoverShadow(cornerRadius = 15.dp, isDark = c.isDark)
                                             ) {
                                                 Column(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .padding(vertical = 6.dp)
+                                                        .padding(vertical = 4.dp)
                                                 ) {
                                                     QuickPermissionPreset.entries.forEach { preset ->
                                                     val isSel = preset == activePreset
                                                     Box(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
                                                     ) {
                                                         Row(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
-                                                                .clip(RoundedCornerShape(14.dp))
+                                                                .clip(RoundedCornerShape(10.dp))
                                                                 .background(
-                                                                    if (isSel) c.accentContainer.copy(alpha = 0.72f) else Color.Transparent
+                                                                    if (isSel) c.accentContainer.copy(alpha = 0.78f) else Color.Transparent
                                                                 )
                                                                 .clickable {
                                                                     showPermissionMenu = false
                                                                     vm.setQuickPermissionPreset(preset)
                                                                 }
-                                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                                                .padding(horizontal = 9.dp, vertical = 6.5.dp),
                                                             verticalAlignment = Alignment.CenterVertically,
-                                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                         ) {
                                                             Icon(
                                                                 imageVector = presetIcon(preset),
                                                                 contentDescription = null,
                                                                 tint = if (isSel) c.onAccentContainer else c.textSecondary,
-                                                                modifier = Modifier.size(16.dp)
+                                                                modifier = Modifier.size(14.5.dp)
                                                             )
                                                             Column(modifier = Modifier.weight(1f)) {
                                                                 Text(
                                                                     text = preset.label,
-                                                                    fontSize = 13.sp,
+                                                                    fontSize = 12.5.sp,
                                                                     fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
                                                                     color = if (isSel) c.onAccentContainer else c.textPrimary
                                                                 )
                                                                 Text(
                                                                     text = preset.subtitle,
-                                                                    fontSize = 11.sp,
-                                                                    lineHeight = 14.sp,
+                                                                    fontSize = 10.5.sp,
+                                                                    lineHeight = 13.5.sp,
                                                                     color = if (isSel) {
                                                                         c.onAccentContainer.copy(alpha = 0.8f)
                                                                     } else {
                                                                         c.textMuted
                                                                     },
-                                                                    maxLines = 2
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis
                                                                 )
                                                             }
                                                             if (isSel) {
@@ -1222,7 +1302,7 @@ fun MainScreen(vm: MainViewModel) {
                                                                     imageVector = Icons.Rounded.Check,
                                                                     contentDescription = null,
                                                                     tint = c.onAccentContainer,
-                                                                    modifier = Modifier.size(16.dp)
+                                                                    modifier = Modifier.size(14.dp)
                                                                 )
                                                             }
                                                         }
@@ -1685,6 +1765,16 @@ fun MainScreen(vm: MainViewModel) {
             onDismiss = { showAccountQuotaSheet = false }
         )
     }
+
+    previewRequest?.let { (items, idx) ->
+        MediaPreviewDialog(
+            items = items,
+            initialIndex = idx,
+            resolveFile = { path, isVideo -> vm.resolvePreviewFile(path, isVideo) },
+            onDismiss = { previewRequest = null }
+        )
+    }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1701,16 +1791,16 @@ private fun DrawerSessionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(999.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(if (selected) c.accentContainer else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 10.dp, end = 2.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.weight(1f)
         ) {
             if (session.isPinned) {
@@ -1718,13 +1808,13 @@ private fun DrawerSessionRow(
                     imageVector = Icons.Rounded.PushPin,
                     contentDescription = "已置顶",
                     tint = if (selected) c.onAccentContainer else c.accent,
-                    modifier = Modifier.size(13.dp)
+                    modifier = Modifier.size(12.dp)
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = session.title,
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
                     color = if (selected) c.onAccentContainer else c.textPrimary,
                     fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
@@ -1733,7 +1823,7 @@ private fun DrawerSessionRow(
                 if (showCwdSubtitle && session.cwd.isNotBlank()) {
                     Text(
                         text = session.cwd.substringAfterLast('/').ifEmpty { session.cwd },
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         color = if (selected) c.onAccentContainer.copy(alpha = 0.72f) else c.textMuted,
                         maxLines = 1,
@@ -1744,13 +1834,13 @@ private fun DrawerSessionRow(
         }
         IconButton(
             onClick = onMoreClick,
-            modifier = Modifier.size(28.dp)
+            modifier = Modifier.size(26.dp)
         ) {
             Icon(
                 Icons.Rounded.MoreVert,
                 contentDescription = "操作菜单",
-                tint = if (selected) c.onAccentContainer else c.textMuted,
-                modifier = Modifier.size(16.dp)
+                tint = if (selected) c.onAccentContainer else c.textMuted.copy(alpha = 0.72f),
+                modifier = Modifier.size(14.5.dp)
             )
         }
     }

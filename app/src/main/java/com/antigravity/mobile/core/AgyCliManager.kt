@@ -797,8 +797,64 @@ class AgyCliManager(private val context: Context) {
 
     class SessionTurnMedia(
         val userText: String,
-        val images: List<ByteArray>
+        val images: List<ByteArray>,
+        val videos: List<VideoAttachmentPreview> = emptyList()
     )
+
+    suspend fun stageFileForPreview(
+        mode: ExecutionMode,
+        rawPath: String,
+        maxBytes: Long = 100L * 1024L * 1024L
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = rawPath.removePrefix("file://").trim()
+            require(clean.startsWith("/") && !clean.contains("..")) { "无效文件路径" }
+            val direct = File(clean)
+            if (direct.isFile && direct.canRead()) {
+                val len = direct.length()
+                require(len in 1L..maxBytes) { "文件大小超出预览限制" }
+                return@runCatching direct
+            }
+            if (mode != ExecutionMode.ROOT) {
+                error("文件不存在或无读取权限：$clean")
+            }
+            val cacheDir = File(context.cacheDir, "media_preview").apply { mkdirs() }
+            // Keep cache tidy (drop files older than 24h)
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.lastModified() < cutoff) f.delete()
+            }
+            val ext = clean.substringAfterLast('.', "").lowercase()
+                .takeIf { it.matches(Regex("^[a-z0-9]{1,8}$")) } ?: "bin"
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(clean.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(20)
+            val target = File(cacheDir, "$hash.$ext")
+            val sizeProc = ProcessBuilder(
+                "/system/bin/su", "-c",
+                "if [ -f ${shellEscape(clean)} ]; then stat -c %s ${shellEscape(clean)} 2>/dev/null || wc -c < ${shellEscape(clean)}; fi"
+            ).start()
+            val sizeStr = sizeProc.inputStream.bufferedReader().readText().trim()
+            sizeProc.waitFor(8, TimeUnit.SECONDS)
+            val fileSize = sizeStr.toLongOrNull() ?: error("文件不存在：$clean")
+            require(fileSize in 1L..maxBytes) { "文件过大（${fileSize / (1024 * 1024)} MB），请用外部播放器打开" }
+
+            if (!target.exists() || target.length() != fileSize) {
+                val cpProc = ProcessBuilder(
+                    "/system/bin/su", "-c",
+                    "cp ${shellEscape(clean)} ${shellEscape(target.absolutePath)} && chmod 644 ${shellEscape(target.absolutePath)}"
+                ).redirectErrorStream(true).start()
+                val cpErr = cpProc.inputStream.bufferedReader().readText().trim()
+                val ok = cpProc.waitFor(30, TimeUnit.SECONDS)
+                if (!ok || cpProc.exitValue() != 0 || !target.exists() || !target.canRead()) {
+                    target.delete()
+                    error("读取 Root 目录文件失败：${cpErr.ifBlank { clean }}")
+                }
+            }
+            target
+        }
+    }
 
     class SessionTranscriptMeta(
         val turns: List<SessionTurnMedia>,
@@ -849,17 +905,47 @@ class AgyCliManager(private val context: Context) {
 
             val mediaArr = obj.optJSONArray("media")
             val imgs = mutableListOf<ByteArray>()
+            val vids = mutableListOf<VideoAttachmentPreview>()
             if (mediaArr != null) {
                 for (i in 0 until mediaArr.length()) {
                     val m = mediaArr.optJSONObject(i) ?: continue
                     val mime = m.optString("mime_type", "").lowercase()
                     val uri = m.optString("uri", "").removePrefix("file://").trim()
+                    val ext = uri.substringAfterLast('.', "").lowercase()
                     val looksLikeImage = mime.startsWith("image/") ||
-                        uri.endsWith(".jpg", true) ||
-                        uri.endsWith(".jpeg", true) ||
-                        uri.endsWith(".png", true) ||
-                        uri.endsWith(".webp", true)
-                    if (!looksLikeImage || uri.isBlank() || uri.contains("..") || !uri.startsWith(allowedPrefix)) {
+                        ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+                    val looksLikeVideo = mime.startsWith("video/") ||
+                        ext in setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp", "avi")
+                    if ((!looksLikeImage && !looksLikeVideo) || uri.isBlank() || uri.contains("..") || !uri.startsWith(allowedPrefix)) {
+                        continue
+                    }
+                    if (looksLikeVideo) {
+                        val thumb = if (mode == ExecutionMode.NORMAL && File(uri).canRead()) {
+                            runCatching {
+                                val mmr = android.media.MediaMetadataRetriever()
+                                try {
+                                    mmr.setDataSource(uri)
+                                    val bmp = mmr.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                    if (bmp != null) {
+                                        val baos = java.io.ByteArrayOutputStream()
+                                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, baos)
+                                        bmp.recycle()
+                                        baos.toByteArray()
+                                    } else null
+                                } finally {
+                                    mmr.release()
+                                }
+                            }.getOrNull()
+                        } else null
+                        vids.add(
+                            VideoAttachmentPreview(
+                                uri = uri,
+                                mimeType = mime.ifBlank { "video/mp4" },
+                                displayName = uri.substringAfterLast('/').ifBlank { "video.$ext" },
+                                requiresRootCopy = mode == ExecutionMode.ROOT && !File(uri).canRead(),
+                                thumbnailBytes = thumb
+                            )
+                        )
                         continue
                     }
                     val bytes = if (mode == ExecutionMode.NORMAL) {
@@ -880,7 +966,7 @@ class AgyCliManager(private val context: Context) {
                     }
                 }
             }
-            turns.add(SessionTurnMedia(userText = reqText, images = imgs))
+            turns.add(SessionTurnMedia(userText = reqText, images = imgs, videos = vids))
         }
         SessionTranscriptMeta(turns = turns, lastModel = lastModel)
     }

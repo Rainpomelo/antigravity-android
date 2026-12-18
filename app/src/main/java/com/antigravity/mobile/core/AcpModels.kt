@@ -73,7 +73,11 @@ sealed class AssistantBlock {
         val output: String = "",
         val diffPath: String = "",
         val diffOld: String = "",
-        val diffNew: String = ""
+        val diffNew: String = "",
+        val locationPath: String = "",
+        val locationLine: Int = 0,
+        val startedAtMs: Long = 0L,
+        val durationMs: Long = 0L
     ) : AssistantBlock()
     data class PlanBlock(val items: List<PlanItem>) : AssistantBlock()
 }
@@ -112,7 +116,19 @@ data class AttachedFile(
     val name: String,
     val uri: String,
     val mimeType: String,
-    val text: String
+    val text: String,
+    val localPath: String = "",
+    val sizeBytes: Long = 0L,
+    val isVideo: Boolean = false,
+    val thumbnailBytes: ByteArray? = null
+)
+
+data class VideoAttachmentPreview(
+    val uri: String,
+    val mimeType: String = "video/mp4",
+    val displayName: String = "",
+    val requiresRootCopy: Boolean = false,
+    val thumbnailBytes: ByteArray? = null
 )
 
 sealed class ChatMessage {
@@ -123,6 +139,7 @@ sealed class ChatMessage {
         override val id: String,
         val text: String,
         val imagePreviews: List<ByteArray> = emptyList(),
+        val videoPreviews: List<VideoAttachmentPreview> = emptyList(),
         val attachedFileNames: List<String> = emptyList(),
         override val timestamp: Long = System.currentTimeMillis()
     ) : ChatMessage()
@@ -140,6 +157,7 @@ sealed class ChatMessage {
 sealed class AcpEvent {
     data class UserChunk(val sessionId: String, val text: String) : AcpEvent()
     class UserImageChunk(val sessionId: String, val bytes: ByteArray) : AcpEvent()
+    data class UserVideoChunk(val sessionId: String, val uri: String, val mimeType: String) : AcpEvent()
     data class AgentTextChunk(val sessionId: String, val text: String) : AcpEvent()
     data class AgentThoughtChunk(val sessionId: String, val text: String) : AcpEvent()
     data class ToolCallEvent(

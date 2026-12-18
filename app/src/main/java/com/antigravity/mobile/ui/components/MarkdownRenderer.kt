@@ -3,6 +3,7 @@ package com.antigravity.mobile.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,57 +21,601 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.antigravity.mobile.ui.theme.AgyColors
 import com.antigravity.mobile.ui.theme.agyColors
+import kotlinx.coroutines.delay
+import java.io.ByteArrayOutputStream
 
-private sealed class MdSegment {
-    data class Paragraph(val lines: List<String>) : MdSegment()
-    data class CodeBlock(val lang: String, val code: String) : MdSegment()
+internal fun decodePercentEncodedUtf8(raw: String): String {
+    if ('%' !in raw) return raw
+    val out = ByteArrayOutputStream(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val ch = raw[i]
+        if (ch == '%' && i + 2 < raw.length) {
+            val hi = raw[i + 1].digitToIntOrNull(16)
+            val lo = raw[i + 2].digitToIntOrNull(16)
+            if (hi != null && lo != null) {
+                out.write((hi shl 4) or lo)
+                i += 3
+                continue
+            }
+        }
+        val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+        out.write(bytes)
+        i++
+    }
+    return runCatching { out.toString(Charsets.UTF_8.name()) }.getOrDefault(raw)
 }
 
-private fun parseMarkdownSegments(text: String): List<MdSegment> {
-    val result = mutableListOf<MdSegment>()
-    val lines = text.lines()
-    var i = 0
-    val paraBuf = mutableListOf<String>()
+internal fun parseFileLinkTarget(rawUrl: String): Pair<String, String> {
+    val withoutScheme = when {
+        rawUrl.startsWith("file:///", ignoreCase = true) -> "/" + rawUrl.substring(8)
+        rawUrl.startsWith("file://", ignoreCase = true) -> rawUrl.substring(7)
+        else -> rawUrl
+    }
+    val hashIdx = withoutScheme.indexOf('#')
+    val pathPart = if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme
+    val fragment = if (hashIdx >= 0) withoutScheme.substring(hashIdx + 1) else ""
+    val decodedPath = decodePercentEncodedUtf8(pathPart)
+    val lineSuffix = if (fragment.isNotBlank()) {
+        val m = Regex("^L(\\d+)(?:-L?(\\d+))?$").find(fragment)
+        if (m != null) {
+            val start = m.groupValues[1]
+            val end = m.groupValues[2]
+            if (end.isNotEmpty() && end != start) ":$start-$end" else ":$start"
+        } else ""
+    } else ""
+    return decodedPath to lineSuffix
+}
 
-    fun flushPara() {
-        if (paraBuf.isNotEmpty()) {
-            result.add(MdSegment.Paragraph(paraBuf.toList()))
-            paraBuf.clear()
+private sealed class MdBlock {
+    data class Heading(val level: Int, val text: String) : MdBlock()
+    data object Divider : MdBlock()
+    data object BlankLine : MdBlock()
+    data class CodeBlock(val lang: String, val code: String) : MdBlock()
+    data class Quote(val lines: List<String>) : MdBlock()
+    data class BulletItem(val depth: Int, val text: String) : MdBlock()
+    data class NumberedItem(val depth: Int, val marker: String, val text: String) : MdBlock()
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock()
+    data class TextLine(val text: String) : MdBlock()
+}
+
+private val ORDERED_ITEM_REGEX = Regex("^(\\d{1,3}[.)])\\s+(.*)$")
+private val BULLET_ITEM_REGEX = Regex("^[-*+]\\s+(.*)$")
+private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.*)$")
+private val TABLE_SEP_CELL_REGEX = Regex("^:?-{2,}:?$")
+
+private fun countLeadingIndentColumns(line: String): Int {
+    var cols = 0
+    for (ch in line) {
+        when (ch) {
+            ' ' -> cols += 1
+            '\t' -> cols += 2
+            else -> break
         }
     }
+    return cols
+}
+
+private fun splitTableRow(line: String): List<String> {
+    var s = line.trim()
+    if (s.startsWith("|")) s = s.substring(1)
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.dropLast(1)
+    val cells = mutableListOf<String>()
+    val buf = StringBuilder()
+    var i = 0
+    while (i < s.length) {
+        if (s[i] == '\\' && i + 1 < s.length && s[i + 1] == '|') {
+            buf.append('|')
+            i += 2
+        } else if (s[i] == '|') {
+            cells.add(buf.toString().trim())
+            buf.clear()
+            i++
+        } else {
+            buf.append(s[i])
+            i++
+        }
+    }
+    cells.add(buf.toString().trim())
+    return cells
+}
+
+private fun isTableSeparatorRow(line: String): Boolean {
+    if (!line.contains('|') && !line.contains('-')) return false
+    val cells = splitTableRow(line)
+    return cells.isNotEmpty() && cells.all { TABLE_SEP_CELL_REGEX.matches(it) }
+}
+
+private fun parseMarkdownBlocks(text: String): List<MdBlock> {
+    val result = mutableListOf<MdBlock>()
+    val lines = text.lines()
+    var i = 0
 
     while (i < lines.size) {
         val line = lines[i]
-        if (line.trimStart().startsWith("```")) {
-            flushPara()
-            val lang = line.trimStart().removePrefix("```").trim()
+        val trimmed = line.trimStart()
+
+        if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+            val fence = if (trimmed.startsWith("```")) "```" else "~~~"
+            val lang = trimmed.removePrefix(fence).trim()
             val codeBuf = StringBuilder()
             i++
-            while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
+            while (i < lines.size && !lines[i].trimStart().startsWith(fence)) {
                 if (codeBuf.isNotEmpty()) codeBuf.append('\n')
                 codeBuf.append(lines[i])
                 i++
             }
-            result.add(MdSegment.CodeBlock(lang, codeBuf.toString()))
+            if (i < lines.size) i++
+            result.add(MdBlock.CodeBlock(lang, codeBuf.toString()))
+            continue
+        }
+
+        if (trimmed.isEmpty()) {
+            if (result.isNotEmpty() && result.last() !is MdBlock.BlankLine) {
+                result.add(MdBlock.BlankLine)
+            }
             i++
-        } else {
-            paraBuf.add(line)
+            continue
+        }
+
+        if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+            result.add(MdBlock.Divider)
             i++
+            continue
+        }
+
+        val headingMatch = HEADING_REGEX.matchEntire(trimmed)
+        if (headingMatch != null) {
+            result.add(
+                MdBlock.Heading(
+                    level = headingMatch.groupValues[1].length,
+                    text = headingMatch.groupValues[2].trim()
+                )
+            )
+            i++
+            continue
+        }
+
+        if (trimmed.startsWith("> ") || trimmed == ">") {
+            val quoteLines = mutableListOf<String>()
+            while (i < lines.size) {
+                val qt = lines[i].trimStart()
+                if (qt.startsWith("> ")) {
+                    quoteLines.add(qt.removePrefix("> "))
+                    i++
+                } else if (qt == ">") {
+                    quoteLines.add("")
+                    i++
+                } else {
+                    break
+                }
+            }
+            result.add(MdBlock.Quote(quoteLines))
+            continue
+        }
+
+        if (trimmed.contains('|') && i + 1 < lines.size && isTableSeparatorRow(lines[i + 1].trim())) {
+            val headers = splitTableRow(trimmed)
+            i += 2
+            val rows = mutableListOf<List<String>>()
+            while (i < lines.size) {
+                val rt = lines[i].trim()
+                if (rt.isEmpty() || !rt.contains('|')) break
+                rows.add(splitTableRow(rt))
+                i++
+            }
+            result.add(MdBlock.Table(headers, rows))
+            continue
+        }
+
+        val indentCols = countLeadingIndentColumns(line)
+        val depth = (indentCols / 2).coerceIn(0, 4)
+
+        val bulletMatch = BULLET_ITEM_REGEX.matchEntire(trimmed)
+        if (bulletMatch != null) {
+            result.add(MdBlock.BulletItem(depth = depth, text = bulletMatch.groupValues[1]))
+            i++
+            continue
+        }
+
+        val orderedMatch = ORDERED_ITEM_REGEX.matchEntire(trimmed)
+        if (orderedMatch != null) {
+            result.add(
+                MdBlock.NumberedItem(
+                    depth = depth,
+                    marker = orderedMatch.groupValues[1],
+                    text = orderedMatch.groupValues[2]
+                )
+            )
+            i++
+            continue
+        }
+
+        result.add(MdBlock.TextLine(trimmed))
+        i++
+    }
+
+    while (result.lastOrNull() is MdBlock.BlankLine) {
+        result.removeAt(result.lastIndex)
+    }
+    return result
+}
+
+private fun findClosingBracket(raw: String, openIdx: Int): Int {
+    var depth = 0
+    var i = openIdx
+    while (i < raw.length) {
+        when (raw[i]) {
+            '\\' -> i += 2
+            '[' -> {
+                depth++
+                i++
+            }
+            ']' -> {
+                depth--
+                if (depth == 0) return i
+                i++
+            }
+            else -> i++
         }
     }
-    flushPara()
-    return result
+    return -1
+}
+
+private fun findClosingParen(raw: String, openIdx: Int): Int {
+    var depth = 0
+    var i = openIdx
+    while (i < raw.length) {
+        when (raw[i]) {
+            '\\' -> i += 2
+            '(' -> {
+                depth++
+                i++
+            }
+            ')' -> {
+                depth--
+                if (depth == 0) return i
+                i++
+            }
+            else -> i++
+        }
+    }
+    return -1
+}
+
+private fun isWordChar(ch: Char?): Boolean =
+    ch != null && (ch.isLetterOrDigit() || ch == '_')
+
+private val MARKDOWN_LINK_REGEX = Regex("\\[([^]]+)]\\([^)]+\\)")
+
+private fun isWrappedInBold(raw: String): Boolean {
+    val s = raw.trim()
+    return s.startsWith("**") &&
+        s.endsWith("**") &&
+        s.length > 4 &&
+        s.indexOf("**", 2) == s.length - 2
+}
+
+private fun plainInlineTextLength(raw: String): Int =
+    MARKDOWN_LINK_REGEX.replace(raw, "$1")
+        .replace("*", "")
+        .replace("`", "")
+        .trim()
+        .length
+
+private fun isSectionHeader(block: MdBlock): Boolean = when (block) {
+    is MdBlock.NumberedItem -> {
+        if (block.depth != 0) {
+            false
+        } else {
+            val trimmed = block.text.trim()
+            if (isWrappedInBold(trimmed)) {
+                plainInlineTextLength(trimmed) <= 64
+            } else {
+                val plain = MARKDOWN_LINK_REGEX.replace(trimmed, "$1")
+                    .replace("*", "")
+                    .replace("`", "")
+                    .trim()
+                plain.isNotEmpty() && plain.length <= 42 && plain.last() in charArrayOf('?', '？', ':', '：')
+            }
+        }
+    }
+    is MdBlock.TextLine -> {
+        val trimmed = block.text.trim()
+        isWrappedInBold(trimmed) && plainInlineTextLength(trimmed) <= 64
+    }
+    else -> false
+}
+
+private fun AnnotatedString.Builder.appendInlineFormatted(
+    raw: String,
+    c: AgyColors,
+    context: Context,
+    baseFontSizeSp: Float,
+    previewController: MediaPreviewController?,
+    insideLink: Boolean = false
+) {
+    val inlineCodeSize = (baseFontSizeSp - 2.0f).coerceAtLeast(11.5f).sp
+    val inlineCodeBg = if (c.isDark) c.surfaceSubtle.copy(alpha = 0.68f) else c.surfaceSubtle.copy(alpha = 0.80f)
+    val inlineCodeColor = if (c.isDark) Color(0xFFD5DAE0) else Color(0xFF24292F)
+    val strongColor = if (c.isDark) Color(0xFFF3F4F6) else Color(0xFF111318)
+    val fileChipBg = if (c.isDark) c.accentContainer.copy(alpha = 0.26f) else c.accentContainer.copy(alpha = 0.42f)
+
+    var i = 0
+    while (i < raw.length) {
+        // Escaped punctuation
+        if (raw[i] == '\\' && i + 1 < raw.length && raw[i + 1] in "\\`*_{}[]()#+-.!|") {
+            append(raw[i + 1])
+            i += 2
+            continue
+        }
+
+        // Inline Markdown link or image: [label](url) or ![alt](url)
+        val isBangImage = !insideLink && raw[i] == '!' && i + 1 < raw.length && raw[i + 1] == '['
+        if (!insideLink && (raw[i] == '[' || isBangImage)) {
+            val bracketStart = if (isBangImage) i + 1 else i
+            val closeBracket = findClosingBracket(raw, bracketStart)
+            if (closeBracket > bracketStart && closeBracket + 1 < raw.length && raw[closeBracket + 1] == '(') {
+                val closeParen = findClosingParen(raw, closeBracket + 1)
+                if (closeParen > closeBracket + 2) {
+                    val labelRaw = raw.substring(bracketStart + 1, closeBracket)
+                    val urlRaw = raw.substring(closeBracket + 2, closeParen).trim()
+                    val isFileLink = urlRaw.startsWith("file://", ignoreCase = true)
+                    val isWebLink = urlRaw.startsWith("http://", ignoreCase = true) ||
+                        urlRaw.startsWith("https://", ignoreCase = true)
+
+                    if (isFileLink) {
+                        val (decodedPath, lineSuffix) = parseFileLinkTarget(urlRaw)
+                        val baseName = decodedPath.trimEnd('/').substringAfterLast('/').ifBlank { decodedPath }
+                        val (isImg, isVid) = classifyMediaPath(decodedPath)
+                        val displayLabel = when {
+                            labelRaw.isBlank() ||
+                                labelRaw.startsWith("file://", ignoreCase = true) ||
+                                (labelRaw.length > 36 && labelRaw.contains('/')) -> "$baseName$lineSuffix"
+                            lineSuffix.isNotEmpty() && !labelRaw.contains(':') -> "$labelRaw$lineSuffix"
+                            else -> labelRaw
+                        }
+                        val linkStyles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = c.accent,
+                                background = fileChipBg,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = (baseFontSizeSp - 1.2f).coerceAtLeast(12f).sp
+                            ),
+                            pressedStyle = SpanStyle(
+                                color = c.onAccentContainer,
+                                background = c.accentContainer.copy(alpha = 0.72f),
+                                fontWeight = FontWeight.Medium,
+                                fontSize = (baseFontSizeSp - 1.2f).coerceAtLeast(12f).sp
+                            )
+                        )
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = "file:$decodedPath$lineSuffix",
+                                styles = linkStyles,
+                                linkInteractionListener = {
+                                    if (previewController != null && (isImg || isVid)) {
+                                        val item = if (isVid) {
+                                            MediaPreviewItem.VideoSource(
+                                                pathOrUri = decodedPath,
+                                                title = baseName,
+                                                mimeType = guessMediaMimeType(decodedPath)
+                                            )
+                                        } else {
+                                            MediaPreviewItem.ImagePath(
+                                                path = decodedPath,
+                                                title = baseName,
+                                                mimeType = guessMediaMimeType(decodedPath)
+                                            )
+                                        }
+                                        previewController.open(listOf(item), 0)
+                                    } else {
+                                        copyTextToClipboard(context, "$decodedPath$lineSuffix")
+                                        Toast.makeText(
+                                            context,
+                                            "已复制路径：$baseName$lineSuffix",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            )
+                        ) {
+                            append('\u200A')
+                            append(displayLabel.removeSurrounding("`"))
+                            append('\u200A')
+                        }
+                        i = closeParen + 1
+                        continue
+                    } else if (isWebLink) {
+                        val (_, isWebVid) = classifyMediaPath(urlRaw)
+                        if (previewController != null && isWebVid) {
+                            val webName = labelRaw.ifBlank { urlRaw.substringAfterLast('/').substringBefore('?') }.ifBlank { "视频" }
+                            val linkStyles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = c.accent,
+                                    background = fileChipBg,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                pressedStyle = SpanStyle(
+                                    color = c.onAccentContainer,
+                                    background = c.accentContainer.copy(alpha = 0.72f),
+                                    fontWeight = FontWeight.Medium
+                                )
+                            )
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = "video:$urlRaw",
+                                    styles = linkStyles,
+                                    linkInteractionListener = {
+                                        previewController.open(
+                                            listOf(
+                                                MediaPreviewItem.VideoSource(
+                                                    pathOrUri = urlRaw,
+                                                    title = webName,
+                                                    mimeType = guessMediaMimeType(urlRaw)
+                                                )
+                                            ),
+                                            0
+                                        )
+                                    }
+                                )
+                            ) {
+                                append('\u200A')
+                                append(webName)
+                                append('\u200A')
+                            }
+                        } else {
+                            val linkStyles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = c.accent,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                pressedStyle = SpanStyle(
+                                    color = c.accent,
+                                    background = fileChipBg,
+                                    textDecoration = TextDecoration.Underline
+                                )
+                            )
+                            withLink(LinkAnnotation.Url(url = urlRaw, styles = linkStyles)) {
+                                appendInlineFormatted(
+                                    raw = labelRaw.ifBlank { urlRaw },
+                                    c = c,
+                                    context = context,
+                                    baseFontSizeSp = baseFontSizeSp,
+                                    previewController = previewController,
+                                    insideLink = true
+                                )
+                            }
+                        }
+                        i = closeParen + 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Inline code: `code`
+        if (raw[i] == '`') {
+            val end = raw.indexOf('`', i + 1)
+            if (end > i + 1) {
+                val codeText = raw.substring(i + 1, end)
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = if (insideLink) Color.Transparent else inlineCodeBg,
+                        color = if (insideLink) c.accent else inlineCodeColor,
+                        fontSize = inlineCodeSize,
+                        fontWeight = FontWeight.Normal
+                    )
+                ) {
+                    if (!insideLink) append('\u200A')
+                    append(codeText)
+                    if (!insideLink) append('\u200A')
+                }
+                i = end + 1
+                continue
+            }
+        }
+
+        // Bold + Italic: ***text***
+        if (raw.startsWith("***", i)) {
+            val end = raw.indexOf("***", i + 3)
+            if (end > i + 3) {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic, color = strongColor)) {
+                    appendInlineFormatted(raw.substring(i + 3, end), c, context, baseFontSizeSp, previewController, insideLink)
+                }
+                i = end + 3
+                continue
+            }
+        }
+
+        // Bold: **text**
+        if (raw.startsWith("**", i)) {
+            val end = raw.indexOf("**", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = strongColor)) {
+                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, insideLink)
+                }
+                i = end + 2
+                continue
+            }
+        }
+
+        // Strikethrough: ~~text~~
+        if (raw.startsWith("~~", i)) {
+            val end = raw.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = c.textMuted)) {
+                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, insideLink)
+                }
+                i = end + 2
+                continue
+            }
+        }
+
+        // Italic: *text* (non-space right after opening *)
+        if (raw[i] == '*' && i + 1 < raw.length && !raw[i + 1].isWhitespace()) {
+            val end = raw.indexOf('*', i + 1)
+            if (end > i + 1 && !raw[end - 1].isWhitespace()) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, insideLink)
+                }
+                i = end + 1
+                continue
+            }
+        }
+
+        // Italic: _text_ (respect word boundaries so foo_bar_baz stays plain)
+        if (raw[i] == '_' && i + 1 < raw.length && !raw[i + 1].isWhitespace() && !isWordChar(raw.getOrNull(i - 1))) {
+            val end = raw.indexOf('_', i + 1)
+            if (end > i + 1 && !raw[end - 1].isWhitespace() && !isWordChar(raw.getOrNull(end + 1))) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, insideLink)
+                }
+                i = end + 1
+                continue
+            }
+        }
+
+        append(raw[i])
+        i++
+    }
+}
+
+@Composable
+private fun formatInline(raw: String, baseFontSizeSp: Float = 14.5f): AnnotatedString {
+    val c = agyColors()
+    val context = LocalContext.current
+    val previewController = LocalMediaPreviewState.current
+    return remember(raw, c, baseFontSizeSp, previewController) {
+        buildAnnotatedString {
+            appendInlineFormatted(
+                raw = raw,
+                c = c,
+                context = context,
+                baseFontSizeSp = baseFontSizeSp,
+                previewController = previewController
+            )
+        }
+    }
 }
 
 @Composable
@@ -79,124 +624,239 @@ fun MarkdownText(
     modifier: Modifier = Modifier
 ) {
     val c = agyColors()
-    val segments = remember(text) { parseMarkdownSegments(text) }
-    val bodyStyle = TextStyle(fontSize = 15.5.sp, lineHeight = 24.sp, color = c.textPrimary)
+    val blocks = remember(text) { parseMarkdownBlocks(text) }
+    val bodySizeSp = 14.5f
+    val bodyColor = if (c.isDark) Color(0xFFD2D5DA) else Color(0xFF282A2E)
+    val strongColor = if (c.isDark) Color(0xFFF3F4F6) else Color(0xFF111318)
+    val bodyStyle = TextStyle(
+        fontSize = bodySizeSp.sp,
+        lineHeight = 25.5.sp,
+        letterSpacing = 0.15.sp,
+        color = bodyColor
+    )
+    val sectionHeaderStyle = TextStyle(
+        fontSize = 15.sp,
+        lineHeight = 23.5.sp,
+        letterSpacing = 0.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = strongColor
+    )
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        segments.forEach { seg ->
-            when (seg) {
-                is MdSegment.CodeBlock -> CodeBlockView(lang = seg.lang, code = seg.code)
-                is MdSegment.Paragraph -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        seg.lines.forEach { line ->
-                            val trimmed = line.trimStart()
-                            when {
-                                trimmed.isEmpty() -> Spacer(Modifier.height(3.dp))
-                                trimmed == "---" || trimmed == "***" -> HorizontalDivider(
-                                    thickness = 0.8.dp,
-                                    color = c.border,
-                                    modifier = Modifier.padding(vertical = 6.dp)
-                                )
-                                trimmed.startsWith("### ") -> Text(
-                                    text = formatInline(trimmed.removePrefix("### ")),
-                                    style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp, color = c.textPrimary),
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
-                                trimmed.startsWith("## ") -> Text(
-                                    text = formatInline(trimmed.removePrefix("## ")),
-                                    style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp, color = c.textPrimary),
-                                    modifier = Modifier.padding(top = 6.dp)
-                                )
-                                trimmed.startsWith("# ") -> Text(
-                                    text = formatInline(trimmed.removePrefix("# ")),
-                                    style = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.Bold, lineHeight = 26.sp, color = c.textPrimary),
-                                    modifier = Modifier.padding(top = 6.dp)
-                                )
-                                trimmed.startsWith("> ") -> Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 2.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .width(2.dp)
-                                            .height(IntrinsicSize.Min)
-                                            .background(c.borderStrong)
+    Column(modifier = modifier) {
+        blocks.forEachIndexed { idx, block ->
+            val prev = blocks.getOrNull(idx - 1)
+            val hadBlankLine = prev is MdBlock.BlankLine
+            val prevNonBlank = if (hadBlankLine) blocks.getOrNull(idx - 2) else prev
+            val isCurrHeader = isSectionHeader(block)
+            val isPrevHeader = prevNonBlank != null && isSectionHeader(prevNonBlank)
+            val topGap = when {
+                idx == 0 || prevNonBlank == null -> 0.dp
+                block is MdBlock.BlankLine -> 0.dp
+                block is MdBlock.Heading -> when (block.level) {
+                    1 -> 20.dp
+                    2 -> 18.dp
+                    3 -> 15.dp
+                    else -> 13.dp
+                }
+                isCurrHeader -> if (isPrevHeader && !hadBlankLine) 9.dp else 18.dp
+                block is MdBlock.Divider -> 10.dp
+                prevNonBlank is MdBlock.Divider -> 10.dp
+                block is MdBlock.CodeBlock || block is MdBlock.Table || block is MdBlock.Quote -> 12.dp
+                prevNonBlank is MdBlock.CodeBlock || prevNonBlank is MdBlock.Table || prevNonBlank is MdBlock.Quote -> 12.dp
+                prevNonBlank is MdBlock.Heading || isPrevHeader -> 6.dp
+                hadBlankLine -> 13.dp
+                block is MdBlock.NumberedItem && prevNonBlank is MdBlock.BulletItem -> 12.dp
+                block is MdBlock.BulletItem && prevNonBlank is MdBlock.NumberedItem -> 7.dp
+                block is MdBlock.BulletItem -> if (block.depth == 0) 9.dp else 6.dp
+                block is MdBlock.NumberedItem -> if (block.depth == 0) 9.dp else 6.dp
+                else -> 7.dp
+            }
+            if (topGap > 0.dp) Spacer(Modifier.height(topGap))
+
+            when (block) {
+                MdBlock.BlankLine -> Unit
+                MdBlock.Divider -> HorizontalDivider(
+                    thickness = 0.6.dp,
+                    color = c.border.copy(alpha = 0.72f),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+                is MdBlock.CodeBlock -> CodeBlockView(lang = block.lang, code = block.code)
+                is MdBlock.Table -> MarkdownTableView(headers = block.headers, rows = block.rows)
+                is MdBlock.Heading -> {
+                    val (sizeSp, lineSp, weight, letterSp) = when (block.level) {
+                        1 -> Quad(19.5f, 28f, FontWeight.Bold, -0.2f)
+                        2 -> Quad(17f, 25f, FontWeight.Bold, -0.1f)
+                        3 -> Quad(15.5f, 24f, FontWeight.SemiBold, 0f)
+                        else -> Quad(14.5f, 23f, FontWeight.SemiBold, 0f)
+                    }
+                    Text(
+                        text = formatInline(block.text, baseFontSizeSp = sizeSp),
+                        style = TextStyle(
+                            fontSize = sizeSp.sp,
+                            lineHeight = lineSp.sp,
+                            letterSpacing = letterSp.sp,
+                            fontWeight = weight,
+                            color = strongColor
+                        )
+                    )
+                }
+                is MdBlock.Quote -> Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
+                        .background(c.surface.copy(alpha = if (c.isDark) 0.62f else 0.78f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .fillMaxHeight()
+                            .background(c.accent.copy(alpha = 0.72f))
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        block.lines.forEach { ql ->
+                            if (ql.isEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                            } else {
+                                Text(
+                                    text = formatInline(ql, baseFontSizeSp = 14f),
+                                    style = bodyStyle.copy(
+                                        fontSize = 14.sp,
+                                        lineHeight = 23.5.sp,
+                                        color = c.textSecondary
                                     )
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        text = formatInline(trimmed.removePrefix("> ")),
-                                        style = bodyStyle.copy(color = c.textSecondary)
-                                    )
-                                }
-                                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> Row(
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = "•",
-                                        color = c.textMuted,
-                                        fontSize = 15.sp,
-                                        modifier = Modifier.padding(end = 8.dp)
-                                    )
-                                    Text(
-                                        text = formatInline(trimmed.drop(2)),
-                                        style = bodyStyle
-                                    )
-                                }
-                                else -> Text(
-                                    text = formatInline(line),
-                                    style = bodyStyle
                                 )
                             }
                         }
                     }
                 }
+                is MdBlock.BulletItem -> {
+                    val bulletGlyph = when {
+                        block.depth <= 0 -> "•"
+                        block.depth == 1 -> "◦"
+                        else -> "▪"
+                    }
+                    val bulletColor = if (block.depth == 0) c.textMuted else c.textMuted.copy(alpha = 0.8f)
+                    val indentDp = (block.depth * 16).dp
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = indentDp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = bulletGlyph,
+                            color = bulletColor,
+                            fontSize = if (block.depth == 0) 14.5.sp else 13.sp,
+                            lineHeight = 25.5.sp,
+                            modifier = Modifier.width(15.dp)
+                        )
+                        Text(
+                            text = formatInline(block.text, baseFontSizeSp = bodySizeSp),
+                            style = bodyStyle,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                is MdBlock.NumberedItem -> {
+                    val indentDp = (block.depth * 16).dp
+                    val itemBaseSp = if (isCurrHeader) 15f else bodySizeSp
+                    val itemLineSp = if (isCurrHeader) 23.5f else 25.5f
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = indentDp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = block.marker,
+                            color = if (isCurrHeader) strongColor.copy(alpha = 0.9f) else c.textSecondary,
+                            fontSize = itemBaseSp.sp,
+                            lineHeight = itemLineSp.sp,
+                            fontWeight = if (isCurrHeader) FontWeight.SemiBold else FontWeight.Medium,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            modifier = Modifier.widthIn(min = 22.dp).padding(end = 4.dp)
+                        )
+                        Text(
+                            text = formatInline(block.text, baseFontSizeSp = itemBaseSp),
+                            style = if (isCurrHeader) sectionHeaderStyle else bodyStyle,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                is MdBlock.TextLine -> Text(
+                    text = formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 15f else bodySizeSp),
+                    style = if (isCurrHeader) sectionHeaderStyle else bodyStyle
+                )
             }
         }
     }
 }
 
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
 @Composable
-private fun formatInline(raw: String): AnnotatedString {
+private fun MarkdownTableView(
+    headers: List<String>,
+    rows: List<List<String>>
+) {
     val c = agyColors()
-    return buildAnnotatedString {
-        var i = 0
-        while (i < raw.length) {
-            when {
-                raw.startsWith("**", i) -> {
-                    val end = raw.indexOf("**", i + 2)
-                    if (end > i + 2) {
-                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = c.textPrimary)) {
-                            append(raw.substring(i + 2, end))
-                        }
-                        i = end + 2
-                    } else {
-                        append(raw[i])
-                        i++
-                    }
-                }
-                raw[i] == '`' -> {
-                    val end = raw.indexOf('`', i + 1)
-                    if (end > i + 1) {
-                        withStyle(
-                            SpanStyle(
-                                fontFamily = FontFamily.Monospace,
-                                background = c.surfaceSubtle,
-                                color = c.textPrimary,
-                                fontSize = 13.sp
-                            )
-                        ) {
-                            append(" ${raw.substring(i + 1, end)} ")
-                        }
-                        i = end + 1
-                    } else {
-                        append(raw[i])
-                        i++
-                    }
-                }
-                else -> {
-                    append(raw[i])
-                    i++
+    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.surface.copy(alpha = if (c.isDark) 0.88f else 0.96f))
+            .border(0.6.dp, c.border.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+            .horizontalScroll(rememberScrollState())
+    ) {
+        Row(
+            modifier = Modifier
+                .background(c.surfaceElevated)
+                .padding(vertical = 8.dp, horizontal = 6.dp)
+        ) {
+            for (col in 0 until colCount) {
+                Text(
+                    text = formatInline(headers.getOrElse(col) { "" }, baseFontSizeSp = 13f),
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.textPrimary
+                    ),
+                    modifier = Modifier
+                        .widthIn(min = 72.dp, max = 220.dp)
+                        .padding(horizontal = 8.dp)
+                )
+            }
+        }
+        rows.forEachIndexed { rowIdx, row ->
+            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.6f))
+            Row(
+                modifier = Modifier
+                    .background(
+                        if (rowIdx % 2 == 1) c.surfaceSubtle.copy(alpha = 0.25f) else Color.Transparent
+                    )
+                    .padding(vertical = 7.dp, horizontal = 6.dp)
+            ) {
+                for (col in 0 until colCount) {
+                    Text(
+                        text = formatInline(row.getOrElse(col) { "" }, baseFontSizeSp = 13f),
+                        style = TextStyle(
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = c.textSecondary
+                        ),
+                        modifier = Modifier
+                            .widthIn(min = 72.dp, max = 220.dp)
+                            .padding(horizontal = 8.dp)
+                    )
                 }
             }
         }
@@ -209,17 +869,25 @@ private fun CodeBlockView(lang: String, code: String) {
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
 
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(c.codeBg)
+            .clip(RoundedCornerShape(14.dp))
+            .background(c.codeBg.copy(alpha = if (c.isDark) 0.94f else 1f))
+            .border(0.6.dp, c.border.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(c.surfaceElevated)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .background(c.surfaceElevated.copy(alpha = if (c.isDark) 0.92f else 1f))
+                .padding(horizontal = 13.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -240,13 +908,13 @@ private fun CodeBlockView(lang: String, code: String) {
                         cm?.setPrimaryClip(ClipData.newPlainText("code", code))
                         copied = true
                     }
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .padding(horizontal = 9.dp, vertical = 3.5.dp)
             ) {
                 Icon(
                     imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                     contentDescription = "复制",
                     tint = if (copied) c.green else c.textSecondary,
-                    modifier = Modifier.size(13.dp)
+                    modifier = Modifier.size(12.5.dp)
                 )
                 Text(
                     text = if (copied) "已复制" else "复制",
@@ -258,13 +926,13 @@ private fun CodeBlockView(lang: String, code: String) {
         Text(
             text = code,
             fontSize = 12.5.sp,
-            lineHeight = 19.sp,
+            lineHeight = 20.sp,
             fontFamily = FontFamily.Monospace,
             color = c.textPrimary,
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(14.dp)
+                .padding(13.dp)
         )
     }
 }

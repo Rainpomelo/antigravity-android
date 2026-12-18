@@ -13,6 +13,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -24,6 +25,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -45,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -58,15 +62,19 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -75,14 +83,15 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import com.antigravity.mobile.core.*
 import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.agyColors
 import com.antigravity.mobile.ui.theme.agySwitchColors
 import kotlinx.coroutines.delay
+import org.json.JSONObject
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
 
 fun copyTextToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -233,29 +242,133 @@ fun UserMessageBubble(
         }
     }
 
+    val previewController = LocalMediaPreviewState.current
+    var localPreviewIndex by remember { mutableIntStateOf(-1) }
+    val allMediaItems = remember(msg.imagePreviews, msg.videoPreviews) {
+        buildList {
+            msg.imagePreviews.forEachIndexed { idx, bytes ->
+                add(MediaPreviewItem.ImageBytes(bytes = bytes, title = "图片 ${idx + 1}"))
+            }
+            msg.videoPreviews.forEach { vid ->
+                add(
+                    MediaPreviewItem.VideoSource(
+                        pathOrUri = vid.uri,
+                        title = vid.displayName.ifBlank { vid.uri.substringAfterLast('/') },
+                        mimeType = vid.mimeType,
+                        requiresRootCopy = vid.requiresRootCopy
+                    )
+                )
+            }
+        }
+    }
+
+    fun openPreviewAt(index: Int) {
+        if (allMediaItems.isEmpty()) return
+        val safeIdx = index.coerceIn(0, allMediaItems.lastIndex)
+        if (previewController != null) {
+            previewController.open(allMediaItems, safeIdx)
+        } else {
+            localPreviewIndex = safeIdx
+        }
+    }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End
     ) {
-        if (msg.imagePreviews.isNotEmpty()) {
+        if (msg.imagePreviews.isNotEmpty() || msg.videoPreviews.isNotEmpty()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(bottom = 6.dp)
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 6.dp)
             ) {
-                msg.imagePreviews.forEach { bytes ->
+                msg.imagePreviews.forEachIndexed { idx, bytes ->
                     val bmp = remember(bytes) { decodeSampledThumbnail(bytes) }
                     if (bmp != null) {
                         Image(
                             bitmap = bmp,
-                            contentDescription = null,
+                            contentDescription = "点击预览图片",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .size(84.dp)
                                 .clip(RoundedCornerShape(16.dp))
+                                .appleSpringPress(pressedScale = 0.94f) { openPreviewAt(idx) }
                         )
                     }
                 }
+                msg.videoPreviews.forEachIndexed { vIdx, vid ->
+                    val mediaIdx = msg.imagePreviews.size + vIdx
+                    val thumbBmp = remember(vid.thumbnailBytes) {
+                        vid.thumbnailBytes?.let { decodeSampledThumbnail(it) }
+                    }
+                    val extLabel = vid.displayName.substringAfterLast('.', "MP4").uppercase().take(4)
+                    Box(
+                        modifier = Modifier
+                            .size(width = 104.dp, height = 84.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF1A1C1F))
+                            .border(0.6.dp, c.border.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
+                            .appleSpringPress(pressedScale = 0.94f) { openPreviewAt(mediaIdx) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (thumbBmp != null) {
+                            Image(
+                                bitmap = thumbBmp,
+                                contentDescription = "点击播放视频",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.25f))
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.58f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "播放视频",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.Black.copy(alpha = 0.62f))
+                                .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        ) {
+                            Text(
+                                text = extLabel,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
             }
+        }
+        if (localPreviewIndex >= 0 && previewController == null) {
+            MediaPreviewDialog(
+                items = allMediaItems,
+                initialIndex = localPreviewIndex,
+                resolveFile = { path, _ ->
+                    val f = java.io.File(path.removePrefix("file://").trim())
+                    if (f.isFile && f.canRead()) Result.success(f)
+                    else Result.failure(IllegalStateException("无法读取文件：$path"))
+                },
+                onDismiss = { localPreviewIndex = -1 }
+            )
         }
         if (msg.attachedFileNames.isNotEmpty()) {
             Row(
@@ -288,8 +401,9 @@ fun UserMessageBubble(
                 SelectionContainer {
                     Text(
                         text = msg.text,
-                        fontSize = 15.5.sp,
-                        lineHeight = 23.sp,
+                        fontSize = 15.sp,
+                        lineHeight = 23.5.sp,
+                        letterSpacing = 0.1.sp,
                         color = c.textPrimary
                     )
                 }
@@ -341,13 +455,482 @@ private fun buildAssistantSegments(blocks: List<AssistantBlock>): List<Assistant
     return result
 }
 
+private fun computeActivityTiming(
+    blocks: List<AssistantBlock>,
+    isSingleActivitySegment: Boolean,
+    fallbackStartedAtMs: Long,
+    fallbackDurationMs: Long
+): Pair<Long, Long> {
+    var minStart = Long.MAX_VALUE
+    var maxEnd = 0L
+    blocks.forEach { b ->
+        when (b) {
+            is AssistantBlock.ThoughtBlock -> if (b.startedAtMs > 0L) {
+                minStart = minOf(minStart, b.startedAtMs)
+                maxEnd = maxOf(maxEnd, b.startedAtMs + b.durationMs)
+            }
+            is AssistantBlock.ToolCallBlock -> if (b.startedAtMs > 0L) {
+                minStart = minOf(minStart, b.startedAtMs)
+                maxEnd = maxOf(maxEnd, b.startedAtMs + b.durationMs)
+            }
+            else -> Unit
+        }
+    }
+    return if (minStart != Long.MAX_VALUE) {
+        minStart to (maxEnd - minStart).coerceAtLeast(0L)
+    } else if (isSingleActivitySegment) {
+        fallbackStartedAtMs to fallbackDurationMs
+    } else {
+        0L to 0L
+    }
+}
+
 private fun formatActivityDuration(durationMs: Long): String {
     if (durationMs < 1000L) return ""
     val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
-    if (totalSec < 60L) return "${totalSec}s"
+    if (totalSec < 60L) return "$totalSec 秒"
     val mins = totalSec / 60L
     val remSec = totalSec % 60L
-    return if (remSec == 0L) "${mins}m" else "${mins}m ${remSec}s"
+    return if (remSec == 0L) "$mins 分钟" else "$mins 分 $remSec 秒"
+}
+
+private enum class ToolCategory {
+    READ, EDIT, DELETE, SEARCH, LIST, COMMAND, WEB, PHONE, MCP, OTHER
+}
+
+private data class ToolPresentation(
+    val category: ToolCategory,
+    val verb: String,
+    val target: String,
+    val secondary: String = "",
+    val commandText: String = "",
+    val addedLines: Int = 0,
+    val removedLines: Int = 0,
+    val isRunning: Boolean = false,
+    val isFailed: Boolean = false,
+    val useMonoTarget: Boolean = true,
+    val summaryParams: List<Pair<String, String>> = emptyList()
+)
+
+private fun parseJsonObjectSafe(raw: String): JSONObject? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("{")) return null
+    return runCatching { JSONObject(trimmed) }.getOrNull()
+}
+
+private fun cleanAndDecodePath(raw: String): String {
+    val trimmed = raw.trim().trim('"', '\'', '`')
+    val noScheme = when {
+        trimmed.startsWith("file:///", ignoreCase = true) -> "/" + trimmed.substring(8)
+        trimmed.startsWith("file://", ignoreCase = true) -> trimmed.substring(7)
+        else -> trimmed
+    }
+    return decodePercentEncodedUtf8(noScheme)
+}
+
+private fun basenameOfPath(raw: String): String {
+    val clean = cleanAndDecodePath(raw).trimEnd('/')
+    if (clean.isEmpty()) return raw.trim()
+    return clean.substringAfterLast('/').ifBlank { clean }
+}
+
+private fun shortenTailPath(raw: String, maxSegments: Int = 2): String {
+    val clean = cleanAndDecodePath(raw).trimEnd('/')
+    if (clean.isEmpty()) return ""
+    val parts = clean.split('/').filter { it.isNotEmpty() }
+    if (parts.size <= maxSegments) return clean
+    return "…/" + parts.takeLast(maxSegments).joinToString("/")
+}
+
+private fun shortenPathsInCommand(cmd: String): String {
+    return Regex("""(/(?:[A-Za-z0-9._\-*%+]+/){2,})([A-Za-z0-9._\-*%+]+)""")
+        .replace(cmd) { m ->
+            val segs = m.value.split('/').filter { it.isNotEmpty() }
+            if (segs.size >= 3) "…/${segs.takeLast(2).joinToString("/")}" else m.value
+        }
+}
+
+private fun tokenizeShellArgs(cmd: String): List<String> {
+    val tokens = mutableListOf<String>()
+    val buf = StringBuilder()
+    var quote: Char? = null
+    var i = 0
+    while (i < cmd.length) {
+        val ch = cmd[i]
+        when {
+            quote != null -> {
+                if (ch == quote) quote = null else buf.append(ch)
+            }
+            ch == '"' || ch == '\'' -> quote = ch
+            ch.isWhitespace() -> {
+                if (buf.isNotEmpty()) {
+                    tokens.add(buf.toString())
+                    buf.clear()
+                }
+            }
+            else -> buf.append(ch)
+        }
+        i++
+    }
+    if (buf.isNotEmpty()) tokens.add(buf.toString())
+    return tokens
+}
+
+private fun countNonEmptyLines(text: String): Int {
+    if (text.isEmpty()) return 0
+    return text.lineSequence().count { it.isNotEmpty() }
+}
+
+private fun formatLineRangeBadge(obj: JSONObject?, locationLine: Int): String {
+    if (obj != null) {
+        val start = obj.optInt("StartLine", obj.optInt("startLine", obj.optInt("start_line", 0)))
+        val end = obj.optInt("EndLine", obj.optInt("endLine", obj.optInt("end_line", 0)))
+        if (start > 0 && end > start) return "L$start–$end"
+        if (start > 0) return "L$start"
+    }
+    return if (locationLine > 0) "L$locationLine" else ""
+}
+
+private fun parseCommandPresentation(
+    cmdRaw: String,
+    customSummary: String
+): Triple<ToolCategory, String, Pair<String, String>> {
+    val cmd = cmdRaw.replace('\n', ' ').trim()
+    val lower = cmd.lowercase()
+    if (lower.contains("phone-ctl")) {
+        val label = LiveTaskStateHolder.formatFriendlyToolLabel(cmd, "execute", "")
+        return Triple(ToolCategory.PHONE, "操控", label to "")
+    }
+
+    val tokens = tokenizeShellArgs(cmd)
+    val head = tokens.firstOrNull()?.substringAfterLast('/')?.lowercase().orEmpty()
+    val nonFlags = tokens.drop(1).filter { !it.startsWith("-") }
+
+    if (customSummary.isNotBlank()) {
+        val cat = when (head) {
+            "find", "grep", "rg", "ag", "fd" -> ToolCategory.SEARCH
+            "ls", "dir", "tree" -> ToolCategory.LIST
+            "cat", "head", "tail", "less" -> ToolCategory.READ
+            "rm", "rmdir" -> ToolCategory.DELETE
+            "curl", "wget" -> ToolCategory.WEB
+            else -> ToolCategory.COMMAND
+        }
+        return Triple(cat, "", customSummary to "")
+    }
+
+    return when (head) {
+        "ls", "dir", "tree" -> {
+            val target = nonFlags.firstOrNull()?.let { shortenTailPath(it, 2) } ?: "."
+            Triple(ToolCategory.LIST, "列出", target to "")
+        }
+        "find" -> {
+            val firstArg = nonFlags.firstOrNull().orEmpty()
+            val dir = if (firstArg.isNotEmpty() && !firstArg.startsWith("*")) basenameOfPath(firstArg) else "."
+            val nameIdx = tokens.indexOfFirst { it == "-name" || it == "-iname" }
+            val pattern = if (nameIdx >= 0) tokens.getOrNull(nameIdx + 1).orEmpty() else ""
+            Triple(ToolCategory.SEARCH, "查找", dir to pattern)
+        }
+        "grep", "egrep", "fgrep", "rg", "ag" -> {
+            val pattern = nonFlags.firstOrNull().orEmpty().take(24)
+            val fileHint = nonFlags.getOrNull(1)?.let { basenameOfPath(it) }.orEmpty()
+            Triple(ToolCategory.SEARCH, "搜索", pattern.ifEmpty { cmd.take(28) } to fileHint)
+        }
+        "cat", "head", "tail", "wc", "stat", "file" -> {
+            val fileArg = nonFlags.lastOrNull()?.let { basenameOfPath(it) } ?: cmd.take(28)
+            val hint = nonFlags.lastOrNull()?.let {
+                val p = shortenTailPath(it, 2)
+                if (p != fileArg && p != "…/$fileArg") p.substringBeforeLast('/') else ""
+            }.orEmpty()
+            Triple(ToolCategory.READ, "查看", fileArg to hint)
+        }
+        "unzip", "tar", "7z" -> {
+            val archiveArg = nonFlags.firstOrNull()?.let {
+                val base = basenameOfPath(it)
+                if (base == "*" || base.isBlank()) shortenTailPath(it, 2) else base
+            }.orEmpty()
+            val entryArg = nonFlags.getOrNull(1)?.let { basenameOfPath(it) }.orEmpty()
+            val label = entryArg.ifEmpty { archiveArg.ifEmpty { cmd.take(28) } }
+            val hint = if (entryArg.isNotEmpty() && archiveArg.isNotEmpty()) archiveArg else ""
+            Triple(ToolCategory.COMMAND, "解压", label to hint)
+        }
+        "rm", "rmdir" -> {
+            val t = nonFlags.lastOrNull()?.let { basenameOfPath(it) } ?: cmd.take(24)
+            Triple(ToolCategory.DELETE, "删除", t to "")
+        }
+        "mv", "cp", "mkdir", "touch", "chmod", "chown" -> {
+            val verb = when (head) {
+                "mv" -> "移动"
+                "cp" -> "复制"
+                "mkdir" -> "创建"
+                else -> "操作"
+            }
+            val t = nonFlags.lastOrNull()?.let { basenameOfPath(it) } ?: cmd.take(24)
+            Triple(ToolCategory.EDIT, verb, t to "")
+        }
+        "curl", "wget" -> {
+            val url = tokens.firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+            val host = url?.substringAfter("://")?.substringBefore('/') ?: cmd.take(28)
+            Triple(ToolCategory.WEB, "请求", host to "")
+        }
+        else -> {
+            val shortened = shortenPathsInCommand(cmd)
+            Triple(ToolCategory.COMMAND, "运行", shortened to "")
+        }
+    }
+}
+
+private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation {
+    val statusLower = tc.status.lowercase()
+    val isFailed = statusLower == "failed" || statusLower == "error"
+    val isRunning = statusLower == "pending" || statusLower == "in_progress" || statusLower == "running"
+    val obj = parseJsonObjectSafe(tc.input)
+    val kindLower = tc.kind.lowercase()
+    val titleTrimmed = tc.title.trim()
+
+    val customSummary = obj?.let {
+        it.optString("toolSummary").ifBlank { it.optString("Description") }.trim()
+    }.orEmpty()
+
+    val cmdFromInput = obj?.let {
+        it.optString("CommandLine").ifBlank { it.optString("command") }.trim()
+    }.orEmpty()
+
+    val pathFromInput = obj?.let {
+        for (k in listOf("Path", "path", "TargetFile", "AbsolutePath", "file_path", "filePath", "uri")) {
+            val v = it.optString(k, "").trim()
+            if (v.isNotEmpty()) return@let v
+        }
+        ""
+    }.orEmpty()
+
+    val queryFromInput = obj?.let {
+        for (k in listOf("query", "Query", "pattern", "Pattern", "search")) {
+            val v = it.optString(k, "").trim()
+            if (v.isNotEmpty()) return@let v
+        }
+        ""
+    }.orEmpty()
+
+    val urlFromInput = obj?.let {
+        it.optString("Url").ifBlank { it.optString("url") }.trim()
+    }.orEmpty()
+
+    // Extract clean parameter key-values for expanded non-command detail cards
+    val params = buildList {
+        if (obj != null) {
+            val skipKeys = setOf("CommandLine", "command", "WaitMsBeforeAsync", "NotificationTimeoutSeconds")
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k in skipKeys) continue
+                val v = obj.opt(k)?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
+                if (v.isEmpty()) continue
+                val label = when (k) {
+                    "Path", "path", "TargetFile", "AbsolutePath", "file_path", "filePath" -> "路径"
+                    "StartLine", "startLine" -> "起始行"
+                    "EndLine", "endLine" -> "结束行"
+                    "query", "Query" -> "检索"
+                    "pattern", "Pattern" -> "匹配"
+                    "toolSummary", "Description" -> "摘要"
+                    "Url", "url" -> "地址"
+                    else -> k
+                }
+                val cleanVal = if (label == "路径") cleanAndDecodePath(v) else v.take(300)
+                add(label to cleanVal)
+            }
+        }
+    }
+
+    val added = countNonEmptyLines(tc.diffNew)
+    val removed = countNonEmptyLines(tc.diffOld)
+
+    // 1. Diff / Edit tool calls
+    if (tc.diffPath.isNotBlank()) {
+        val base = basenameOfPath(tc.diffPath)
+        val lineBadge = formatLineRangeBadge(obj, tc.locationLine)
+        val verb = if (tc.diffOld.isBlank() && tc.diffNew.isNotBlank()) "新建" else "编辑"
+        return ToolPresentation(
+            category = ToolCategory.EDIT,
+            verb = if (isRunning) "正在$verb" else verb,
+            target = base,
+            secondary = lineBadge,
+            addedLines = added,
+            removedLines = removed,
+            isRunning = isRunning,
+            isFailed = isFailed,
+            summaryParams = params
+        )
+    }
+
+    // 2. Command execution (explicit kind, CommandLine input, or raw shell title)
+    val looksLikeShellTitle = Regex(
+        "^(find|ls|grep|egrep|fgrep|rg|cat|head|tail|sed|awk|unzip|tar|rm|mv|cp|mkdir|chmod|chown|touch|echo|curl|wget|python3?|node|sh|bash|adb|git|su|pm|am|dumpsys|getprop|setprop|phone-ctl)\\b"
+    ).containsMatchIn(titleTrimmed)
+    if (cmdFromInput.isNotEmpty() || kindLower == "execute" || kindLower == "terminal" || looksLikeShellTitle) {
+        val cmd = cmdFromInput.ifEmpty { titleTrimmed }
+        val (cat, baseVerb, targetPair) = parseCommandPresentation(cmd, customSummary)
+        val verbText = when {
+            isRunning && baseVerb.isNotEmpty() -> "正在$baseVerb"
+            isRunning -> "正在执行"
+            else -> baseVerb
+        }
+        return ToolPresentation(
+            category = cat,
+            verb = verbText,
+            target = targetPair.first,
+            secondary = targetPair.second,
+            commandText = cmd,
+            isRunning = isRunning,
+            isFailed = isFailed,
+            useMonoTarget = customSummary.isBlank() && cat != ToolCategory.PHONE,
+            summaryParams = params
+        )
+    }
+
+    // 3. File read / view (e.g. "File sdcard/Android/data/.../options.txt" or kind == "read")
+    val filePrefixMatch = Regex("^(?:File|Read|View|Open|read_file|view_file)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        .matchEntire(titleTrimmed)
+    val candidatePath = pathFromInput
+        .ifEmpty { tc.locationPath }
+        .ifEmpty { filePrefixMatch?.groupValues?.getOrNull(1).orEmpty() }
+    if (candidatePath.isNotEmpty() && (kindLower == "read" || kindLower == "edit" || kindLower == "delete" || filePrefixMatch != null || titleTrimmed.contains("/"))) {
+        val base = basenameOfPath(candidatePath)
+        val lineBadge = formatLineRangeBadge(obj, tc.locationLine)
+        val (cat, baseVerb) = when (kindLower) {
+            "edit" -> ToolCategory.EDIT to "编辑"
+            "delete" -> ToolCategory.DELETE to "删除"
+            else -> ToolCategory.READ to "读取"
+        }
+        return ToolPresentation(
+            category = cat,
+            verb = if (isRunning) "正在$baseVerb" else baseVerb,
+            target = base,
+            secondary = lineBadge,
+            isRunning = isRunning,
+            isFailed = isFailed,
+            summaryParams = params
+        )
+    }
+
+    // 4. Search / Web / List / Generic fallback
+    if (queryFromInput.isNotEmpty() || kindLower == "search") {
+        val verb = "搜索"
+        return ToolPresentation(
+            category = ToolCategory.SEARCH,
+            verb = if (isRunning) "正在$verb" else verb,
+            target = queryFromInput.ifEmpty { titleTrimmed.take(36) },
+            secondary = pathFromInput.takeIf { it.isNotEmpty() }?.let { basenameOfPath(it) }.orEmpty(),
+            isRunning = isRunning,
+            isFailed = isFailed,
+            summaryParams = params
+        )
+    }
+
+    if (urlFromInput.isNotEmpty() || kindLower == "fetch" || titleTrimmed.startsWith("http")) {
+        val u = urlFromInput.ifEmpty { titleTrimmed }
+        val host = u.substringAfter("://", u).substringBefore('/')
+        return ToolPresentation(
+            category = ToolCategory.WEB,
+            verb = if (isRunning) "正在抓取" else "抓取",
+            target = host,
+            isRunning = isRunning,
+            isFailed = isFailed,
+            summaryParams = params
+        )
+    }
+
+    val cleanTitle = customSummary.ifEmpty {
+        shortenPathsInCommand(
+            titleTrimmed
+                .replace("/data/adb/agy-root/bin/", "")
+                .replace("/data/adb/agy-root/tmp/", "")
+                .replace("/data/adb/agy-root/", "")
+                .trim()
+        )
+    }.ifEmpty { tc.kind.ifEmpty { "执行工具" } }
+
+    val fallbackCat = when {
+        kindLower.contains("edit") -> ToolCategory.EDIT
+        kindLower.contains("delete") -> ToolCategory.DELETE
+        kindLower.contains("list") -> ToolCategory.LIST
+        kindLower.contains("mcp") -> ToolCategory.MCP
+        else -> ToolCategory.OTHER
+    }
+    return ToolPresentation(
+        category = fallbackCat,
+        verb = if (isRunning) "正在执行" else "",
+        target = cleanTitle,
+        isRunning = isRunning,
+        isFailed = isFailed,
+        useMonoTarget = customSummary.isBlank(),
+        summaryParams = params
+    )
+}
+
+private fun toolCategoryIcon(cat: ToolCategory): ImageVector = when (cat) {
+    ToolCategory.READ -> Icons.Rounded.Description
+    ToolCategory.EDIT -> Icons.Rounded.EditNote
+    ToolCategory.DELETE -> Icons.Rounded.DeleteOutline
+    ToolCategory.SEARCH -> Icons.Rounded.Search
+    ToolCategory.LIST -> Icons.Rounded.FolderOpen
+    ToolCategory.COMMAND -> Icons.Rounded.Terminal
+    ToolCategory.WEB -> Icons.Rounded.Language
+    ToolCategory.PHONE -> Icons.Rounded.Smartphone
+    ToolCategory.MCP -> Icons.Rounded.Extension
+    ToolCategory.OTHER -> Icons.Rounded.Build
+}
+
+private fun thoughtPreviewLine(text: String): String {
+    return text.lineSequence()
+        .map { it.trim().removePrefix("- ").removePrefix("* ").removePrefix("#").trim() }
+        .firstOrNull { it.isNotEmpty() }
+        ?.replace("**", "")
+        ?.replace("`", "")
+        .orEmpty()
+}
+
+private fun buildActivitySummary(
+    presentations: List<ToolPresentation>,
+    isActivelyStreaming: Boolean,
+    durText: String
+): String {
+    val active = presentations.lastOrNull { it.isRunning }
+    if (isActivelyStreaming && active != null) {
+        val stepText = listOf(active.verb, active.target).filter { it.isNotBlank() }.joinToString(" ")
+        return if (durText.isNotEmpty()) "${stepText.take(22)} · $durText" else "$stepText…"
+    }
+    if (isActivelyStreaming) {
+        return if (durText.isNotEmpty()) "已运行 $durText" else "正在执行…"
+    }
+    val total = presentations.size
+    if (total == 0) {
+        return if (durText.isNotEmpty()) "已思考 $durText" else "思考过程"
+    }
+    val editCount = presentations.count { it.category == ToolCategory.EDIT || it.category == ToolCategory.DELETE }
+    val readCount = presentations.count { it.category == ToolCategory.READ || it.category == ToolCategory.LIST }
+    val searchCount = presentations.count { it.category == ToolCategory.SEARCH }
+    val cmdCount = presentations.count { it.category == ToolCategory.COMMAND || it.category == ToolCategory.PHONE }
+
+    val breakdown = buildList {
+        if (readCount > 0) add("$readCount 文件")
+        if (searchCount > 0) add("$searchCount 搜索")
+        if (editCount > 0) add("$editCount 修改")
+        if (cmdCount > 0) add("$cmdCount 命令")
+    }.take(2).joinToString(" · ")
+
+    return buildString {
+        append("已执行 ")
+        append(total)
+        append(" 项")
+        if (breakdown.isNotEmpty()) {
+            append(" · ")
+            append(breakdown)
+        }
+        if (durText.isNotEmpty()) {
+            append(" · ")
+            append(durText)
+        }
+    }
 }
 
 @Composable
@@ -376,10 +959,11 @@ fun AssistantMessageCard(
             .joinToString("\n\n")
     }
     val segments = remember(msg.blocks) { buildAssistantSegments(msg.blocks) }
+    val activitySegmentCount = remember(segments) { segments.count { it is AssistantSegment.ActivityRun } }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -397,7 +981,7 @@ fun AssistantMessageCard(
         }
 
         SelectionContainer {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 segments.forEachIndexed { segIdx, segment ->
                     val isLastSegment = segIdx == segments.lastIndex
                     when (segment) {
@@ -408,16 +992,22 @@ fun AssistantMessageCard(
                         is AssistantSegment.ActivityRun -> {
                             val singleBlock = segment.blocks.singleOrNull()
                             if (singleBlock is AssistantBlock.ThoughtBlock) {
-                                MinimalThoughtRow(
+                                StandaloneThoughtCard(
                                     block = singleBlock,
                                     isActivelyStreaming = msg.isStreaming && isLastSegment && singleBlock.durationMs == 0L
                                 )
                             } else {
+                                val (segStartedAtMs, segDurationMs) = computeActivityTiming(
+                                    blocks = segment.blocks,
+                                    isSingleActivitySegment = activitySegmentCount == 1,
+                                    fallbackStartedAtMs = msg.startedAtMs,
+                                    fallbackDurationMs = msg.durationMs
+                                )
                                 ActivityTimelineGroup(
                                     blocks = segment.blocks,
                                     isActivelyStreaming = msg.isStreaming && isLastSegment,
-                                    startedAtMs = msg.startedAtMs,
-                                    totalDurationMs = msg.durationMs,
+                                    startedAtMs = segStartedAtMs,
+                                    totalDurationMs = segDurationMs,
                                     defaultExpanded = defaultExpandTimeline
                                 )
                             }
@@ -455,7 +1045,7 @@ fun AssistantMessageCard(
 }
 
 @Composable
-private fun MinimalThoughtRow(
+private fun StandaloneThoughtCard(
     block: AssistantBlock.ThoughtBlock,
     isActivelyStreaming: Boolean
 ) {
@@ -481,67 +1071,177 @@ private fun MinimalThoughtRow(
     val label = when {
         isActivelyStreaming -> {
             val dur = formatActivityDuration(liveElapsedMs)
-            if (dur.isNotEmpty()) "思考了 $dur…" else "正在思考…"
+            if (dur.isNotEmpty()) "思考中 · $dur…" else "正在思考…"
         }
         block.durationMs >= 1000L -> "已思考 ${formatActivityDuration(block.durationMs)}"
         else -> "思考过程"
+    }
+    val preview = remember(block.text) { thoughtPreviewLine(block.text) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.surfaceElevated.copy(alpha = if (c.isDark) 0.78f else 0.90f))
+            .border(0.6.dp, c.border.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = block.text.isNotBlank()) { expanded = !expanded }
+                .padding(horizontal = 11.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = if (isActivelyStreaming) c.accent else c.textMuted,
+                modifier = Modifier.size(13.5.dp)
+            )
+            AnimatedEllipsisText(
+                text = label,
+                fontSize = 12.5.sp,
+                color = c.textSecondary,
+                fontWeight = FontWeight.Medium,
+                animate = isActivelyStreaming
+            )
+            if (!expanded && preview.isNotEmpty()) {
+                Text(
+                    text = "· $preview",
+                    fontSize = 12.sp,
+                    color = c.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (block.text.isNotBlank()) {
+                val chevronRot by animateFloatAsState(
+                    targetValue = if (expanded) 90f else 0f,
+                    animationSpec = AgyMotion.AppleChevronSpring,
+                    label = "thoughtChevronRot"
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = c.textMuted,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = chevronRot }
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded && block.text.isNotBlank(),
+            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
+                Text(
+                    text = block.text.trim(),
+                    fontSize = 13.sp,
+                    lineHeight = 20.5.sp,
+                    color = c.textSecondary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineThoughtNoteRow(
+    block: AssistantBlock.ThoughtBlock,
+    isActivelyStreaming: Boolean
+) {
+    val c = agyColors()
+    var expanded by remember { mutableStateOf(false) }
+    val preview = remember(block.text) { thoughtPreviewLine(block.text) }
+    val dur = formatActivityDuration(block.durationMs)
+    val headline = when {
+        preview.isNotEmpty() -> preview
+        isActivelyStreaming -> "正在思考…"
+        dur.isNotEmpty() -> "思考了 $dur"
+        else -> "思考"
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable { expanded = !expanded }
-                .padding(vertical = 3.dp, horizontal = 2.dp),
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = block.text.isNotBlank()) { expanded = !expanded }
+                .padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            AnimatedEllipsisText(
-                text = label,
-                fontSize = 13.sp,
-                color = c.textMuted,
-                fontWeight = FontWeight.Normal,
-                animate = isActivelyStreaming
-            )
-            val chevronRot by animateFloatAsState(
-                targetValue = if (expanded) 90f else 0f,
-                animationSpec = AgyMotion.AppleChevronSpring,
-                label = "thoughtChevronRot"
-            )
             Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                imageVector = Icons.Rounded.AutoAwesome,
                 contentDescription = null,
-                tint = c.textMuted,
-                modifier = Modifier
-                    .size(15.dp)
-                    .graphicsLayer { rotationZ = chevronRot }
+                tint = if (isActivelyStreaming) c.accent else c.textMuted.copy(alpha = 0.72f),
+                modifier = Modifier.size(12.dp)
             )
+            Text(
+                text = headline,
+                fontSize = 12.sp,
+                fontStyle = if (preview.isNotEmpty()) FontStyle.Italic else FontStyle.Normal,
+                color = c.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (dur.isNotEmpty() && preview.isNotEmpty()) {
+                Text(
+                    text = dur,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = c.textMuted.copy(alpha = 0.7f)
+                )
+            }
+            if (block.text.isNotBlank()) {
+                val chevronRot by animateFloatAsState(
+                    targetValue = if (expanded) 90f else 0f,
+                    animationSpec = AgyMotion.AppleChevronSpring,
+                    label = "inlineThoughtChevronRot"
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = c.textMuted.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .size(13.dp)
+                        .graphicsLayer { rotationZ = chevronRot }
+                )
+            }
         }
         AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
-                fadeIn(tween(150)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
-                fadeOut(tween(110))
+            visible = expanded && block.text.isNotBlank(),
+            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 6.dp, top = 4.dp, bottom = 6.dp)
+                    .padding(start = 11.dp, end = 6.dp, top = 2.dp, bottom = 6.dp)
                     .height(IntrinsicSize.Min)
             ) {
                 Box(
                     modifier = Modifier
                         .width(1.5.dp)
                         .fillMaxHeight()
-                        .padding(vertical = 2.dp)
-                        .background(c.borderStrong.copy(alpha = 0.7f))
+                        .background(c.borderStrong.copy(alpha = 0.65f))
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(9.dp))
                 Text(
                     text = block.text.trim(),
-                    fontSize = 13.sp,
-                    lineHeight = 20.sp,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
                     color = c.textSecondary,
                     modifier = Modifier.weight(1f)
                 )
@@ -579,32 +1279,94 @@ private fun ActivityTimelineGroup(
         }
     }
 
-    val toolCount = remember(blocks) { blocks.count { it is AssistantBlock.ToolCallBlock } }
+    val toolBlocks = remember(blocks) { blocks.filterIsInstance<AssistantBlock.ToolCallBlock>() }
+    val presentations = remember(toolBlocks) { toolBlocks.map { presentToolCall(it) } }
+    val failCount = remember(presentations) { presentations.count { it.isFailed } }
     val durText = formatActivityDuration(if (isActivelyStreaming) liveElapsedMs else totalDurationMs)
-    val summaryText = when {
-        isActivelyStreaming && durText.isNotEmpty() -> "执行中 · $durText"
-        isActivelyStreaming -> "正在执行…"
-        durText.isNotEmpty() -> "已执行 $durText · ${toolCount.coerceAtLeast(1)} 项操作"
-        toolCount > 0 -> "执行了 $toolCount 项操作"
-        else -> "执行过程"
+    val summaryText = remember(presentations, isActivelyStreaming, durText) {
+        buildActivitySummary(presentations, isActivelyStreaming, durText)
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    // Filter out completely empty non-streaming thought blocks so there are no dead "思考过程 >" rows
+    val visibleBlocks = remember(blocks, isActivelyStreaming) {
+        blocks.filterIndexed { idx, b ->
+            when (b) {
+                is AssistantBlock.ThoughtBlock -> {
+                    val isLastRunning = isActivelyStreaming && idx == blocks.lastIndex && b.durationMs == 0L
+                    b.text.isNotBlank() || isLastRunning
+                }
+                is AssistantBlock.TextBlock -> false
+                else -> true
+            }
+        }
+    }
+    val presByToolId = remember(toolBlocks, presentations) {
+        toolBlocks.zip(presentations).associate { (tc, pr) -> tc.toolCallId to pr }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        // Header pill (translucent surface protects readability over particles)
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(11.dp))
+                .background(c.surfaceElevated.copy(alpha = if (c.isDark) 0.80f else 0.90f))
+                .border(
+                    width = 0.6.dp,
+                    color = if (failCount > 0) c.red.copy(alpha = 0.45f) else c.border.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(11.dp)
+                )
                 .clickable { expanded = !expanded }
-                .padding(vertical = 3.dp, horizontal = 2.dp),
+                .padding(horizontal = 10.dp, vertical = 6.5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
+            when {
+                isActivelyStreaming -> CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.6.dp,
+                    color = c.accent
+                )
+                failCount > 0 -> Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = c.red,
+                    modifier = Modifier.size(14.dp)
+                )
+                else -> Icon(
+                    imageVector = Icons.Rounded.CheckCircleOutline,
+                    contentDescription = null,
+                    tint = c.green.copy(alpha = 0.9f),
+                    modifier = Modifier.size(14.dp)
+                )
+            }
             AnimatedEllipsisText(
                 text = summaryText,
-                fontSize = 13.sp,
-                color = c.textMuted,
+                fontSize = 12.5.sp,
+                color = c.textSecondary,
                 fontWeight = FontWeight.Medium,
-                animate = isActivelyStreaming
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                animate = isActivelyStreaming,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            if (failCount > 0 && !isActivelyStreaming) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.redBg.copy(alpha = 0.85f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = "$failCount 失败",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.red
+                    )
+                }
+            }
             val chevronRot by animateFloatAsState(
                 targetValue = if (expanded) 90f else 0f,
                 animationSpec = AgyMotion.AppleChevronSpring,
@@ -620,42 +1382,43 @@ private fun ActivityTimelineGroup(
             )
         }
 
+        // Expanded timeline card (translucent backdrop shields steps from particles)
         AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
-                fadeIn(tween(150)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
-                fadeOut(tween(110))
+            visible = expanded && visibleBlocks.isNotEmpty(),
+            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 6.dp, top = 4.dp, bottom = 4.dp)
-                    .height(IntrinsicSize.Min)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.surface.copy(alpha = if (c.isDark) 0.86f else 0.94f))
+                    .border(0.6.dp, c.border.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .fillMaxHeight()
-                        .padding(vertical = 2.dp)
-                        .background(c.border.copy(alpha = 0.85f))
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    blocks.forEachIndexed { bIdx, block ->
-                        val isLastInRun = isActivelyStreaming && bIdx == blocks.lastIndex
-                        when (block) {
-                            is AssistantBlock.ThoughtBlock -> MinimalThoughtRow(
-                                block = block,
-                                isActivelyStreaming = isLastInRun && block.durationMs == 0L
-                            )
-                            is AssistantBlock.ToolCallBlock -> MinimalToolCallRow(block)
-                            is AssistantBlock.PlanBlock -> PlanCard(block.items)
-                            is AssistantBlock.TextBlock -> Unit
+                visibleBlocks.forEachIndexed { bIdx, block ->
+                    val isLastInRun = isActivelyStreaming && bIdx == visibleBlocks.lastIndex
+                    if (bIdx > 0 && block is AssistantBlock.ToolCallBlock && visibleBlocks[bIdx - 1] is AssistantBlock.ToolCallBlock) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = c.border.copy(alpha = 0.30f),
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        )
+                    }
+                    when (block) {
+                        is AssistantBlock.ThoughtBlock -> InlineThoughtNoteRow(
+                            block = block,
+                            isActivelyStreaming = isLastInRun && block.durationMs == 0L
+                        )
+                        is AssistantBlock.ToolCallBlock -> {
+                            val pr = presByToolId[block.toolCallId] ?: presentToolCall(block)
+                            ToolStepRow(tc = block, pres = pr)
                         }
+                        is AssistantBlock.PlanBlock -> Box(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                            PlanCard(block.items)
+                        }
+                        is AssistantBlock.TextBlock -> Unit
                     }
                 }
             }
@@ -664,46 +1427,160 @@ private fun ActivityTimelineGroup(
 }
 
 @Composable
-private fun MinimalToolCallRow(tc: AssistantBlock.ToolCallBlock) {
+private fun MiniCopyChip(textToCopy: String, label: String = "复制") {
+    val c = agyColors()
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (copied) c.greenBg.copy(alpha = 0.8f) else c.surfaceSubtle.copy(alpha = 0.8f))
+            .clickable {
+                copyTextToClipboard(context, textToCopy)
+                copied = true
+            }
+            .padding(horizontal = 7.dp, vertical = 2.5.dp)
+    ) {
+        Icon(
+            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+            contentDescription = label,
+            tint = if (copied) c.green else c.textMuted,
+            modifier = Modifier.size(11.dp)
+        )
+        Text(
+            text = if (copied) "已复制" else label,
+            fontSize = 10.sp,
+            color = if (copied) c.green else c.textMuted
+        )
+    }
+}
+
+@Composable
+private fun ToolStepRow(
+    tc: AssistantBlock.ToolCallBlock,
+    pres: ToolPresentation
+) {
     val c = agyColors()
     var expanded by remember { mutableStateOf(false) }
-    val statusLower = tc.status.lowercase()
-    val hasDetails = tc.input.isNotBlank() || tc.diffPath.isNotBlank() || tc.output.isNotBlank()
-    val statusColor = when (statusLower) {
-        "completed" -> c.green
-        "failed", "error" -> c.red
-        else -> c.accent
-    }
-    val statusIcon = when (statusLower) {
-        "completed" -> Icons.Rounded.Check
-        "failed", "error" -> Icons.Rounded.ErrorOutline
-        else -> Icons.Rounded.Sync
+    val hasDetails = pres.commandText.isNotBlank() ||
+        tc.input.isNotBlank() ||
+        tc.diffPath.isNotBlank() ||
+        tc.output.isNotBlank()
+
+    val iconTint = when {
+        pres.isFailed -> c.red
+        pres.isRunning -> c.accent
+        pres.category == ToolCategory.EDIT -> c.accent
+        pres.category == ToolCategory.DELETE -> c.red.copy(alpha = 0.85f)
+        else -> c.textMuted
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(9.dp))
+                .background(
+                    if (expanded) c.surfaceSubtle.copy(alpha = if (c.isDark) 0.45f else 0.55f) else Color.Transparent
+                )
                 .clickable(enabled = hasDetails) { expanded = !expanded }
-                .padding(vertical = 3.dp, horizontal = 2.dp),
+                .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = statusIcon,
-                contentDescription = null,
-                tint = statusColor,
-                modifier = Modifier.size(13.dp)
-            )
-            Text(
-                text = tc.title.ifEmpty { tc.kind.ifEmpty { "执行工具" } },
-                fontSize = 12.5.sp,
-                color = c.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
+            if (pres.isRunning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = c.accent
+                )
+            } else {
+                Icon(
+                    imageVector = if (pres.isFailed) Icons.Rounded.ErrorOutline else toolCategoryIcon(pres.category),
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (pres.verb.isNotEmpty()) {
+                    Text(
+                        text = pres.verb,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (pres.isFailed) c.red else c.textSecondary,
+                        maxLines = 1
+                    )
+                }
+                Text(
+                    text = pres.target,
+                    fontSize = 12.5.sp,
+                    fontFamily = if (pres.useMonoTarget && (
+                        pres.category == ToolCategory.READ ||
+                        pres.category == ToolCategory.EDIT ||
+                        pres.category == ToolCategory.DELETE ||
+                        pres.category == ToolCategory.COMMAND ||
+                        pres.category == ToolCategory.LIST
+                    )) FontFamily.Monospace else FontFamily.Default,
+                    color = if (pres.isFailed) c.red else c.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (pres.secondary.isNotEmpty()) {
+                    Text(
+                        text = pres.secondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = c.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 120.dp)
+                    )
+                }
+            }
+
+            if (pres.addedLines > 0 || pres.removedLines > 0) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (pres.addedLines > 0) {
+                        Text(
+                            text = "+${pres.addedLines}",
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.green
+                        )
+                    }
+                    if (pres.removedLines > 0) {
+                        Text(
+                            text = "-${pres.removedLines}",
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.red
+                        )
+                    }
+                }
+            }
+
             if (hasDetails) {
                 val chevronRot by animateFloatAsState(
                     targetValue = if (expanded) 90f else 0f,
@@ -713,7 +1590,7 @@ private fun MinimalToolCallRow(tc: AssistantBlock.ToolCallBlock) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = null,
-                    tint = c.textMuted,
+                    tint = c.textMuted.copy(alpha = 0.7f),
                     modifier = Modifier
                         .size(14.dp)
                         .graphicsLayer { rotationZ = chevronRot }
@@ -723,64 +1600,186 @@ private fun MinimalToolCallRow(tc: AssistantBlock.ToolCallBlock) {
 
         AnimatedVisibility(
             visible = expanded && hasDetails,
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
-                fadeIn(tween(150)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
-                fadeOut(tween(110))
+            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 18.dp, top = 4.dp, bottom = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(start = 6.dp, end = 4.dp, top = 2.dp, bottom = 6.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(c.codeBg.copy(alpha = if (c.isDark) 0.94f else 0.98f))
+                    .border(0.6.dp, c.border.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
             ) {
-                if (tc.input.isNotBlank()) {
+                if (pres.commandText.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.surfaceElevated.copy(alpha = 0.65f))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("命令", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
+                        MiniCopyChip(textToCopy = pres.commandText)
+                    }
                     Text(
-                        text = tc.input.take(600),
+                        text = pres.commandText.take(1200),
                         fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = c.textMuted
+                        color = c.textPrimary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
                     )
-                }
-                if (tc.diffPath.isNotBlank()) {
-                    Text(
-                        text = tc.diffPath,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = c.accent
-                    )
+                } else if (pres.summaryParams.isNotEmpty()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(c.codeBg)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(10.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        tc.diffOld.lines().take(20).forEach { ln ->
-                            if (ln.isNotEmpty()) {
-                                Text("- $ln", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = c.red)
-                            }
-                        }
-                        tc.diffNew.lines().take(25).forEach { ln ->
-                            if (ln.isNotEmpty()) {
-                                Text("+ $ln", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = c.green)
+                        pres.summaryParams.take(6).forEach { (label, value) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.textMuted,
+                                    modifier = Modifier.widthIn(min = 32.dp)
+                                )
+                                Text(
+                                    text = value,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = c.textSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }
-                }
-                if (tc.output.isNotBlank()) {
+                } else if (tc.input.isNotBlank()) {
                     Text(
-                        text = tc.output.take(1500),
-                        fontFamily = FontFamily.Monospace,
+                        text = tc.input.take(600),
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = c.textMuted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
+
+                if (tc.diffPath.isNotBlank()) {
+                    if (pres.commandText.isNotBlank() || pres.summaryParams.isNotEmpty()) {
+                        HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+                    }
+                    val decodedDiffPath = cleanAndDecodePath(tc.diffPath)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.surfaceElevated.copy(alpha = 0.65f))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = shortenTailPath(decodedDiffPath, 3),
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = c.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 6.dp)
+                        )
+                        MiniCopyChip(textToCopy = decodedDiffPath, label = "路径")
+                    }
+                    val oldLines = tc.diffOld.lines().filter { it.isNotEmpty() }
+                    val newLines = tc.diffNew.lines().filter { it.isNotEmpty() }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(vertical = 4.dp)
+                    ) {
+                        oldLines.take(40).forEach { ln ->
+                            Text(
+                                text = "- $ln",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 16.5.sp,
+                                color = c.red,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(c.redBg.copy(alpha = if (c.isDark) 0.42f else 0.52f))
+                                    .padding(horizontal = 10.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (oldLines.size > 40) {
+                            Text(
+                                text = "… 已省略 ${oldLines.size - 40} 行旧内容",
+                                fontSize = 10.5.sp,
+                                color = c.textMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                            )
+                        }
+                        newLines.take(60).forEach { ln ->
+                            Text(
+                                text = "+ $ln",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 16.5.sp,
+                                color = c.green,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(c.greenBg.copy(alpha = if (c.isDark) 0.42f else 0.52f))
+                                    .padding(horizontal = 10.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (newLines.size > 60) {
+                            Text(
+                                text = "… 已省略 ${newLines.size - 60} 行新内容",
+                                fontSize = 10.5.sp,
+                                color = c.textMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (tc.output.isNotBlank()) {
+                    HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.surfaceElevated.copy(alpha = 0.5f))
+                            .padding(horizontal = 10.dp, vertical = 4.5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("输出", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
+                        MiniCopyChip(textToCopy = tc.output)
+                    }
+                    Text(
+                        text = tc.output.take(2400),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.5.sp,
                         color = c.textSecondary,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(c.codeBg)
-                            .padding(10.dp)
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
                     )
                 }
             }
@@ -791,22 +1790,34 @@ private fun MinimalToolCallRow(tc: AssistantBlock.ToolCallBlock) {
 @Composable
 private fun PlanCard(items: List<PlanItem>) {
     val c = agyColors()
+    val doneCount = items.count { it.status == "completed" }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Text(
-            text = "执行计划",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = c.accent
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "执行计划",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.accent
+            )
+            Text(
+                text = "$doneCount/${items.size}",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = c.textMuted
+            )
+        }
         items.forEach { item ->
             val done = item.status == "completed"
             val active = item.status == "in_progress"
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(
                     imageVector = when {
                         done -> Icons.Rounded.CheckCircle
@@ -819,11 +1830,12 @@ private fun PlanCard(items: List<PlanItem>) {
                         active -> c.accent
                         else -> c.textMuted
                     },
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.padding(top = 2.dp).size(15.dp)
                 )
                 Text(
                     text = item.content,
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
                     color = if (done) c.textMuted else c.textPrimary
                 )
             }
@@ -885,6 +1897,426 @@ fun PermissionApprovalDialog(
     )
 }
 
+@Composable
+private fun EffortParticleSlider(
+    choices: List<ConfigChoice>,
+    currentValue: String,
+    onSelect: (String) -> Unit
+) {
+    val c = agyColors()
+    val haptic = LocalHapticFeedback.current
+    val count = choices.size.coerceAtLeast(1)
+    val maxIdx = (count - 1).coerceAtLeast(1)
+    val committedIndex = choices.indexOfFirst { it.value == currentValue }.coerceAtLeast(0)
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(committedIndex.toFloat() / maxIdx) }
+    var previewIndex by remember(committedIndex, count) { mutableIntStateOf(committedIndex) }
+
+    val targetFraction = if (count <= 1) 1f else {
+        if (isDragging) dragFraction else (committedIndex.toFloat() / maxIdx)
+    }
+    val displayFraction by animateFloatAsState(
+        targetValue = targetFraction.coerceIn(0f, 1f),
+        animationSpec = if (isDragging) tween(durationMillis = 16) else spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "effortSliderProgress"
+    )
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isDragging) 1.07f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+        label = "effortThumbScale"
+    )
+
+    // Pre-seeded deterministic jewel-like star photons drifting smoothly right-to-left
+    val stars = remember {
+        val rng = Random(4207)
+        List(24) { i ->
+            EffortStar(
+                x0 = rng.nextFloat(),
+                yNorm = 0.18f + rng.nextFloat() * 0.64f,
+                radiusDp = if (i % 5 == 0) 1.25f else 0.65f + rng.nextFloat() * 0.42f,
+                speed = 0.022f + rng.nextFloat() * 0.045f,
+                phase = rng.nextFloat() * 6.28318f,
+                twinkleFreq = 1.6f + rng.nextFloat() * 2.4f,
+                baseAlpha = 0.50f + rng.nextFloat() * 0.48f,
+                hasHalo = i % 2 == 0
+            )
+        }
+    }
+
+    var driftTime by remember { mutableFloatStateOf(0f) }
+    var twinkleTime by remember { mutableFloatStateOf(0f) }
+    val sprintFactor = displayFraction * displayFraction * (0.45f + 0.55f * displayFraction)
+    val currentSpeedScale by rememberUpdatedState(0.50f + 15.50f * sprintFactor)
+    val currentTwinkleScale by rememberUpdatedState(0.90f + 0.80f * displayFraction)
+    LaunchedEffect(Unit) {
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { ns ->
+                if (lastNs != 0L) {
+                    val dt = ((ns - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    driftTime += dt * currentSpeedScale
+                    twinkleTime += dt * currentTwinkleScale
+                }
+                lastNs = ns
+            }
+        }
+    }
+
+    val activeChoice = choices.getOrElse(if (isDragging) previewIndex else committedIndex) { choices.first() }
+    val cardBg = if (c.isDark) Color(0xFF0E1016) else Color(0xFFF4F7FC)
+    val cardBorderColor = Color(0xFF6E8EFF).copy(alpha = if (c.isDark) 0.36f else 0.28f)
+    val labelAccent = remember(displayFraction, c.isDark) {
+        val stops = if (c.isDark) {
+            arrayOf(
+                Color(0xFF7FA6F8), // Calm Gemini Blue
+                Color(0xFF96AEFF), // Periwinkle
+                Color(0xFFB3B0FF), // Luminous Iris
+                Color(0xFFD2C8FF)  // Ice Lavender
+            )
+        } else {
+            arrayOf(
+                Color(0xFF1A73E8),
+                Color(0xFF3B6EF0),
+                Color(0xFF6366F1),
+                Color(0xFF7C6CF0)
+            )
+        }
+        val scaled = displayFraction.coerceIn(0f, 1f) * (stops.size - 1)
+        val lo = scaled.toInt().coerceIn(0, stops.lastIndex)
+        val hi = (lo + 1).coerceIn(0, stops.lastIndex)
+        val t = scaled - lo
+        Color(
+            red = stops[lo].red + (stops[hi].red - stops[lo].red) * t,
+            green = stops[lo].green + (stops[hi].green - stops[lo].green) * t,
+            blue = stops[lo].blue + (stops[hi].blue - stops[lo].blue) * t,
+            alpha = 1f
+        )
+    }
+    val trackBg = if (c.isDark) Color(0xFF12141C) else Color(0xFFE7ECF6)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(cardBg)
+            .border(0.6.dp, cardBorderColor, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "推理强度",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (c.isDark) Color(0xFFF1F3F6) else c.textPrimary
+            )
+            Text(
+                text = activeChoice.name,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = labelAccent
+            )
+        }
+
+        val trackHeight = 24.dp
+        val thumbDiameter = 24.dp
+        val thumbRadius = thumbDiameter / 2f
+        val thumbInset = 0.dp
+        val edgeCenter = thumbRadius
+
+        val currentChoices by rememberUpdatedState(choices)
+        val currentOnSelect by rememberUpdatedState(onSelect)
+        val latestCurrentValue by rememberUpdatedState(currentValue)
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(trackHeight)
+                .pointerInput(count) {
+                    val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                    val edgePx = edgeCenter.toPx()
+                    val spanPx = (widthPx - edgePx * 2f).coerceAtLeast(1f)
+
+                    fun fractionAt(x: Float): Float = ((x - edgePx) / spanPx).coerceIn(0f, 1f)
+                    fun indexFor(frac: Float): Int = if (count <= 1) 0 else (frac * (count - 1)).roundToInt().coerceIn(0, count - 1)
+
+                    detectTapGestures { pos ->
+                        val idx = indexFor(fractionAt(pos.x))
+                        previewIndex = idx
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val picked = currentChoices.getOrNull(idx)
+                        if (picked != null && picked.value != latestCurrentValue) {
+                            currentOnSelect(picked.value)
+                        }
+                    }
+                }
+                .pointerInput(count) {
+                    val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                    val edgePx = edgeCenter.toPx()
+                    val spanPx = (widthPx - edgePx * 2f).coerceAtLeast(1f)
+
+                    fun fractionAt(x: Float): Float = ((x - edgePx) / spanPx).coerceIn(0f, 1f)
+                    fun indexFor(frac: Float): Int = if (count <= 1) 0 else (frac * (count - 1)).roundToInt().coerceIn(0, count - 1)
+
+                    detectHorizontalDragGestures(
+                        onDragStart = { start ->
+                            isDragging = true
+                            val f = fractionAt(start.x)
+                            dragFraction = f
+                            previewIndex = indexFor(f)
+                        },
+                        onDragEnd = {
+                            isDragging = false
+                            val picked = currentChoices.getOrNull(previewIndex)
+                            if (picked != null && picked.value != latestCurrentValue) {
+                                currentOnSelect(picked.value)
+                            }
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            previewIndex = committedIndex
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val f = fractionAt(change.position.x)
+                            dragFraction = f
+                            val idx = indexFor(f)
+                            if (idx != previewIndex) {
+                                previewIndex = idx
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    )
+                }
+        ) {
+            val totalW = maxWidth
+            val span = (totalW - edgeCenter * 2f).coerceAtLeast(0.dp)
+            val thumbCx = edgeCenter + span * displayFraction
+            val fillWidth = (thumbCx + edgeCenter).coerceIn(trackHeight, totalW)
+
+            // Soft outer atmospheric aura radiating onto the dark card behind the filled track
+            if (c.isDark) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val fillW = fillWidth.toPx()
+                    val cy = size.height * 0.5f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF4F7BFF).copy(alpha = 0.22f * displayFraction + 0.06f),
+                                Color.Transparent
+                            ),
+                            center = Offset(fillW * 0.55f, cy),
+                            radius = (fillW * 0.62f).coerceAtLeast(size.height * 1.6f)
+                        ),
+                        radius = (fillW * 0.62f).coerceAtLeast(size.height * 1.6f),
+                        center = Offset(fillW * 0.55f, cy)
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFFCBD5FF).copy(alpha = 0.28f),
+                                Color(0xFF7B8BFF).copy(alpha = 0.14f),
+                                Color.Transparent
+                            ),
+                            center = Offset(thumbCx.toPx(), cy),
+                            radius = size.height * 1.45f
+                        ),
+                        radius = size.height * 1.45f,
+                        center = Offset(thumbCx.toPx(), cy)
+                    )
+                }
+            }
+
+            // Unfilled track base + subtle discrete step dots
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(trackBg)
+                    .border(
+                        0.55.dp,
+                        Color(0xFF6E8EFF).copy(alpha = if (c.isDark) 0.26f else 0.20f),
+                        RoundedCornerShape(999.dp)
+                    )
+            ) {
+                if (count > 2) {
+                    val edgePx = edgeCenter.toPx()
+                    val spanPx = (size.width - edgePx * 2f).coerceAtLeast(1f)
+                    val dotY = size.height * 0.5f
+                    val dotColor = if (c.isDark) Color.White.copy(alpha = 0.20f) else Color(0xFF3B6EF0).copy(alpha = 0.22f)
+                    for (i in 1 until count - 1) {
+                        val cx = edgePx + spanPx * (i.toFloat() / (count - 1))
+                        drawCircle(color = dotColor, radius = 1.4.dp.toPx(), center = Offset(cx, dotY))
+                    }
+                }
+            }
+
+            // Filled deep-obsidian-blue -> luminous Gemini ice-lavender capsule
+            Box(
+                modifier = Modifier
+                    .width(fillWidth)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(999.dp))
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val refW = totalW.toPx().coerceAtLeast(1f)
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFF0A1438), // Velvety midnight Google Navy
+                                0.28f to Color(0xFF1A43B8), // Royal Google Sapphire
+                                0.58f to Color(0xFF4285F4), // Official Gemini Blue
+                                0.84f to Color(0xFF9384F8), // Silky Gemini Iris-Violet
+                                1.00f to Color(0xFFE6ECFF)  // Radiant Ice-White-Blue glow
+                            ),
+                            startX = 0f,
+                            endX = refW
+                        )
+                    )
+
+                    // Subtle cool-white top sheen + grounded inner bottom edge
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.14f), Color.Transparent),
+                            startY = 0f,
+                            endY = h * 0.42f
+                        )
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color(0x30050814)),
+                            startY = h * 0.72f,
+                            endY = h
+                        )
+                    )
+
+                    // Soft bright mist blooming right behind the flush white thumb
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFFF3F6FF).copy(alpha = 0.48f),
+                                Color(0xFFBEB8FF).copy(alpha = 0.18f),
+                                Color.Transparent
+                            ),
+                            center = Offset((w - h * 0.45f).coerceAtLeast(0f), h * 0.5f),
+                            radius = (h * 1.65f).coerceAtLeast(1f)
+                        )
+                    )
+
+                    val clearRightPx = (w - h * 0.92f).coerceAtLeast(0f)
+                    val tailFactor = ((displayFraction - 0.20f) / 0.80f).coerceIn(0f, 1f)
+                    stars.forEach { st ->
+                        // Drift strictly right-to-left, clean jewel photons with ultra-subtle sprint whisper
+                        val nx = ((st.x0 - driftTime * st.speed) % 1f + 1f) % 1f
+                        val x = nx * refW
+                        if (x <= w) {
+                            val edgeFade = ((clearRightPx - x) / (h * 0.55f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            val y = (st.yNorm + sin(twinkleTime * 1.1f + st.phase) * 0.04f).coerceIn(0.12f, 0.88f) * h
+                            val twinkle = 0.35f + 0.65f * (0.5f + 0.5f * sin(twinkleTime * st.twinkleFreq + st.phase))
+                            val alpha = (st.baseAlpha * twinkle * edgeFade).coerceIn(0f, 1f)
+                            if (alpha > 0.02f) {
+                                val r = st.radiusDp.dp.toPx()
+                                if (tailFactor > 0.05f && st.hasHalo) {
+                                    // Whisper-thin delicate streak only on bright photons (zero harsh toothpick clutter)
+                                    val tailLen = (st.speed * 80f * tailFactor).dp.toPx() + r * 2.2f * tailFactor
+                                    drawLine(
+                                        brush = Brush.horizontalGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = alpha * 0.26f * tailFactor),
+                                                Color.Transparent
+                                            ),
+                                            startX = x,
+                                            endX = x + tailLen
+                                        ),
+                                        start = Offset(x, y),
+                                        end = Offset(x + tailLen, y),
+                                        strokeWidth = r * 0.65f
+                                    )
+                                }
+                                // Soft circular photon bloom
+                                val haloR = r * (if (st.hasHalo) 4.4f else 2.8f)
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            Color.White.copy(alpha = alpha * 0.62f),
+                                            Color(0xFFDCE8FF).copy(alpha = alpha * 0.24f),
+                                            Color.Transparent
+                                        ),
+                                        center = Offset(x, y),
+                                        radius = haloR
+                                    ),
+                                    radius = haloR,
+                                    center = Offset(x, y)
+                                )
+                                drawCircle(
+                                    color = Color.White.copy(alpha = alpha),
+                                    radius = r,
+                                    center = Offset(x, y)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Flush full-height pure white pearl thumb (zero colored outer bezel wrapping right edge)
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbCx - thumbRadius, y = thumbInset)
+                    .size(thumbDiameter)
+                    .graphicsLayer {
+                        scaleX = thumbScale
+                        scaleY = thumbScale
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                    val r = size.minDimension * 0.5f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFFE6ECFF).copy(alpha = if (c.isDark) 0.50f else 0.30f),
+                                Color.Transparent
+                            ),
+                            center = center,
+                            radius = r * 1.85f
+                        ),
+                        radius = r * 1.85f,
+                        center = center
+                    )
+                    drawCircle(color = Color.White, radius = r, center = center)
+                    if (!c.isDark) {
+                        drawCircle(
+                            color = Color(0x221A73E8),
+                            radius = r,
+                            center = center,
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 0.6.dp.toPx())
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class EffortStar(
+    val x0: Float,
+    val yNorm: Float,
+    val radiusDp: Float,
+    val speed: Float,
+    val phase: Float,
+    val twinkleFreq: Float,
+    val baseAlpha: Float,
+    val hasHalo: Boolean
+)
+
 @Suppress("UNUSED_PARAMETER")
 @Composable
 fun ModelDropdownPopup(
@@ -898,8 +2330,8 @@ fun ModelDropdownPopup(
     val c = agyColors()
     val cfg = LocalConfiguration.current
     val density = LocalDensity.current
-    val menuWidth = minOf(284, (cfg.screenWidthDp - 48).coerceAtLeast(240)).dp
-    val maxListHeight = (cfg.screenHeightDp * 0.48f).dp
+    val menuWidth = minOf(244, (cfg.screenWidthDp - 64).coerceAtLeast(220)).dp
+    val maxListHeight = (cfg.screenHeightDp * 0.44f).dp
 
     fun isThoughtOption(opt: ConfigOption): Boolean =
         opt.id.contains("thought", ignoreCase = true) ||
@@ -932,10 +2364,6 @@ fun ModelDropdownPopup(
         }
     }
 
-    val currentThoughtChoice = thoughtOpt?.choices?.firstOrNull {
-        it.value == thoughtOpt.currentValue
-    } ?: thoughtOpt?.choices?.firstOrNull()
-
     val padH = 26.dp
     val padTop = 18.dp
     val padBottom = 30.dp
@@ -958,7 +2386,7 @@ fun ModelDropdownPopup(
             )
         ) {
             Surface(
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(16.dp),
                 color = if (c.isDark) c.surfaceElevated else c.bg,
                 shadowElevation = 0.dp,
                 border = BorderStroke(
@@ -967,7 +2395,7 @@ fun ModelDropdownPopup(
                 ),
                 modifier = Modifier
                     .width(menuWidth)
-                    .applePopoverShadow(cornerRadius = 22.dp, isDark = c.isDark)
+                    .applePopoverShadow(cornerRadius = 16.dp, isDark = c.isDark)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Column(
@@ -975,15 +2403,15 @@ fun ModelDropdownPopup(
                             .fillMaxWidth()
                             .heightIn(max = maxListHeight)
                             .verticalScroll(rememberScrollState())
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                            .padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
                     ) {
                         if (modelOpt == null || modelOpt.choices.isEmpty()) {
                             Text(
                                 text = "引擎就绪后可切换模型与推理强度",
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 color = c.textMuted,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
                             )
                         } else {
                             modelOpt.choices.forEach { ch ->
@@ -991,7 +2419,7 @@ fun ModelDropdownPopup(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .clip(RoundedCornerShape(10.dp))
                                         .background(
                                             if (selected) {
                                                 c.accentContainer.copy(alpha = if (c.isDark) 0.85f else 0.72f)
@@ -1005,18 +2433,18 @@ fun ModelDropdownPopup(
                                             }
                                             onDismiss()
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Column(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .padding(end = 8.dp)
+                                            .padding(end = 6.dp)
                                     ) {
                                         Text(
                                             text = ch.name,
-                                            fontSize = 13.5.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                             color = if (selected) c.onAccentContainer else c.textPrimary,
                                             maxLines = 1,
@@ -1025,7 +2453,7 @@ fun ModelDropdownPopup(
                                         if (ch.description.isNotBlank()) {
                                             Text(
                                                 text = ch.description,
-                                                fontSize = 11.sp,
+                                                fontSize = 10.5.sp,
                                                 color = if (selected) {
                                                     c.onAccentContainer.copy(alpha = 0.78f)
                                                 } else {
@@ -1042,7 +2470,7 @@ fun ModelDropdownPopup(
                                             imageVector = Icons.Rounded.Check,
                                             contentDescription = null,
                                             tint = c.onAccentContainer,
-                                            modifier = Modifier.size(16.dp)
+                                            modifier = Modifier.size(14.dp)
                                         )
                                     }
                                 }
@@ -1051,127 +2479,16 @@ fun ModelDropdownPopup(
                     }
 
                     if (thoughtOpt != null && thoughtOpt.choices.isNotEmpty()) {
-                        HorizontalDivider(thickness = 0.6.dp, color = c.border)
-                        Column(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 6.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = c.accent,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Text(
-                                        text = "推理强度",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = c.textSecondary
-                                    )
-                                }
-                                if (currentThoughtChoice != null) {
-                                    Text(
-                                        text = currentThoughtChoice.name,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = c.accent
-                                    )
-                                }
-                            }
-
-                            if (thoughtOpt.choices.size in 2..5) {
-                                BoxWithConstraints(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(c.surfaceSubtle)
-                                        .padding(3.dp)
-                                ) {
-                                    val segWidth = maxWidth / thoughtOpt.choices.size
-                                    val selectedIndex = thoughtOpt.choices
-                                        .indexOfFirst { it.value == thoughtOpt.currentValue }
-                                        .coerceAtLeast(0)
-                                    val thumbOffsetX by animateDpAsState(
-                                        targetValue = segWidth * selectedIndex,
-                                        animationSpec = AgyMotion.AppleSegmentSpring,
-                                        label = "effortSegmentOffset"
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .offset(x = thumbOffsetX)
-                                            .width(segWidth)
-                                            .height(34.dp)
-                                            .clip(RoundedCornerShape(11.dp))
-                                            .background(if (c.isDark) c.accentContainer else c.bg)
-                                            .border(
-                                                0.5.dp,
-                                                c.border.copy(alpha = if (c.isDark) 0.35f else 0.75f),
-                                                RoundedCornerShape(11.dp)
-                                            )
-                                    )
-                                    Row(modifier = Modifier.fillMaxWidth()) {
-                                        thoughtOpt.choices.forEach { ef ->
-                                            val efSelected = ef.value == thoughtOpt.currentValue
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(34.dp)
-                                                    .clip(RoundedCornerShape(11.dp))
-                                                    .appleSpringPress(pressedScale = 0.94f) {
-                                                        onSelectOption(thoughtOpt.id, ef.value)
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = ef.name,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = if (efSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = when {
-                                                        efSelected && c.isDark -> c.onAccentContainer
-                                                        efSelected -> c.textPrimary
-                                                        else -> c.textSecondary
-                                                    },
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(thoughtOpt.choices, key = { it.value }) { ef ->
-                                        val efSelected = ef.value == thoughtOpt.currentValue
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(if (efSelected) c.accentContainer else c.surfaceSubtle)
-                                                .appleSpringPress(pressedScale = 0.94f) {
-                                                    onSelectOption(thoughtOpt.id, ef.value)
-                                                }
-                                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                                        ) {
-                                            Text(
-                                                text = ef.name,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (efSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (efSelected) c.onAccentContainer else c.textPrimary
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            EffortParticleSlider(
+                                choices = thoughtOpt.choices,
+                                currentValue = thoughtOpt.currentValue,
+                                onSelect = { valId -> onSelectOption(thoughtOpt.id, valId) }
+                            )
                         }
                     }
 
@@ -1447,20 +2764,20 @@ fun ContextUsageSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("上下文与用量统计", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+            Text("上下文与用量统计", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
 
             // 1. Context window occupancy
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(13.dp))
                     .background(c.surfaceElevated)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1473,14 +2790,14 @@ fun ContextUsageSheet(
                         } else {
                             "等待首轮对话上报窗口容量"
                         },
-                        fontSize = 13.5.sp,
+                        fontSize = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Medium,
                         color = c.textPrimary
                     )
                     Text(
                         text = "$pct%",
-                        fontSize = 13.5.sp,
+                        fontSize = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
                         color = barColor
@@ -1490,7 +2807,7 @@ fun ContextUsageSheet(
                     progress = { fraction },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(6.dp)
+                        .height(4.5.dp)
                         .clip(RoundedCornerShape(999.dp)),
                     color = barColor,
                     trackColor = c.surfaceSubtle
@@ -1501,13 +2818,13 @@ fun ContextUsageSheet(
                 ) {
                     Text(
                         text = "已用 ${formatExactTokens(usedTokens)}",
-                        fontSize = 11.5.sp,
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         color = c.textMuted
                     )
                     Text(
                         text = if (maxTokens > 0L) "剩余 ${formatExactTokens(remainingTokens)}" else "剩余 --",
-                        fontSize = 11.5.sp,
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         color = c.textMuted
                     )
@@ -1517,7 +2834,7 @@ fun ContextUsageSheet(
             // 2. Speed & latency
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val speedText = if (usageStats.lastTokensPerSec > 0.0) {
                     val prefix = if (usageStats.speedIsEstimated) "~" else ""
@@ -1538,15 +2855,15 @@ fun ContextUsageSheet(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(c.surfaceElevated)
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Text(title, fontSize = 11.sp, color = c.textMuted)
+                        Text(title, fontSize = 10.5.sp, color = c.textMuted)
                         Text(
                             text = value,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = FontFamily.Monospace,
                             color = c.textPrimary,
@@ -1561,12 +2878,12 @@ fun ContextUsageSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(13.dp))
                     .background(c.surfaceElevated)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Text("Token 明细", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = c.accent)
+                Text("Token 明细", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.accent)
                 @Composable
                 fun tokenRow(label: String, value: String) {
                     Row(
@@ -1574,10 +2891,10 @@ fun ContextUsageSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(label, fontSize = 12.5.sp, color = c.textSecondary)
+                        Text(label, fontSize = 12.sp, color = c.textSecondary)
                         Text(
                             text = value,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                             color = c.textPrimary
@@ -1600,9 +2917,16 @@ fun ContextUsageSheet(
                     )
                 }
                 if (usageStats.lastCachedReadTokens > 0L) {
-                    tokenRow("缓存命中", formatExactTokens(usageStats.lastCachedReadTokens))
+                    val promptTotal = usageStats.lastInputTokens + usageStats.lastCachedReadTokens
+                    val hitRatePct = if (promptTotal > 0L) {
+                        (usageStats.lastCachedReadTokens.toDouble() / promptTotal.toDouble() * 100.0).coerceIn(0.0, 100.0)
+                    } else 0.0
+                    tokenRow(
+                        "缓存命中",
+                        String.format(java.util.Locale.US, "%.1f%%", hitRatePct)
+                    )
                 }
-                HorizontalDivider(thickness = 0.6.dp, color = c.border)
+                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.6f))
                 val cumulative = if (usageStats.sessionTotalTokens > 0L) usageStats.sessionTotalTokens else usedTokens
                 tokenRow(
                     "会话累计",
@@ -1610,32 +2934,39 @@ fun ContextUsageSheet(
                 )
             }
 
-            Box(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .alpha(if (canCompact && maxTokens > 0L) 1f else 0.4f)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.accent)
-                    .appleSpringPress(
-                        pressedScale = 0.96f,
-                        enabled = canCompact && maxTokens > 0L
-                    ) { dismiss { onCompact() } }
-                    .padding(vertical = 13.dp),
-                contentAlignment = Alignment.Center
+                    .padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("压缩上下文 (/compact)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
-            }
+                Box(
+                    modifier = Modifier
+                        .weight(0.34f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(c.surfaceElevated)
+                        .appleSpringPress(pressedScale = 0.96f) { dismiss() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("关闭", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.surfaceElevated)
-                    .appleSpringPress(pressedScale = 0.96f) { dismiss() }
-                    .padding(vertical = 13.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("关闭", fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                Box(
+                    modifier = Modifier
+                        .weight(0.66f)
+                        .height(38.dp)
+                        .alpha(if (canCompact && maxTokens > 0L) 1f else 0.4f)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(c.accent)
+                        .appleSpringPress(
+                            pressedScale = 0.96f,
+                            enabled = canCompact && maxTokens > 0L
+                        ) { dismiss { onCompact() } },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("压缩上下文 (/compact)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent, maxLines = 1)
+                }
             }
         }
     }

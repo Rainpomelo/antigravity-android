@@ -402,7 +402,9 @@ class AcpClient(private val context: Context) {
             when (kind) {
                 "user_message_chunk" -> {
                     val content = update.optJSONObject("content")
-                    if (content?.optString("type") == "image") {
+                    val contentType = content?.optString("type").orEmpty()
+                    val mime = content?.optString("mimeType", content.optString("mime_type", "")).orEmpty().lowercase()
+                    if (content != null && contentType == "image") {
                         val b64 = content.optString("data", "").trim()
                         val imgBytes = if (b64.isNotEmpty()) {
                             runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
@@ -416,6 +418,13 @@ class AcpClient(private val context: Context) {
                         }
                         if (imgBytes != null && imgBytes.isNotEmpty()) {
                             _events.emit(AcpEvent.UserImageChunk(sid, imgBytes))
+                        }
+                    } else if (content != null && (contentType == "video" || (contentType == "resource" && mime.startsWith("video/")))) {
+                        val uri = content.optString("uri", "")
+                            .ifBlank { content.optJSONObject("resource")?.optString("uri").orEmpty() }
+                            .trim()
+                        if (uri.isNotEmpty()) {
+                            _events.emit(AcpEvent.UserVideoChunk(sid, uri, mime.ifBlank { "video/mp4" }))
                         }
                     } else {
                         val txt = extractBlockText(content)
@@ -635,6 +644,17 @@ class AcpClient(private val context: Context) {
             if (it == JSONObject.NULL || it.toString() == "{}") "" else it.toString()
         } ?: ""
 
+        var locationPath = ""
+        var locationLine = 0
+        val locationsArr = u.optJSONArray("locations")
+        if (locationsArr != null && locationsArr.length() > 0) {
+            val firstLoc = locationsArr.optJSONObject(0)
+            if (firstLoc != null) {
+                locationPath = firstLoc.optString("path", "").trim()
+                locationLine = firstLoc.optInt("line", 0).coerceAtLeast(0)
+            }
+        }
+
         return AssistantBlock.ToolCallBlock(
             toolCallId = u.optString("toolCallId"),
             title = u.optString("title").ifEmpty { u.optString("name", "") },
@@ -644,7 +664,9 @@ class AcpClient(private val context: Context) {
             output = combinedOutput,
             diffPath = diffPath,
             diffOld = diffOld,
-            diffNew = diffNew
+            diffNew = diffNew,
+            locationPath = locationPath,
+            locationLine = locationLine
         )
     }
 

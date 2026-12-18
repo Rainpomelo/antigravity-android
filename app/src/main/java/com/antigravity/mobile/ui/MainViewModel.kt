@@ -418,6 +418,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendReplayedUserImage(ev.bytes)
                         }
                     }
+                    is AcpEvent.UserVideoChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
+                            appendReplayedUserVideo(ev.uri, ev.mimeType)
+                        }
+                    }
                     is AcpEvent.AgentTextChunk -> {
                         if (ev.sessionId == _uiState.value.currentSessionId) {
                             if (!replayingHistory && _uiState.value.isStreaming) {
@@ -1100,20 +1105,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             fallbackLastModel = transcriptMeta.lastModel
                         )
                         val replayed = replayBuffer.toList()
-                        val nextMessages = if (turnMedia.any { it.images.isNotEmpty() }) {
+                        val nextMessages = if (turnMedia.any { it.images.isNotEmpty() || it.videos.isNotEmpty() }) {
                             var uIdx = 0
                             replayed.map { m ->
                                 if (m is ChatMessage.UserMessage) {
                                     val curIdx = uIdx++
-                                    if (m.imagePreviews.isEmpty()) {
-                                        val byIdx = turnMedia.getOrNull(curIdx)?.takeIf { it.images.isNotEmpty() }
+                                    if (m.imagePreviews.isEmpty() || m.videoPreviews.isEmpty()) {
+                                        val byIdx = turnMedia.getOrNull(curIdx)?.takeIf { it.images.isNotEmpty() || it.videos.isNotEmpty() }
                                         val matched = byIdx ?: turnMedia.firstOrNull { tm ->
-                                            tm.images.isNotEmpty() &&
+                                            (tm.images.isNotEmpty() || tm.videos.isNotEmpty()) &&
                                                 tm.userText.isNotBlank() &&
                                                 tm.userText == m.text.trim()
                                         }
                                         if (matched != null) {
-                                            m.copy(imagePreviews = matched.images)
+                                            m.copy(
+                                                imagePreviews = m.imagePreviews.ifEmpty { matched.images },
+                                                videoPreviews = m.videoPreviews.ifEmpty { matched.videos }
+                                            )
                                         } else m
                                     } else m
                                 } else m
@@ -1188,11 +1196,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isRunning = true
         )
 
+        val attachedVideosFromFiles = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
+            VideoAttachmentPreview(
+                uri = f.localPath,
+                mimeType = f.mimeType,
+                displayName = f.name,
+                requiresRootCopy = false,
+                thumbnailBytes = f.thumbnailBytes
+            )
+        }
+        val nonVideoFileNames = files.filterNot { it.isVideo && it.localPath.isNotBlank() }.map { it.name }
         val userMsg = ChatMessage.UserMessage(
             id = UUID.randomUUID().toString(),
             text = text,
             imagePreviews = imgs.map { it.previewBytes },
-            attachedFileNames = files.map { it.name }
+            videoPreviews = attachedVideosFromFiles,
+            attachedFileNames = nonVideoFileNames
         )
         val assistantId = UUID.randomUUID().toString()
         activeAssistantId = assistantId
@@ -1316,11 +1335,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val noteText = clean.ifEmpty { "附加图片/文件 (${imgs.size + files.size})" }
         LiveTaskStateHolder.appendSteeringNote(noteText)
+        val steerVideos = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
+            VideoAttachmentPreview(
+                uri = f.localPath,
+                mimeType = f.mimeType,
+                displayName = f.name,
+                requiresRootCopy = false,
+                thumbnailBytes = f.thumbnailBytes
+            )
+        }
+        val steerFileNames = files.filterNot { it.isVideo && it.localPath.isNotBlank() }.map { it.name }
         val userMsg = ChatMessage.UserMessage(
             id = UUID.randomUUID().toString(),
             text = clean,
             imagePreviews = imgs.map { it.previewBytes },
-            attachedFileNames = files.map { it.name }
+            videoPreviews = steerVideos,
+            attachedFileNames = steerFileNames
         )
         _uiState.update { cur ->
             val aIdx = cur.messages.indexOfLast { it.id == activeAssistantId }
@@ -1387,7 +1417,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isStreaming = false,
                 messages = st.messages.map { m ->
                     if (m is ChatMessage.AssistantMessage && (targetId == null || m.id == targetId)) {
-                        val closedBlocks = closeOpenThoughts(m.blocks, now)
+                        val closedBlocks = closeOpenActivities(m.blocks, now)
                         val dur = if (m.startedAtMs > 0L && m.durationMs == 0L) {
                             (now - m.startedAtMs).coerceAtLeast(1000L)
                         } else {
@@ -1486,28 +1516,151 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun formatFileSizeLabel(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    fun attachMediaUri(uri: Uri) {
+        val cr = getApplication<Application>().contentResolver
+        val mime = cr.getType(uri)?.lowercase().orEmpty()
+        if (mime.startsWith("video/")) {
+            attachFileUri(uri)
+        } else {
+            attachImageUri(uri)
+        }
+    }
+
     fun attachFileUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val cr = getApplication<Application>().contentResolver
-                var displayName = "attachment.txt"
-                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                val app = getApplication<Application>()
+                val cr = app.contentResolver
+                var displayName = "attachment"
+                var queriedSize = -1L
+                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                     if (c.moveToFirst()) {
-                        displayName = c.getString(0) ?: displayName
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) displayName = c.getString(nameIdx) ?: displayName
+                        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) queriedSize = c.getLong(sizeIdx)
                     }
                 }
-                val mime = cr.getType(uri) ?: "text/plain"
-                val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching
-                if (bytes.size > 512 * 1024) {
-                    _uiState.update { it.copy(bannerMessage = "文件过大（超过 512KB 上限）：$displayName") }
+                val mime = cr.getType(uri)?.lowercase().orEmpty().ifBlank { "application/octet-stream" }
+                val ext = displayName.substringAfterLast('.', "").lowercase()
+                val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
+                val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp", "avi")
+                val isImage = mime.startsWith("image/") || ext in imageExts
+                val isVideo = mime.startsWith("video/") || ext in videoExts
+
+                if (isImage) {
+                    attachImageUri(uri)
                     return@runCatching
                 }
-                val text = bytes.toString(Charsets.UTF_8)
+
+                val maxStagedBytes = 200L * 1024L * 1024L
+                val maxInlineTextBytes = 2L * 1024L * 1024L
+                if (queriedSize > maxStagedBytes) {
+                    _uiState.update {
+                        it.copy(bannerMessage = "文件过大（超过 200MB 上限）：$displayName（${formatFileSizeLabel(queriedSize)}）")
+                    }
+                    return@runCatching
+                }
+
+                val isClearlyBinary = isVideo ||
+                    mime.startsWith("audio/") ||
+                    mime.startsWith("application/zip") ||
+                    mime.startsWith("application/x-") ||
+                    mime == "application/pdf" ||
+                    mime == "application/vnd.android.package-archive" ||
+                    ext in setOf("zip", "rar", "7z", "tar", "gz", "apk", "pdf", "doc", "docx", "xls", "xlsx", "so", "bin", "mp3", "wav", "m4a", "flac", "ogg")
+
+                // Inline small non-binary text files (up to 2 MB) directly as ACP embedded resource text
+                if (!isClearlyBinary && queriedSize in 0L..maxInlineTextBytes) {
+                    val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching
+                    val sampleLen = minOf(bytes.size, 4096)
+                    val hasNul = (0 until sampleLen).any { bytes[it] == 0.toByte() }
+                    if (!hasNul && bytes.size <= maxInlineTextBytes) {
+                        val att = AttachedFile(
+                            name = displayName,
+                            uri = "file:///$displayName",
+                            mimeType = if (mime == "application/octet-stream") "text/plain" else mime,
+                            text = bytes.toString(Charsets.UTF_8),
+                            sizeBytes = bytes.size.toLong()
+                        )
+                        _uiState.update { it.copy(attachedFiles = it.attachedFiles + att) }
+                        return@runCatching
+                    }
+                }
+
+                // Stream-copy videos, binaries, or large (>2 MB) files into local app storage (no giant RAM/UTF-8 blowup)
+                val attachDir = java.io.File(app.filesDir, "attachments").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+                attachDir.listFiles()?.forEach { old ->
+                    if (old.lastModified() < cutoff) old.delete()
+                }
+                val safeName = displayName.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "attachment.bin" }
+                val targetFile = java.io.File(attachDir, safeName)
+                var copiedBytes = 0L
+                val buf = ByteArray(64 * 1024)
+                cr.openInputStream(uri)?.use { input ->
+                    java.io.FileOutputStream(targetFile).use { out ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            copiedBytes += n
+                            if (copiedBytes > maxStagedBytes) {
+                                targetFile.delete()
+                                _uiState.update {
+                                    it.copy(bannerMessage = "文件过大（超过 200MB 上限）：$displayName")
+                                }
+                                return@runCatching
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                } ?: return@runCatching
+                targetFile.setReadable(true, false)
+
+                val thumbBytes = if (isVideo) {
+                    runCatching {
+                        val mmr = android.media.MediaMetadataRetriever()
+                        try {
+                            mmr.setDataSource(targetFile.absolutePath)
+                            val bmp = mmr.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            if (bmp != null) {
+                                val baos = java.io.ByteArrayOutputStream()
+                                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, baos)
+                                bmp.recycle()
+                                baos.toByteArray()
+                            } else null
+                        } finally {
+                            mmr.release()
+                        }
+                    }.getOrNull()
+                } else null
+
+                val sizeLabel = formatFileSizeLabel(copiedBytes)
+                val kindLabel = if (isVideo) "视频" else "文件"
+                val hintText = buildString {
+                    append("用户附加了本地$kindLabel：$displayName ($sizeLabel, $mime)\n")
+                    append("本地路径：${targetFile.absolutePath}\n")
+                    if (isVideo) {
+                        append("注：ACP 协议暂不支持内联视频流，请直接通过工具读取该路径文件进行分析（如抽帧截图或读取元信息）。")
+                    } else {
+                        append("注：文件较大或为二进制格式，请直接通过工具按需读取该路径文件。")
+                    }
+                }
                 val att = AttachedFile(
                     name = displayName,
-                    uri = "file:///${displayName}",
+                    uri = "file://${targetFile.absolutePath}",
                     mimeType = mime,
-                    text = text
+                    text = hintText,
+                    localPath = targetFile.absolutePath,
+                    sizeBytes = copiedBytes,
+                    isVideo = isVideo,
+                    thumbnailBytes = thumbBytes
                 )
                 _uiState.update { it.copy(attachedFiles = it.attachedFiles + att) }
             }.onFailure { e ->
@@ -2297,6 +2450,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun resolvePreviewFile(path: String, isVideo: Boolean): Result<java.io.File> {
+        val maxBytes = if (isVideo) 120L * 1024L * 1024L else 20L * 1024L * 1024L
+        return cliManager.stageFileForPreview(_uiState.value.mode, path, maxBytes)
+    }
+
     private fun appendReplayedUserImage(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         updateActiveMessages { msgs ->
@@ -2314,6 +2472,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun appendReplayedUserVideo(uri: String, mimeType: String) {
+        val clean = uri.removePrefix("file://").trim()
+        if (clean.isEmpty()) return
+        val item = VideoAttachmentPreview(
+            uri = clean,
+            mimeType = mimeType.ifBlank { "video/mp4" },
+            displayName = clean.substringAfterLast('/').ifBlank { "video.mp4" },
+            requiresRootCopy = _uiState.value.mode == ExecutionMode.ROOT && !java.io.File(clean).canRead()
+        )
+        updateActiveMessages { msgs ->
+            val last = msgs.lastOrNull()
+            if (last is ChatMessage.UserMessage) {
+                msgs.dropLast(1) + last.copy(videoPreviews = last.videoPreviews + item)
+            } else {
+                activeAssistantId = null
+                msgs + ChatMessage.UserMessage(
+                    id = UUID.randomUUID().toString(),
+                    text = "",
+                    videoPreviews = listOf(item)
+                )
+            }
+        }
+    }
+
+    private fun isTerminalToolStatus(status: String): Boolean {
+        val s = status.trim().lowercase()
+        return s.isNotEmpty() && s != "pending" && s != "in_progress" && s != "running"
+    }
+
     private fun closeOpenThoughts(blocks: List<AssistantBlock>, nowMs: Long): List<AssistantBlock> {
         var changed = false
         val out = blocks.map { b ->
@@ -2321,6 +2508,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 changed = true
                 b.copy(durationMs = (nowMs - b.startedAtMs).coerceAtLeast(1000L))
             } else b
+        }
+        return if (changed) out else blocks
+    }
+
+    private fun closeOpenActivities(blocks: List<AssistantBlock>, nowMs: Long): List<AssistantBlock> {
+        var changed = false
+        val out = blocks.map { b ->
+            when {
+                b is AssistantBlock.ThoughtBlock && b.startedAtMs > 0L && b.durationMs == 0L -> {
+                    changed = true
+                    b.copy(durationMs = (nowMs - b.startedAtMs).coerceAtLeast(1000L))
+                }
+                b is AssistantBlock.ToolCallBlock && b.startedAtMs > 0L && b.durationMs == 0L -> {
+                    changed = true
+                    b.copy(durationMs = (nowMs - b.startedAtMs).coerceAtLeast(1L))
+                }
+                else -> b
+            }
         }
         return if (changed) out else blocks
     }
@@ -2345,7 +2550,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         updateActiveMessages { msgs ->
             val (base, target) = ensureActiveAssistantMessage(msgs)
-            val blocks = (if (!replayingHistory) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
+            val blocks = (if (!replayingHistory) closeOpenActivities(target.blocks, now) else target.blocks).toMutableList()
             val last = blocks.lastOrNull()
             if (last is AssistantBlock.TextBlock) {
                 blocks[blocks.lastIndex] = last.copy(text = last.text + chunk)
@@ -2384,18 +2589,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val idx = blocks.indexOfLast { it is AssistantBlock.ToolCallBlock && it.toolCallId == tc.toolCallId }
             if (idx >= 0) {
                 val prev = blocks[idx] as AssistantBlock.ToolCallBlock
+                val newStatus = tc.status.ifEmpty { prev.status }
+                val newStart = if (prev.startedAtMs > 0L) prev.startedAtMs else if (!replayingHistory) now else 0L
+                val newDur = when {
+                    prev.durationMs > 0L -> prev.durationMs
+                    !replayingHistory && newStart > 0L && isTerminalToolStatus(newStatus) -> (now - newStart).coerceAtLeast(1L)
+                    else -> 0L
+                }
                 blocks[idx] = prev.copy(
                     title = tc.title.ifEmpty { prev.title },
                     kind = tc.kind.ifEmpty { prev.kind },
-                    status = tc.status.ifEmpty { prev.status },
+                    status = newStatus,
                     input = tc.input.ifEmpty { prev.input },
                     output = tc.output.ifEmpty { prev.output },
                     diffPath = tc.diffPath.ifEmpty { prev.diffPath },
                     diffOld = tc.diffOld.ifEmpty { prev.diffOld },
-                    diffNew = tc.diffNew.ifEmpty { prev.diffNew }
+                    diffNew = tc.diffNew.ifEmpty { prev.diffNew },
+                    locationPath = tc.locationPath.ifEmpty { prev.locationPath },
+                    locationLine = if (tc.locationLine > 0) tc.locationLine else prev.locationLine,
+                    startedAtMs = newStart,
+                    durationMs = newDur
                 )
             } else {
-                blocks.add(tc)
+                val stamped = if (!replayingHistory) {
+                    tc.copy(
+                        startedAtMs = now,
+                        durationMs = if (isTerminalToolStatus(tc.status)) 1L else 0L
+                    )
+                } else tc
+                blocks.add(stamped)
             }
             base.dropLast(1) + target.copy(blocks = blocks)
         }

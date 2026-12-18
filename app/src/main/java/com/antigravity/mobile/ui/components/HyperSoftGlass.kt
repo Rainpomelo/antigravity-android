@@ -92,11 +92,11 @@ fun Modifier.softGlassBackdropSource(state: SoftGlassBackdropState): Modifier =
         }
 
 /**
- * HyperOS 4 Soft-Glow Crystal Glass AGSL Shader (API 33+):
- * 1. Smooth 3D dome-bevel SDF cross-section + unit surface normal.
- * 2. Snell convex lens refraction + subtle center lift + Cauchy RGB chromatic dispersion.
- * 3. HyperOS 4 vibrancy (1.22x) + crystal-clear low veil (0.26 Light / 0.38 Dark) with pearl edge depth.
- * 4. Physical 3D Fresnel + dual-direction 135-deg top-left & bottom-right soft-glow bloom.
+ * Standalone Liquid Glass AGSL Shader (API 33+):
+ * 1. Compact C1 continuous volumetric refraction field (no wide sqrt(1 - d^2) pinch or chalky bevel).
+ * 2. Subtle center convex lift + inward Snell rim bend + Cauchy RGB chromatic dispersion at the curved edge.
+ * 3. Deep smoked crystal tint in Dark mode (low opacity, no milky white veil) & clear crystal in Light mode.
+ * 4. Razor-tight outer-edge specular & Fresnel kiss (~1-2.5dp), leaving the interior clean and glassy.
  * 5. Zero sharp-text double-vision alpha curve (outAlpha = 1.0 over any blurred content halo).
  */
 private const val HYPER_SOFT_GLASS_AGSL = """
@@ -114,7 +114,7 @@ float sdRoundRect(float2 p, float2 b, float r) {
 }
 
 float2 calcOutwardNormal(float2 p, float2 b, float r) {
-    float eps = max(1.0, 0.75 * uDensity);
+    float eps = max(1.0, 0.7 * uDensity);
     float dx = sdRoundRect(p + float2(eps, 0.0), b, r) - sdRoundRect(p - float2(eps, 0.0), b, r);
     float dy = sdRoundRect(p + float2(0.0, eps), b, r) - sdRoundRect(p - float2(0.0, eps), b, r);
     float2 g = float2(dx, dy);
@@ -123,24 +123,31 @@ float2 calcOutwardNormal(float2 p, float2 b, float r) {
 }
 
 half4 main(float2 fragCoord) {
+    float dScale = max(uDensity, 1.0);
     float2 halfSize = max(uSize * 0.5, float2(1.0, 1.0));
-    float clampedR = min(uRadius, min(halfSize.x, halfSize.y));
+    float minHalf = min(halfSize.x, halfSize.y);
+    float clampedR = min(uRadius, minHalf);
     float2 centered = fragCoord - halfSize;
     float sdf = sdRoundRect(centered, halfSize, clampedR);
+    float dIn = max(-sdf, 0.0);
 
-    float bevelDepth = min(min(halfSize.x, halfSize.y) * 0.85, 13.0 * max(uDensity, 1.0));
-    float t = clamp(max(-sdf, 0.0) / max(bevelDepth, 1.0), 0.0, 1.0);
-    float invT = 1.0 - t;
-    float slope = clamp(invT / sqrt(max(1.0 - invT * invT, 0.12)), 0.0, 2.2);
+    // Volumetric continuous curvature + compact C1 sine bevel (5.5dp max, no flat-to-pinch discontinuity)
+    float bevelWidth = min(minHalf * 0.44, 5.5 * dScale);
+    float tBevel = clamp(dIn / max(bevelWidth, 1.0), 0.0, 1.0);
+    float edgeSlope = sin(tBevel * 3.14159265);
+    float innerDepth = clamp(dIn / max(minHalf, 1.0), 0.0, 1.0);
 
     float2 n2d = calcOutwardNormal(centered, halfSize, clampedR);
 
-    // Subtle center lens lift + dome rim inward Snell refraction + Cauchy RGB chromatic dispersion
-    float2 magOffset = -centered * 0.035;
-    float2 refractPx = n2d * (slope * 4.8 * max(uDensity, 1.0));
+    // Subtle interior lens bulge + curved-rim inward Snell bend (IOR ≈ 1.45 -> delta 0.45)
+    float2 magOffset = -centered * (1.0 - innerDepth * innerDepth) * 0.042;
+    float2 refractPx = n2d * (edgeSlope * 6.2 * dScale * 0.45 * 2.1);
     float2 maxCoord = max(uSize - float2(1.0, 1.0), float2(1.0, 1.0));
     float2 baseSample = clamp(fragCoord + magOffset - refractPx, float2(1.0, 1.0), maxCoord);
-    float2 dispPx = n2d * (slope * 0.85 * max(uDensity, 1.0));
+
+    // Delicate Cauchy RGB chromatic dispersion concentrated on the curved edge
+    float dispScale = mix(0.35, 1.0, edgeSlope) * edgeSlope * 1.15 * dScale;
+    float2 dispPx = n2d * dispScale;
 
     half4 cR = content.eval(clamp(baseSample - dispPx, float2(1.0, 1.0), maxCoord));
     half4 cG = content.eval(baseSample);
@@ -151,40 +158,43 @@ half4 main(float2 fragCoord) {
     float3 premulRgb = float3(float(cR.r), float(cG.g), float(cB.b));
     float3 backdropRgb = clamp(premulRgb + uBaseBg * (1.0 - chAlpha), 0.0, 1.0);
 
-    // HyperOS 4 vibrancy saturation lift (1.22x)
+    // Vibrancy boost so refracted particles & colors stay crisp instead of turning grey
     float luma = dot(backdropRgb, float3(0.299, 0.587, 0.114));
-    float3 vibrant = clamp(mix(float3(luma), backdropRgb, 1.22), 0.0, 1.0);
+    float3 vibrant = clamp(mix(float3(luma), backdropRgb, 1.26), 0.0, 1.0);
 
-    // Physical 3D surface normal & dual-direction specular reflection
-    float3 normal3D = normalize(float3(n2d * (slope * 0.95), 1.0));
-    float fresnel = pow(1.0 - clamp(normal3D.z, 0.0, 1.0), 2.4);
-
-    float3 lightTL = normalize(float3(-0.42, -0.80, 0.43));
-    float specTL = pow(max(dot(normal3D, lightTL), 0.0), 8.0);
-
-    float3 lightBR = normalize(float3(0.40, 0.76, 0.51));
-    float specBR = pow(max(dot(normal3D, lightBR), 0.0), 6.0);
-
-    float topCrescent = smoothstep(0.45, 0.0, fragCoord.y / max(uSize.y, 1.0)) * (0.14 - uIsDark * 0.06);
-
-    // Crystal-clear low veil + sculpted cool pearl edge depth in Light mode
-    float3 veilColor = mix(float3(0.975, 0.988, 1.0), float3(0.13, 0.145, 0.185), uIsDark);
-    float veilWeight = mix(0.26, 0.38, uIsDark);
+    // Smoked glass body (Dark) / clear crystal body (Light) — no chalky white haze
+    float3 veilColor = mix(float3(0.985, 0.992, 1.0), float3(0.055, 0.060, 0.072), uIsDark);
+    float veilWeight = mix(0.18, 0.24, uIsDark);
     float3 glassRgb = mix(vibrant, veilColor, veilWeight);
 
-    float3 pearlDepth = float3(0.045, 0.032, 0.012) * pow(invT, 1.6) * (1.0 - clamp(specTL, 0.0, 1.0)) * (1.0 - uIsDark);
-    glassRgb = clamp(glassRgb - pearlDepth, 0.0, 1.0);
+    // Faint curved-rim optical absorption for real lens depth (never turns milky white)
+    float rimShade = edgeSlope * mix(0.032, 0.028, uIsDark);
+    glassRgb = clamp(glassRgb - float3(rimShade * 0.95, rimShade * 0.95, rimShade * 0.72), 0.0, 1.0);
 
-    float glowAdd = fresnel * mix(0.22, 0.18, uIsDark) +
-        specTL * mix(0.42, 0.34, uIsDark) +
-        specBR * mix(0.24, 0.16, uIsDark) +
-        topCrescent +
-        uPressGlow * 0.12;
+    // Razor-tight rim specular confined to outer ~2.6dp (prevents painted white halo)
+    float rimMask = 1.0 - smoothstep(0.0, 2.6 * dScale, dIn);
+    float rimSlope = (1.0 - tBevel) * (1.0 - tBevel);
+    float3 normal3D = normalize(float3(n2d * (rimSlope * 1.25), 1.0));
+    float fresnel = pow(max(1.0 - clamp(normal3D.z, 0.0, 1.0), 0.0001), 2.3) * rimMask;
+
+    float3 lightTL = normalize(float3(-0.45, -0.78, 0.43));
+    float specTL = pow(max(dot(normal3D, lightTL), 0.0001), 20.0) * rimMask;
+
+    float3 lightBR = normalize(float3(0.42, 0.76, 0.49));
+    float specBR = pow(max(dot(normal3D, lightBR), 0.0001), 18.0) * rimMask;
+
+    float topSheen = smoothstep(0.28, 0.0, fragCoord.y / max(uSize.y, 1.0)) * (1.0 - uIsDark) * 0.025;
+
+    float glowAdd = fresnel * mix(0.14, 0.12, uIsDark) +
+        specTL * mix(0.28, 0.16, uIsDark) +
+        specBR * mix(0.12, 0.07, uIsDark) +
+        topSheen +
+        uPressGlow * mix(0.08, 0.07, uIsDark);
     glassRgb = clamp(glassRgb + float3(glowAdd), 0.0, 1.0);
 
-    // Fully opaque over blurred text halo (zero sharp-text ghosting), translucent over empty canvas for particles
-    float contentMask = smoothstep(0.0, 0.07, sampledAlpha);
-    float outAlpha = mix(mix(0.74, 0.64, uIsDark), 1.0, contentMask);
+    // Fully opaque over blurred text halo (zero sharp-text ghosting), deeper smoked translucency over open space
+    float contentMask = smoothstep(0.0, 0.06, sampledAlpha);
+    float outAlpha = mix(mix(0.68, 0.56, uIsDark), 1.0, contentMask);
     outAlpha = clamp(outAlpha + uPressGlow * 0.04, 0.0, 1.0);
 
     return half4(glassRgb * outAlpha, outAlpha);
@@ -264,7 +274,7 @@ fun HyperSoftGlassSurface(
     var pillSize by remember { mutableStateOf(IntSize.Zero) }
 
     val densityScale = density.density
-    val blurPx = with(density) { 7.5.dp.toPx() }
+    val blurPx = with(density) { 5.5.dp.toPx() }
     val cornerRadiusPx = with(density) { cornerRadiusDp.toPx() }
     val ambientRadiusPx = with(density) { (if (isDark) 22.dp else 20.dp).toPx() }
     val ambientOffsetYPx = with(density) { (if (isDark) 6.dp else 5.dp).toPx() }
@@ -372,7 +382,7 @@ fun HyperSoftGlassSurface(
                         }
                     }
             )
-            // On API 31-32 (blur without AGSL shader), add translucent crystal glass veil
+            // On API 31-32 (blur without AGSL shader), add subtle smoked/crystal glass veil
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 Box(
                     modifier = Modifier
@@ -380,25 +390,25 @@ fun HyperSoftGlassSurface(
                         .background(
                             brush = Brush.verticalGradient(
                                 if (isDark) {
-                                    listOf(Color(0x6E252A36), Color(0x5C191D26))
+                                    listOf(Color(0x5A171A21), Color(0x4C111319))
                                 } else {
-                                    listOf(Color(0x8FFFFFFF), Color(0x70F0F5FC))
+                                    listOf(Color(0x70FFFFFF), Color(0x56EEF3FA))
                                 }
                             )
                         )
                 )
             }
         } else {
-            // API 29-30 pure Compose crystal soft-glow glass fallback
+            // API 29-30 pure Compose crystal glass fallback
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .background(
                         brush = Brush.verticalGradient(
                             if (isDark) {
-                                listOf(Color(0xAD252A36), Color(0x94191D26))
+                                listOf(Color(0x9E191C24), Color(0x8812141A))
                             } else {
-                                listOf(Color(0xD8FFFFFF), Color(0xB8F1F6FC))
+                                listOf(Color(0xCCFFFFFF), Color(0xB0EEF3FA))
                             }
                         )
                     )
@@ -414,57 +424,26 @@ fun HyperSoftGlassSurface(
             )
         }
 
-        // Step 3: Sharp inner edge soft-glow & 135-degree directional crystal specular rim
+        // Step 3: Single crisp 0.65dp hairline specular rim (no thick milky inner fog border)
         Canvas(modifier = Modifier.matchParentSize()) {
             val w = size.width
             val h = size.height
             if (w <= 1f || h <= 1f) return@Canvas
 
             val r = min(cornerRadiusPx, min(w, h) * 0.5f)
-
-            // Soft inner edge bloom (2.2dp inset)
-            val innerGlowWidth = 2.2.dp.toPx()
-            val innerInset = innerGlowWidth * 0.5f
-            val innerR = (r - innerInset).coerceAtLeast(0f)
-            val innerBloomColors = if (isDark) {
-                listOf(
-                    Color.White.copy(alpha = 0.24f + pressGlow * 0.08f),
-                    Color.White.copy(alpha = 0.02f),
-                    Color.White.copy(alpha = 0.12f)
-                )
-            } else {
-                listOf(
-                    Color.White.copy(alpha = 0.85f + pressGlow * 0.10f),
-                    Color.White.copy(alpha = 0.10f),
-                    Color.White.copy(alpha = 0.45f)
-                )
-            }
-            drawRoundRect(
-                brush = Brush.linearGradient(
-                    colors = innerBloomColors,
-                    start = Offset.Zero,
-                    end = Offset(w, h)
-                ),
-                topLeft = Offset(innerInset, innerInset),
-                size = Size((w - innerInset * 2f).coerceAtLeast(1f), (h - innerInset * 2f).coerceAtLeast(1f)),
-                cornerRadius = CornerRadius(innerR, innerR),
-                style = Stroke(width = innerGlowWidth)
-            )
-
-            // 1.0dp 135-deg directional luminous crystal rim (no flat gray outer hairline)
-            val rimWidth = 1.0.dp.toPx()
+            val rimWidth = 0.65.dp.toPx()
             val rimHalf = rimWidth * 0.5f
             val rimColors = if (isDark) {
                 listOf(
-                    Color(0x80FFFFFF),
-                    Color(0x18FFFFFF),
-                    Color(0x4CFFFFFF)
+                    Color.White.copy(alpha = 0.26f + pressGlow * 0.10f),
+                    Color.White.copy(alpha = 0.04f),
+                    Color.White.copy(alpha = 0.13f + pressGlow * 0.05f)
                 )
             } else {
                 listOf(
-                    Color(0xFFFFFFFF),
-                    Color(0x45B4C2D8),
-                    Color(0xE8FFFFFF)
+                    Color.White.copy(alpha = 0.80f),
+                    Color(0x289EB0C8),
+                    Color.White.copy(alpha = 0.50f)
                 )
             }
             drawRoundRect(

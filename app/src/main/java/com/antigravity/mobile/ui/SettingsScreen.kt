@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -163,40 +164,40 @@ fun SettingsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
-                        .padding(horizontal = 8.dp),
+                        .height(48.dp)
+                        .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         val backInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = onBack,
                             interactionSource = backInteraction,
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(34.dp)
                                 .applePressScale(backInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = c.textPrimary, modifier = Modifier.size(21.dp))
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = c.textPrimary, modifier = Modifier.size(19.dp))
                         }
-                        Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Normal, color = c.textPrimary)
+                        Text("设置", fontSize = 17.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                         val isRoot = uiState.mode == ExecutionMode.ROOT
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(c.accentContainer)
-                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
                                 text = if (isRoot) "ROOT" else "普通",
-                                fontSize = 11.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = c.onAccentContainer
                             )
                         }
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         val refreshInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = {
@@ -205,10 +206,10 @@ fun SettingsScreen(
                             },
                             interactionSource = refreshInteraction,
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(32.dp)
                                 .applePressScale(refreshInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(18.dp))
                         }
                         val isSaveBusy = settingsState.isSavingAndRestarting ||
                             uiState.connectionState == ConnectionState.CONNECTING
@@ -219,28 +220,28 @@ fun SettingsScreen(
                                 .appleSpringPress(pressedScale = 0.92f, enabled = !isSaveBusy) {
                                     onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
                                 }
-                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             if (isSaveBusy) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 1.8.dp,
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.6.dp,
                                     color = c.onAccent
                                 )
-                                Text("重启中", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                                Text("重启中", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
                             } else {
-                                Text("保存", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                                Text("保存", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
                             }
                         }
                     }
                 }
 
-                // Material 3 Tonal FilterChips tab bar
+                // Compact FilterChip tab bar
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     itemsIndexed(tabs) { idx, title ->
                         val active = selectedTab == idx
@@ -256,14 +257,14 @@ fun SettingsScreen(
                         )
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(chipBg)
                                 .appleSpringPress(pressedScale = 0.92f) { selectedTab = idx }
-                                .padding(horizontal = 14.dp, vertical = 7.dp)
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
                             Text(
                                 text = title,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 color = chipText
                             )
@@ -440,10 +441,10 @@ private fun GroupHeader(title: String) {
     val c = agyColors()
     Text(
         text = title,
-        fontSize = 13.sp,
+        fontSize = 11.5.sp,
         fontWeight = FontWeight.Medium,
         color = c.accent,
-        modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
+        modifier = Modifier.padding(start = 4.dp, bottom = 5.dp)
     )
 }
 
@@ -453,7 +454,7 @@ private fun GroupedCard(content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(c.surfaceElevated),
         content = content
     )
@@ -472,33 +473,79 @@ private fun SettingValueRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 13.dp),
+            .padding(horizontal = 12.dp, vertical = 9.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
             Text(
                 text = title,
-                fontSize = 14.5.sp,
+                fontSize = 13.5.sp,
                 color = if (danger) c.red else c.textPrimary
             )
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, fontSize = 12.sp, color = c.textMuted)
+                Text(subtitle, fontSize = 11.sp, lineHeight = 14.5.sp, color = c.textMuted)
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             if (valueText.isNotBlank()) {
                 Text(
                     text = valueText,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     color = c.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.widthIn(max = 130.dp)
                 )
             }
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(16.dp))
         }
+    }
+}
+
+@Composable
+private fun CompactSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val c = agyColors()
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) c.accent else c.surfaceSubtle,
+        animationSpec = tween(160),
+        label = "compactSwitchTrack"
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) c.onAccent else c.textMuted,
+        animationSpec = tween(160),
+        label = "compactSwitchThumb"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (checked) c.accent else c.borderStrong,
+        animationSpec = tween(160),
+        label = "compactSwitchBorder"
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 20.dp else 3.dp,
+        animationSpec = AgyMotion.AppleSegmentSpring,
+        label = "compactSwitchThumbOffset"
+    )
+    Box(
+        modifier = Modifier
+            .width(38.dp)
+            .height(21.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(trackColor)
+            .border(0.75.dp, borderColor, RoundedCornerShape(999.dp))
+            .clickable { onCheckedChange(!checked) },
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(15.dp)
+                .clip(CircleShape)
+                .background(thumbColor)
+        )
     }
 }
 
@@ -514,23 +561,23 @@ private fun SettingToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, fontSize = 14.5.sp, color = c.textPrimary)
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, fontSize = 13.5.sp, color = c.textPrimary)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, fontSize = 12.sp, color = c.textMuted)
+                Text(subtitle, fontSize = 11.sp, lineHeight = 14.5.sp, color = c.textMuted)
             }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, colors = agySwitchColors())
+        CompactSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
 @Composable
 private fun Hairline() {
-    HorizontalDivider(thickness = 0.6.dp, color = agyColors().border, modifier = Modifier.padding(horizontal = 16.dp))
+    HorizontalDivider(thickness = 0.5.dp, color = agyColors().border.copy(alpha = 0.6f), modifier = Modifier.padding(horizontal = 12.dp))
 }
 
 @Composable
@@ -700,8 +747,8 @@ private fun GeneralTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
             GroupHeader("模型与接口")
@@ -1967,8 +2014,8 @@ private fun PermissionsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
             Row(
@@ -2965,8 +3012,8 @@ private fun SkillsAndRulesTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
             GroupHeader("指令、钩子与角色")
@@ -3201,8 +3248,8 @@ private fun AccountAndLogsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
             Row(
