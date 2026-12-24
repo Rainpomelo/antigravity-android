@@ -3215,6 +3215,8 @@ fun CliUpdateSheet(
     appUpdate: AppUpdateState,
     state: CliUpdateState,
     onCheckAppUpdate: () -> Unit,
+    onDownloadAppUpdate: () -> Unit,
+    onInstallAppUpdate: () -> Unit,
     onCheckUpdate: () -> Unit,
     onStartUpdate: (forceReinstall: Boolean) -> Unit,
     onResetToBundled: () -> Unit,
@@ -3379,12 +3381,24 @@ fun CliUpdateSheet(
                             )
                         }
 
+                        if (appUpdate.isDownloading) {
+                            LinearProgressIndicator(
+                                progress = { appUpdate.downloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = c.accent,
+                                trackColor = c.surfaceSubtle
+                            )
+                        }
+
                         if (appUpdate.statusMessage.isNotBlank()) {
                             AnimatedEllipsisText(
                                 text = appUpdate.statusMessage,
                                 fontSize = 12.sp,
                                 color = if (appUpdate.hasUpdate) c.accent else c.textSecondary,
-                                animate = appUpdate.isChecking
+                                animate = appUpdate.isChecking || appUpdate.isDownloading
                             )
                         }
                         if (!appUpdate.errorMessage.isNullOrBlank()) {
@@ -3559,50 +3573,90 @@ fun CliUpdateSheet(
                             }
                         }
 
-                        val downloadUrl = appUpdate.latestApkUrl?.takeIf { it.isNotBlank() }
-                            ?: appUpdate.latestHtmlUrl.takeIf { it.isNotBlank() }
-                        if (appUpdate.hasUpdate && appUpdate.latestVersion != null && downloadUrl != null) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(c.accent)
-                                    .clickable {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl))
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
-                                    }
-                                    .padding(vertical = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "下载新版本 v${appUpdate.latestVersion}",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = c.onAccent
-                                )
+                        val hasApkReady = appUpdate.downloadedApkPath?.let { path ->
+                            java.io.File(path).isFile &&
+                                (appUpdate.latestVersion == null || path.contains("v${appUpdate.latestVersion}.apk"))
+                        } == true
+                        val sizeLabel = if (appUpdate.latestApkSizeBytes > 0L) {
+                            " (${String.format(java.util.Locale.US, "%.1f", appUpdate.latestApkSizeBytes / (1024.0 * 1024.0))} MB)"
+                        } else ""
+                        when {
+                            appUpdate.isDownloading -> {
+                                val pct = (appUpdate.downloadProgress * 100f).toInt().coerceIn(1, 100)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alpha(0.65f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent)
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    AnimatedEllipsisText(
+                                        text = "正在下载 $pct%",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.onAccent,
+                                        animate = true
+                                    )
+                                }
                             }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(if (!appUpdate.isChecking) 1f else 0.5f)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(c.accent)
-                                    .clickable(enabled = !appUpdate.isChecking, onClick = onCheckAppUpdate)
-                                    .padding(vertical = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                AnimatedEllipsisText(
-                                    text = if (appUpdate.isChecking) "正在检查..." else "检查更新",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = c.onAccent,
-                                    animate = appUpdate.isChecking
-                                )
+                            appUpdate.hasUpdate && appUpdate.latestVersion != null && hasApkReady -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent)
+                                        .clickable(onClick = onInstallAppUpdate)
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "安装新版本 v${appUpdate.latestVersion}",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.onAccent
+                                    )
+                                }
+                            }
+                            appUpdate.hasUpdate && appUpdate.latestVersion != null &&
+                                (!appUpdate.latestApkUrl.isNullOrBlank() || appUpdate.latestHtmlUrl.isNotBlank()) -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent)
+                                        .clickable(onClick = onDownloadAppUpdate)
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "下载并安装 v${appUpdate.latestVersion}$sizeLabel",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.onAccent
+                                    )
+                                }
+                            }
+                            else -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alpha(if (!appUpdate.isChecking) 1f else 0.5f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent)
+                                        .clickable(enabled = !appUpdate.isChecking, onClick = onCheckAppUpdate)
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    AnimatedEllipsisText(
+                                        text = if (appUpdate.isChecking) "正在检查..." else "检查更新",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.onAccent,
+                                        animate = appUpdate.isChecking
+                                    )
+                                }
                             }
                         }
 

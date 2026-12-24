@@ -800,8 +800,75 @@ class AgyCliManager(private val context: Context) {
         val images: List<ByteArray>,
         val videos: List<VideoAttachmentPreview> = emptyList(),
         val audios: List<AudioAttachmentPreview> = emptyList(),
-        val durationMs: Long = 0L
+        val durationMs: Long = 0L,
+        val firstReplyKind: String = "",
+        val firstReplyAnchor: String = "",
+        val firstToolHint: String = ""
     )
+
+    private fun unwrapJsonQuoted(raw: String): String {
+        val s = raw.trim()
+        if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return runCatching { org.json.JSONArray("[$s]").optString(0, s) }
+                .getOrDefault(s.substring(1, s.length - 1))
+        }
+        return s
+    }
+
+    private fun extractToolCallAnchor(toolCalls: org.json.JSONArray): Pair<String, String> {
+        val tc = toolCalls.optJSONObject(0) ?: return "" to ""
+        val rawName = tc.optString("name", "").trim()
+        val argsObj = tc.optJSONObject("args")
+        val targetName = if (rawName == "call_mcp_tool" && argsObj != null) {
+            unwrapJsonQuoted(argsObj.optString("ToolName", "")).trim().ifBlank { rawName }
+        } else {
+            rawName
+        }
+        val rawArgsStr = when {
+            rawName == "call_mcp_tool" && argsObj != null -> {
+                val inner = unwrapJsonQuoted(argsObj.optString("Arguments", ""))
+                inner.ifBlank { argsObj.toString() }
+            }
+            argsObj != null -> argsObj.toString()
+            else -> ""
+        }
+        val innerJson = runCatching { JSONObject(rawArgsStr) }.getOrNull()
+        val preferredKeys = listOf("detail", "toolSummary", "status", "query", "CommandLine", "command", "Path", "path", "url", "text", "app")
+        var hint = ""
+        if (innerJson != null) {
+            for (k in preferredKeys) {
+                val rawVal = unwrapJsonQuoted(innerJson.optString(k, "")).trim()
+                if (rawVal.length < 2) continue
+                // For shell commands, pick the most distinctive token (e.g. CJK description or filename) instead of generic "phone-ctl"
+                hint = if (k == "CommandLine" || k == "command") {
+                    Regex("""[\u4e00-\u9fff]{3,16}""")
+                        .find(rawVal)?.value
+                        ?: Regex("""[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp|mp4|wav|json|txt|xml|apk)""")
+                            .find(rawVal)?.value
+                        ?: rawVal.replace(Regex("""["'\\]"""), " ")
+                            .replace(Regex("""\s+"""), " ")
+                            .trim()
+                            .take(28)
+                } else {
+                    rawVal.replace(Regex("""["'\\]"""), "").trim().take(24)
+                }
+                if (hint.length >= 2) break
+            }
+        }
+        if (hint.isEmpty() && rawArgsStr.isNotBlank()) {
+            hint = Regex("""[\u4e00-\u9fffA-Za-z0-9_./:-]{3,24}""")
+                .findAll(rawArgsStr)
+                .map { it.value }
+                .firstOrNull {
+                    it.lowercase() !in setOf(
+                        "arguments", "servername", "toolname", "phone", "call_mcp_tool",
+                        "detail", "status", "progress", "query", "command", "commandline",
+                        "waitmsbeforeasync", "toolsummary", "path", "true", "false"
+                    )
+                }.orEmpty()
+        }
+        return targetName to hint
+    }
 
     private fun readWavDurationMs(file: File): Long {
         if (!file.isFile || !file.canRead() || file.length() <= 44L) return 0L
@@ -938,6 +1005,7 @@ class AgyCliManager(private val context: Context) {
         var curTurnStartMs = 0L
         var curTurnEndMs = 0L
         var curTurnHadReply = false
+        var curTurnAnchorSet = false
         val completedAtRegex = Regex("""Completed At:\s*(\S+)""")
 
         fun finalizeCurrentTurn() {
@@ -949,7 +1017,10 @@ class AgyCliManager(private val context: Context) {
                     images = last.images,
                     videos = last.videos,
                     audios = last.audios,
-                    durationMs = dur
+                    durationMs = dur,
+                    firstReplyKind = last.firstReplyKind,
+                    firstReplyAnchor = last.firstReplyAnchor,
+                    firstToolHint = last.firstToolHint
                 )
             }
         }
@@ -966,6 +1037,34 @@ class AgyCliManager(private val context: Context) {
                 if (curTurnStartMs > 0L) {
                     curTurnHadReply = true
                     if (entryMs > curTurnEndMs) curTurnEndMs = entryMs
+                    if (!curTurnAnchorSet && turns.isNotEmpty()) {
+                        val thinking = obj.optString("thinking", "").trim()
+                        val toolCalls = obj.optJSONArray("tool_calls")
+                        val replyContent = obj.optString("content", "").trim()
+                        val (rKind, rAnchor, rHint) = when {
+                            thinking.isNotEmpty() -> Triple("thought", thinking.take(28), "")
+                            toolCalls != null && toolCalls.length() > 0 -> {
+                                val (tName, tHint) = extractToolCallAnchor(toolCalls)
+                                Triple("tool", tName, tHint)
+                            }
+                            replyContent.isNotEmpty() -> Triple("text", replyContent.take(28), "")
+                            else -> Triple("", "", "")
+                        }
+                        if (rKind.isNotEmpty()) {
+                            val last = turns[turns.lastIndex]
+                            turns[turns.lastIndex] = SessionTurnMedia(
+                                userText = last.userText,
+                                images = last.images,
+                                videos = last.videos,
+                                audios = last.audios,
+                                durationMs = last.durationMs,
+                                firstReplyKind = rKind,
+                                firstReplyAnchor = rAnchor,
+                                firstToolHint = rHint
+                            )
+                            curTurnAnchorSet = true
+                        }
+                    }
                 }
                 return@forEach
             }
@@ -987,6 +1086,7 @@ class AgyCliManager(private val context: Context) {
             curTurnStartMs = entryMs
             curTurnEndMs = entryMs
             curTurnHadReply = false
+            curTurnAnchorSet = false
 
             val content = obj.optString("content", "")
             val reqStart = content.indexOf("<USER_REQUEST>")

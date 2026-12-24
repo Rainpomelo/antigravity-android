@@ -1441,6 +1441,251 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun findTextAnchor(text: String, anchor: String, minStart: Int): Int {
+        val clean = anchor.trim()
+        if (clean.isEmpty() || minStart >= text.length) return -1
+        for (len in listOf(clean.length, 16, 8).distinct()) {
+            if (clean.length < len && len != clean.length) continue
+            val needle = clean.take(len)
+            if (needle.length < 3 && clean.length >= 3) continue
+            val idx = text.indexOf(needle, startIndex = minStart.coerceAtLeast(0))
+            if (idx >= 0) return idx
+        }
+        return -1
+    }
+
+    private fun recoverMissingAudioTurns(
+        mappedMessages: List<ChatMessage>,
+        turnMedia: List<AgyCliManager.SessionTurnMedia>,
+        savedDurs: List<Long>
+    ): List<ChatMessage> {
+        val msgs = mappedMessages.toMutableList()
+        var searchMsgIdx = 0
+        var searchBlockIdx = 0
+        var searchCharIdx = 0
+        val matchedUserIds = mutableSetOf<String>()
+
+        for (turn in turnMedia) {
+            if (turn.audios.isEmpty()) {
+                // Advance cursor past an existing user message belonging to this non-audio turn
+                val uIdx = msgs.indices.firstOrNull { idx ->
+                    idx >= searchMsgIdx &&
+                        msgs[idx] is ChatMessage.UserMessage &&
+                        msgs[idx].id !in matchedUserIds &&
+                        (turn.userText.isBlank() || (msgs[idx] as ChatMessage.UserMessage).text.trim() == turn.userText)
+                }
+                if (uIdx != null) {
+                    matchedUserIds += msgs[uIdx].id
+                    searchMsgIdx = uIdx + 1
+                    searchBlockIdx = 0
+                    searchCharIdx = 0
+                }
+                continue
+            }
+
+            // Skip if this exact audio turn is already attached to a UserMessage
+            val targetPath = turn.audios.firstOrNull()?.localPath.orEmpty()
+            val alreadyIdx = msgs.indices.firstOrNull { idx ->
+                val m = msgs[idx]
+                m is ChatMessage.UserMessage &&
+                    m.id !in matchedUserIds &&
+                    targetPath.isNotEmpty() &&
+                    m.audioPreviews.any { it.localPath == targetPath }
+            }
+            if (alreadyIdx != null) {
+                matchedUserIds += msgs[alreadyIdx].id
+                searchMsgIdx = alreadyIdx + 1
+                searchBlockIdx = 0
+                searchCharIdx = 0
+                continue
+            }
+
+            // Locate split point inside AssistantMessage blocks using first reply anchor
+            var splitMsgIdx = -1
+            var splitBlockIdx = -1
+            var splitCharOffset = 0
+            val kind = turn.firstReplyKind
+            val anchor = turn.firstReplyAnchor
+            val hint = turn.firstToolHint
+
+            if (kind == "text" && anchor.isNotBlank()) {
+                outer@ for (mi in searchMsgIdx until msgs.size) {
+                    val m = msgs[mi] as? ChatMessage.AssistantMessage ?: continue
+                    val startBi = if (mi == searchMsgIdx) searchBlockIdx else 0
+                    for (bi in startBi until m.blocks.size) {
+                        val b = m.blocks[bi]
+                        if (b is AssistantBlock.TextBlock) {
+                            val startCi = if (mi == searchMsgIdx && bi == searchBlockIdx) searchCharIdx else 0
+                            val found = findTextAnchor(b.text, anchor, startCi)
+                            if (found >= 0) {
+                                splitMsgIdx = mi
+                                splitBlockIdx = bi
+                                splitCharOffset = found
+                                break@outer
+                            }
+                        }
+                    }
+                }
+            } else if (kind == "thought" && anchor.isNotBlank()) {
+                outer@ for (mi in searchMsgIdx until msgs.size) {
+                    val m = msgs[mi] as? ChatMessage.AssistantMessage ?: continue
+                    val startBi = if (mi == searchMsgIdx) searchBlockIdx else 0
+                    for (bi in startBi until m.blocks.size) {
+                        val b = m.blocks[bi]
+                        if (b is AssistantBlock.ThoughtBlock && findTextAnchor(b.text, anchor, 0) >= 0) {
+                            splitMsgIdx = mi
+                            splitBlockIdx = bi
+                            splitCharOffset = 0
+                            break@outer
+                        }
+                    }
+                }
+            } else if (kind == "tool" && (anchor.isNotBlank() || hint.isNotBlank())) {
+                fun normHay(b: AssistantBlock.ToolCallBlock): String =
+                    "${b.title}\n${b.input}\n${b.output}"
+                        .replace("\\\"", "\"")
+                        .replace(Regex("""["'\\]"""), " ")
+                        .replace(Regex("""\s+"""), " ")
+                val normHint = hint.replace(Regex("""["'\\]"""), " ").replace(Regex("""\s+"""), " ").trim()
+                val isGenericBuiltin = anchor in setOf("run_command", "read_file", "search_web", "edit_file", "write_file", "update_steps", "call_mcp_tool")
+
+                // Pass 1: match tool hint (works for double-escaped run_command whose ACP title omits "run_command")
+                if (normHint.isNotBlank()) {
+                    outer@ for (mi in searchMsgIdx until msgs.size) {
+                        val m = msgs[mi] as? ChatMessage.AssistantMessage ?: continue
+                        val startBi = if (mi == searchMsgIdx) searchBlockIdx else 0
+                        for (bi in startBi until m.blocks.size) {
+                            val b = m.blocks[bi]
+                            if (b is AssistantBlock.ToolCallBlock) {
+                                val hay = normHay(b)
+                                val nameOk = isGenericBuiltin || anchor.isBlank() || hay.contains(anchor, ignoreCase = true)
+                                if (nameOk && hay.contains(normHint, ignoreCase = true)) {
+                                    splitMsgIdx = mi
+                                    splitBlockIdx = bi
+                                    splitCharOffset = 0
+                                    break@outer
+                                }
+                            }
+                        }
+                    }
+                }
+                // Pass 2: retry hint alone even if tool name format differed in ACP title
+                if (splitMsgIdx < 0 && normHint.length >= 4) {
+                    outer@ for (mi in searchMsgIdx until msgs.size) {
+                        val m = msgs[mi] as? ChatMessage.AssistantMessage ?: continue
+                        val startBi = if (mi == searchMsgIdx) searchBlockIdx else 0
+                        for (bi in startBi until m.blocks.size) {
+                            val b = m.blocks[bi]
+                            if (b is AssistantBlock.ToolCallBlock && normHay(b).contains(normHint, ignoreCase = true)) {
+                                splitMsgIdx = mi
+                                splitBlockIdx = bi
+                                splitCharOffset = 0
+                                break@outer
+                            }
+                        }
+                    }
+                }
+                // Pass 3: fallback to non-generic tool name (e.g. MCP tool names like phone_island / phone_act)
+                if (splitMsgIdx < 0 && anchor.isNotBlank() && !isGenericBuiltin) {
+                    outer@ for (mi in searchMsgIdx until msgs.size) {
+                        val m = msgs[mi] as? ChatMessage.AssistantMessage ?: continue
+                        val startBi = if (mi == searchMsgIdx) searchBlockIdx else 0
+                        for (bi in startBi until m.blocks.size) {
+                            val b = m.blocks[bi]
+                            if (b is AssistantBlock.ToolCallBlock && normHay(b).contains(anchor, ignoreCase = true)) {
+                                splitMsgIdx = mi
+                                splitBlockIdx = bi
+                                splitCharOffset = 0
+                                break@outer
+                            }
+                        }
+                    }
+                }
+            }
+
+            val restoredUser = ChatMessage.UserMessage(
+                id = UUID.randomUUID().toString(),
+                text = "",
+                audioPreviews = turn.audios
+            )
+            matchedUserIds += restoredUser.id
+
+            if (splitMsgIdx >= 0) {
+                val target = msgs[splitMsgIdx] as ChatMessage.AssistantMessage
+                val targetBlock = target.blocks[splitBlockIdx]
+                val leftBlocks = mutableListOf<AssistantBlock>()
+                val rightBlocks = mutableListOf<AssistantBlock>()
+                leftBlocks.addAll(target.blocks.subList(0, splitBlockIdx))
+                if (targetBlock is AssistantBlock.TextBlock && splitCharOffset > 0) {
+                    val before = targetBlock.text.substring(0, splitCharOffset).trimEnd()
+                    val after = targetBlock.text.substring(splitCharOffset).trimStart()
+                    if (before.isNotEmpty()) leftBlocks.add(targetBlock.copy(text = before))
+                    if (after.isNotEmpty()) rightBlocks.add(targetBlock.copy(text = after))
+                    rightBlocks.addAll(target.blocks.subList(splitBlockIdx + 1, target.blocks.size))
+                } else {
+                    rightBlocks.addAll(target.blocks.subList(splitBlockIdx, target.blocks.size))
+                }
+
+                if (leftBlocks.isEmpty()) {
+                    val prev = msgs.getOrNull(splitMsgIdx - 1)
+                    if (prev is ChatMessage.UserMessage && prev.text.isBlank() && prev.audioPreviews.isEmpty()) {
+                        msgs[splitMsgIdx - 1] = prev.copy(audioPreviews = turn.audios)
+                        matchedUserIds += prev.id
+                        searchMsgIdx = splitMsgIdx
+                    } else {
+                        msgs.add(splitMsgIdx, restoredUser)
+                        searchMsgIdx = splitMsgIdx + 1
+                    }
+                    searchBlockIdx = if (rightBlocks.firstOrNull() is AssistantBlock.TextBlock) 0 else 1
+                    searchCharIdx = if (rightBlocks.firstOrNull() is AssistantBlock.TextBlock) 1 else 0
+                } else {
+                    val leftAsst = target.copy(id = UUID.randomUUID().toString(), blocks = leftBlocks, durationMs = 0L)
+                    val rightAsst = target.copy(id = UUID.randomUUID().toString(), blocks = rightBlocks, durationMs = 0L)
+                    msgs[splitMsgIdx] = leftAsst
+                    msgs.add(splitMsgIdx + 1, restoredUser)
+                    msgs.add(splitMsgIdx + 2, rightAsst)
+                    searchMsgIdx = splitMsgIdx + 2
+                    searchBlockIdx = if (rightBlocks.firstOrNull() is AssistantBlock.TextBlock) 0 else 1
+                    searchCharIdx = if (rightBlocks.firstOrNull() is AssistantBlock.TextBlock) 1 else 0
+                }
+            } else {
+                // Fallback without poisoning searchMsgIdx so subsequent anchored turns still split cleanly
+                val orphanAsstIdx = msgs.indices.firstOrNull { idx ->
+                    idx >= searchMsgIdx &&
+                        msgs[idx] is ChatMessage.AssistantMessage &&
+                        msgs.getOrNull(idx - 1) !is ChatMessage.UserMessage
+                }
+                if (orphanAsstIdx != null) {
+                    msgs.add(orphanAsstIdx, restoredUser)
+                    searchMsgIdx = orphanAsstIdx + 1
+                    searchBlockIdx = 0
+                    searchCharIdx = 0
+                } else {
+                    msgs.add(restoredUser)
+                }
+            }
+        }
+
+        // Re-align per-turn durations across the recovered message sequence
+        var lastUserIdx = -1
+        var aOrdinal = 0
+        return msgs.map { msg ->
+            when (msg) {
+                is ChatMessage.UserMessage -> {
+                    lastUserIdx++
+                    msg
+                }
+                is ChatMessage.AssistantMessage -> {
+                    val ord = aOrdinal++
+                    val dur = savedDurs.getOrNull(ord)?.takeIf { it > 0L }
+                        ?: turnMedia.getOrNull(lastUserIdx)?.durationMs?.takeIf { it > 0L }
+                        ?: msg.durationMs
+                    if (dur > 0L && dur != msg.durationMs) msg.copy(durationMs = dur) else msg
+                }
+            }
+        }
+    }
+
     fun openSession(session: SessionSummary) {
         if (session.sessionId == _uiState.value.currentSessionId && !_uiState.value.isLoadingSession) {
             return
@@ -1552,48 +1797,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             replayed
                         }
-                        // Recover pure-audio user turns that agy acp omitted completely during replay
+                        // Recover pure-audio user turns that agy acp omitted (and split merged assistant replies)
                         val nextMessages = if (turnMedia.any { it.audios.isNotEmpty() }) {
                             val userCount = mappedMessages.count { it is ChatMessage.UserMessage }
-                            val assistantCount = mappedMessages.count { it is ChatMessage.AssistantMessage }
-                            if (userCount < turnMedia.size && assistantCount == turnMedia.size) {
-                                val out = mutableListOf<ChatMessage>()
-                                var curTurn = 0
-                                mappedMessages.forEach { msg ->
-                                    if (msg is ChatMessage.AssistantMessage) {
-                                        val prevIsUser = out.lastOrNull() is ChatMessage.UserMessage
-                                        val turnAudios = turnMedia.getOrNull(curTurn)?.audios.orEmpty()
-                                        if (!prevIsUser && turnAudios.isNotEmpty()) {
-                                            out += ChatMessage.UserMessage(
-                                                id = UUID.randomUUID().toString(),
-                                                text = "",
-                                                audioPreviews = turnAudios
-                                            )
-                                        }
-                                        curTurn++
-                                    }
-                                    out += msg
-                                }
-                                // Re-apply fallback transcript duration for any assistant whose preceding user turn was just restored
-                                var lastRestoredUserIdx = -1
-                                var aOrdinal = 0
-                                out.map { msg ->
-                                    when (msg) {
-                                        is ChatMessage.UserMessage -> {
-                                            lastRestoredUserIdx++
-                                            msg
-                                        }
-                                        is ChatMessage.AssistantMessage -> {
-                                            val ord = aOrdinal++
-                                            if (msg.durationMs <= 0L) {
-                                                val dur = savedDurs.getOrNull(ord)?.takeIf { it > 0L }
-                                                    ?: turnMedia.getOrNull(lastRestoredUserIdx)?.durationMs?.takeIf { it > 0L }
-                                                    ?: 0L
-                                                if (dur > 0L) msg.copy(durationMs = dur) else msg
-                                            } else msg
-                                        }
-                                    }
-                                }
+                            if (userCount < turnMedia.size) {
+                                recoverMissingAudioTurns(mappedMessages, turnMedia, savedDurs)
                             } else {
                                 mappedMessages
                             }
@@ -2863,7 +3071,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkAppUpdate(silent: Boolean = false) {
-        if (_uiState.value.appUpdate.isChecking) return
+        if (_uiState.value.appUpdate.isChecking || _uiState.value.appUpdate.isDownloading) return
         viewModelScope.launch {
             if (!silent) {
                 _uiState.update {
@@ -2882,22 +3090,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val curVer = BuildConfig.VERSION_NAME
                 val latest = releases.firstOrNull()
                 val newer = latest != null && AgyBinaryResolver.compareSemVer(latest.version, curVer) > 0
-                _uiState.update {
-                    it.copy(
-                        appUpdate = it.appUpdate.copy(
+                _uiState.update { st ->
+                    val keepDownloaded = st.appUpdate.downloadedApkPath?.takeIf { path ->
+                        latest != null &&
+                            path.contains("v${latest.version}.apk") &&
+                            java.io.File(path).isFile
+                    }
+                    st.copy(
+                        appUpdate = st.appUpdate.copy(
                             currentVersion = curVer,
                             latestVersion = latest?.version ?: curVer,
                             hasUpdate = newer,
                             latestHtmlUrl = latest?.htmlUrl.orEmpty(),
                             latestApkUrl = latest?.apkUrl,
+                            latestApkSha256 = latest?.apkSha256,
+                            latestApkSizeBytes = latest?.apkSizeBytes ?: 0L,
+                            downloadedApkPath = keepDownloaded,
                             isChecking = false,
                             isLoadingReleases = false,
                             releases = releases,
                             errorMessage = null,
                             statusMessage = when {
-                                newer && latest != null -> "发现新版本 v${latest.version}"
+                                newer -> "发现新版本 v${latest.version}"
                                 !silent -> "当前已是最新版本 v$curVer"
-                                else -> it.appUpdate.statusMessage
+                                else -> st.appUpdate.statusMessage
                             }
                         )
                     )
@@ -2913,6 +3129,119 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
+            }
+        }
+    }
+
+    fun downloadAndInstallAppUpdate() {
+        val st = _uiState.value.appUpdate
+        if (st.isDownloading) return
+        val apkUrl = st.latestApkUrl?.takeIf { it.isNotBlank() } ?: run {
+            val fallback = st.latestHtmlUrl.takeIf { it.isNotBlank() } ?: return
+            runCatching {
+                getApplication<Application>().startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(fallback))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            return
+        }
+        val targetVer = st.latestVersion?.takeIf { it.isNotBlank() } ?: return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        isDownloading = true,
+                        downloadProgress = 0.02f,
+                        errorMessage = null,
+                        statusMessage = "正在准备下载 v$targetVer..."
+                    )
+                )
+            }
+            val res = updater.downloadAppApk(
+                url = apkUrl,
+                version = targetVer,
+                expectedSha256 = st.latestApkSha256,
+                proxyUrl = _uiState.value.proxyUrl
+            ) { frac, stage ->
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            downloadProgress = frac,
+                            statusMessage = stage
+                        )
+                    )
+                }
+            }
+            res.onSuccess { file ->
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = file.absolutePath,
+                            errorMessage = null,
+                            statusMessage = "下载并校验完成"
+                        )
+                    )
+                }
+                installDownloadedAppUpdate()
+            }.onFailure { e ->
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isDownloading = false,
+                            downloadProgress = 0f,
+                            errorMessage = "下载失败: ${e.message}",
+                            statusMessage = ""
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun installDownloadedAppUpdate() {
+        val app = getApplication<Application>()
+        val path = _uiState.value.appUpdate.downloadedApkPath
+        val file = path?.let { java.io.File(it) }
+        if (file == null || !file.isFile) {
+            downloadAndInstallAppUpdate()
+            return
+        }
+        val canInstall = runCatching { app.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+        if (!canInstall) {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        statusMessage = "请先允许「安装未知应用」，返回后再点安装",
+                        errorMessage = null
+                    )
+                )
+            }
+            DevicePermissionHelper.openPermissionSettings(
+                context = app,
+                id = DevicePermissionHelper.ID_INSTALL_PACKAGES,
+                currentlyGranted = false
+            )
+            return
+        }
+        updater.installDownloadedApk(file).onSuccess {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        statusMessage = "已拉起系统安装器",
+                        errorMessage = null
+                    )
+                )
+            }
+        }.onFailure { e ->
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        errorMessage = "拉起安装器失败: ${e.message}"
+                    )
+                )
             }
         }
     }

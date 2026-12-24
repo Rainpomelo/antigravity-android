@@ -1,6 +1,8 @@
 package com.antigravity.mobile.core
 
 import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
 import com.antigravity.mobile.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -37,7 +39,9 @@ data class AppReleaseSection(
     val publishedDate: String,
     val items: List<String>,
     val htmlUrl: String,
-    val apkUrl: String? = null
+    val apkUrl: String? = null,
+    val apkSha256: String? = null,
+    val apkSizeBytes: Long = 0L
 )
 
 data class AppUpdateState(
@@ -46,7 +50,12 @@ data class AppUpdateState(
     val hasUpdate: Boolean = false,
     val latestHtmlUrl: String = "",
     val latestApkUrl: String? = null,
+    val latestApkSha256: String? = null,
+    val latestApkSizeBytes: Long = 0L,
     val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val downloadedApkPath: String? = null,
     val statusMessage: String = "",
     val errorMessage: String? = null,
     val releases: List<AppReleaseSection> = emptyList(),
@@ -467,6 +476,8 @@ class AgyUpdater(private val context: Context) {
                     val notes = obj.optString("body", "")
                     val assets = obj.optJSONArray("assets")
                     var apkUrl: String? = null
+                    var apkSha256: String? = null
+                    var apkSizeBytes = 0L
                     if (assets != null) {
                         for (j in 0 until assets.length()) {
                             val asset = assets.optJSONObject(j) ?: continue
@@ -474,6 +485,12 @@ class AgyUpdater(private val context: Context) {
                             val dl = asset.optString("browser_download_url", "").trim()
                             if (name.endsWith(".apk") && dl.isNotEmpty()) {
                                 apkUrl = dl
+                                apkSizeBytes = asset.optLong("size", 0L).coerceAtLeast(0L)
+                                val rawDigest = asset.optString("digest", "").trim()
+                                apkSha256 = rawDigest
+                                    .removePrefix("sha256:")
+                                    .trim()
+                                    .takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
                                 break
                             }
                         }
@@ -484,7 +501,9 @@ class AgyUpdater(private val context: Context) {
                         publishedDate = publishedDate,
                         items = parseAppReleaseItems(notes),
                         htmlUrl = htmlUrl,
-                        apkUrl = apkUrl
+                        apkUrl = apkUrl,
+                        apkSha256 = apkSha256,
+                        apkSizeBytes = apkSizeBytes
                     )
                 }
                 list.sortedWith { a, b -> AgyBinaryResolver.compareSemVer(b.version, a.version) }
@@ -492,6 +511,111 @@ class AgyUpdater(private val context: Context) {
                 conn.disconnect()
             }
         }
+    }
+
+    suspend fun downloadAppApk(
+        url: String,
+        version: String,
+        expectedSha256: String?,
+        proxyUrl: String,
+        onProgress: (fraction: Float, stageText: String) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val updateDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        // Clean stale APKs from previous update checks
+        updateDir.listFiles()?.forEach { f ->
+            if (f.name.endsWith(".apk") || f.name.endsWith(".part")) {
+                runCatching { f.delete() }
+            }
+        }
+        val safeVer = version.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val partFile = File(updateDir, "antigravity-v$safeVer.apk.part")
+        val finalFile = File(updateDir, "antigravity-v$safeVer.apk")
+
+        try {
+            onProgress(0.02f, "正在连接下载源...")
+            val conn = openConnection(url, proxyUrl).apply {
+                connectTimeout = 20_000
+                readTimeout = 120_000
+                setRequestProperty("Accept", "application/octet-stream")
+                setRequestProperty("User-Agent", "AntigravityMobile/${BuildConfig.VERSION_NAME}")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("下载失败 (HTTP $code)")
+                }
+                val totalBytes = conn.contentLengthLong
+                var downloaded = 0L
+                var lastReportMs = 0L
+                val buf = ByteArray(64 * 1024)
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
+                    FileOutputStream(partFile).use { out ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 200L) {
+                                lastReportMs = now
+                                val mbDone = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
+                                if (totalBytes > 0L) {
+                                    val mbTotal = String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))
+                                    val frac = (downloaded.toFloat() / totalBytes.toFloat() * 0.94f).coerceIn(0.02f, 0.94f)
+                                    onProgress(frac, "正在下载 v$version ($mbDone / $mbTotal MB)")
+                                } else {
+                                    onProgress(0.45f, "正在下载 v$version ($mbDone MB)")
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            if (!partFile.exists() || partFile.length() < 1024L * 1024L) {
+                error("安装包不完整或体积异常")
+            }
+            val magic = ByteArray(4)
+            FileInputStream(partFile).use { if (it.read(magic) != 4) error("安装包读取失败") }
+            val isZip = magic[0] == 'P'.code.toByte() && magic[1] == 'K'.code.toByte() &&
+                magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
+            if (!isZip) {
+                error("下载内容不是有效的 APK 文件")
+            }
+
+            if (!expectedSha256.isNullOrBlank()) {
+                onProgress(0.96f, "正在校验 SHA-256...")
+                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
+                    error("SHA-256 校验失败，已删除损坏文件")
+                }
+            }
+
+            if (!partFile.renameTo(finalFile)) {
+                partFile.copyTo(finalFile, overwrite = true)
+                partFile.delete()
+            }
+            finalFile.setReadable(true, false)
+            onProgress(1.0f, "下载完成")
+            Result.success(finalFile)
+        } catch (e: Exception) {
+            runCatching { partFile.delete() }
+            Result.failure(e)
+        }
+    }
+
+    fun installDownloadedApk(apkFile: File): Result<Unit> = runCatching {
+        require(apkFile.isFile && apkFile.length() >= 1024L * 1024L) { "安装包不存在或已失效，请重新下载" }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
     }
 
     suspend fun fetchManifest(proxyUrl: String): Result<CliUpdateManifest> = withContext(Dispatchers.IO) {

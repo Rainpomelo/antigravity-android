@@ -1,6 +1,8 @@
 package com.antigravity.mobile.ui
 
+import android.Manifest
 import android.graphics.BitmapFactory
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -78,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.antigravity.mobile.core.AudioCaptureHelper
 import com.antigravity.mobile.core.ChatMessage
 import com.antigravity.mobile.core.ConnectionState
 import com.antigravity.mobile.core.ExecutionMode
@@ -189,6 +192,68 @@ fun MainScreen(vm: MainViewModel) {
     }
 
     val context = LocalContext.current
+    val isAudioRecording by AudioCaptureHelper.isRecording.collectAsStateWithLifecycle()
+    val audioElapsedMs by AudioCaptureHelper.elapsedMs.collectAsStateWithLifecycle()
+    val audioAmplitude by AudioCaptureHelper.amplitude.collectAsStateWithLifecycle()
+    var mainComposerRecording by remember { mutableStateOf(false) }
+
+    fun startMainComposerRecording() {
+        if (state.connectionState != ConnectionState.READY) {
+            Toast.makeText(context, "引擎尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val res = AudioCaptureHelper.startRecording(context) { autoAudio ->
+            mainComposerRecording = false
+            vm.sendAudioPrompt(autoAudio)
+        }
+        res.onSuccess {
+            mainComposerRecording = true
+        }.onFailure { e ->
+            mainComposerRecording = false
+            Toast.makeText(context, e.message ?: "录音启动失败", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun finishMainComposerRecording() {
+        val res = AudioCaptureHelper.stopAndBuildWav(context)
+        mainComposerRecording = false
+        res.onSuccess { audio ->
+            vm.sendAudioPrompt(audio)
+        }.onFailure { e ->
+            Toast.makeText(context, e.message ?: "说话时间太短，已取消", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun cancelMainComposerRecording() {
+        AudioCaptureHelper.cancelRecording()
+        mainComposerRecording = false
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startMainComposerRecording()
+        } else {
+            Toast.makeText(context, "需要麦克风权限才能语音输入", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun onMicButtonClick() {
+        if (state.connectionState != ConnectionState.READY) return
+        if (!AudioCaptureHelper.hasRecordPermission(context)) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        startMainComposerRecording()
+    }
+
+    LaunchedEffect(isAudioRecording) {
+        if (!isAudioRecording && mainComposerRecording) {
+            mainComposerRecording = false
+        }
+    }
+
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -1105,8 +1170,12 @@ fun MainScreen(vm: MainViewModel) {
                 }
 
                 val isCompactComposer = !isEmptyChat
-                val canSend = state.connectionState == ConnectionState.READY &&
-                    (inputText.isNotBlank() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty())
+                val hasDraftInput = inputText.isNotBlank() ||
+                    state.attachedImages.isNotEmpty() ||
+                    state.attachedFiles.isNotEmpty()
+                val canSend = state.connectionState == ConnectionState.READY && hasDraftInput
+                val isEngineReady = state.connectionState == ConnectionState.READY
+                val isMainRecording = mainComposerRecording && isAudioRecording
                 val modeVal = state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
                     ?.currentValue.orEmpty().lowercase()
                 val activePreset = when {
@@ -1440,57 +1509,156 @@ fun MainScreen(vm: MainViewModel) {
                 @Composable
                 fun SendOrStopControl(btnSize: androidx.compose.ui.unit.Dp) {
                     val iconSize = if (btnSize < 38.dp) 18.dp else 20.dp
-                    when {
-                        state.isStreaming -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                if (canSend) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(btnSize)
-                                            .clip(CircleShape)
-                                            .background(c.accent)
-                                            .appleSpringPress(pressedScale = 0.88f) { submitCurrentInput() },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "插话引导", tint = c.onAccent, modifier = Modifier.size(iconSize))
-                                    }
-                                }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AnimatedContent(
+                            targetState = hasDraftInput,
+                            transitionSpec = {
+                                (fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.78f)) togetherWith
+                                    (fadeOut(tween(110)) + scaleOut(tween(110), targetScale = 0.78f))
+                            },
+                            label = "composerMicSendSwitch"
+                        ) { showSend ->
+                            if (showSend) {
                                 Box(
                                     modifier = Modifier
                                         .size(btnSize)
+                                        .alpha(if (canSend) 1f else 0.45f)
                                         .clip(CircleShape)
-                                        .background(c.redBg)
-                                        .appleSpringPress(pressedScale = 0.88f) { vm.cancelGeneration() },
+                                        .background(if (canSend) c.accent else c.surfaceSubtle)
+                                        .appleSpringPress(pressedScale = 0.88f, enabled = canSend) { submitCurrentInput() },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(iconSize))
+                                    Icon(
+                                        Icons.Rounded.ArrowUpward,
+                                        contentDescription = if (state.isStreaming) "插话引导" else "发送",
+                                        tint = if (canSend) c.onAccent else c.textMuted,
+                                        modifier = Modifier.size(iconSize)
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(btnSize)
+                                        .alpha(if (isEngineReady) 1f else 0.45f)
+                                        .clip(CircleShape)
+                                        .background(c.surfaceSubtle)
+                                        .appleSpringPress(pressedScale = 0.88f, enabled = isEngineReady) { onMicButtonClick() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Mic,
+                                        contentDescription = "语音输入",
+                                        tint = if (isEngineReady) c.textPrimary else c.textMuted,
+                                        modifier = Modifier.size(iconSize)
+                                    )
                                 }
                             }
                         }
-                        else -> {
+                        if (state.isStreaming) {
                             Box(
                                 modifier = Modifier
                                     .size(btnSize)
                                     .clip(CircleShape)
-                                    .background(if (canSend) c.accent else c.surfaceSubtle)
-                                    .appleSpringPress(pressedScale = 0.88f, enabled = canSend) { submitCurrentInput() },
+                                    .background(c.redBg)
+                                    .appleSpringPress(pressedScale = 0.88f) { vm.cancelGeneration() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    Icons.Rounded.ArrowUpward,
-                                    contentDescription = "发送",
-                                    tint = if (canSend) c.onAccent else c.textMuted,
-                                    modifier = Modifier.size(iconSize)
-                                )
+                                Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(iconSize))
                             }
                         }
                     }
                 }
 
-                if (isCompactComposer) {
+                @Composable
+                fun RecordingComposerBar(btnSize: androidx.compose.ui.unit.Dp, horizontalPad: androidx.compose.ui.unit.Dp, verticalPad: androidx.compose.ui.unit.Dp) {
+                    val iconSize = if (btnSize < 38.dp) 18.dp else 20.dp
+                    val amp = audioAmplitude.coerceIn(0f, 1f)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = horizontalPad, vertical = verticalPad),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(btnSize)
+                                .clip(CircleShape)
+                                .background(c.surfaceSubtle)
+                                .appleSpringPress(pressedScale = 0.88f) { cancelMainComposerRecording() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "取消录音",
+                                tint = c.textSecondary,
+                                modifier = Modifier.size(iconSize)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(c.red)
+                            )
+                            Text(
+                                text = "正在录音 ${AudioCaptureHelper.formatDuration(audioElapsedMs)}",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFamily = FontFamily.Monospace,
+                                color = c.textPrimary,
+                                maxLines = 1
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.height(18.dp)
+                            ) {
+                                listOf(0.45f, 0.85f, 1.0f, 0.72f, 0.4f).forEach { weight ->
+                                    val barH = (4f + 13f * (amp * weight).coerceIn(0f, 1f)).dp
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(barH)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.accent.copy(alpha = 0.75f))
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(btnSize)
+                                .clip(CircleShape)
+                                .background(c.accent)
+                                .appleSpringPress(pressedScale = 0.88f) { finishMainComposerRecording() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.ArrowUpward,
+                                contentDescription = "发送语音",
+                                tint = c.onAccent,
+                                modifier = Modifier.size(iconSize)
+                            )
+                        }
+                    }
+                }
+
+                if (isMainRecording) {
+                    RecordingComposerBar(
+                        btnSize = if (isCompactComposer) 34.dp else 40.dp,
+                        horizontalPad = if (isCompactComposer) 6.dp else 10.dp,
+                        verticalPad = if (isCompactComposer) 5.dp else 10.dp
+                    )
+                } else if (isCompactComposer) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1970,6 +2138,8 @@ fun MainScreen(vm: MainViewModel) {
             appUpdate = state.appUpdate,
             state = state.cliUpdate,
             onCheckAppUpdate = { vm.checkAppUpdate() },
+            onDownloadAppUpdate = { vm.downloadAndInstallAppUpdate() },
+            onInstallAppUpdate = { vm.installDownloadedAppUpdate() },
             onCheckUpdate = { vm.checkCliUpdate() },
             onStartUpdate = { force -> vm.performCliUpdate(forceReinstall = force) },
             onResetToBundled = { vm.resetCliToBundled() },

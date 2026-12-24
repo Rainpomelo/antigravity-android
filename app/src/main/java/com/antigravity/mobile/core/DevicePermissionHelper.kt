@@ -36,6 +36,7 @@ object DevicePermissionHelper {
 
     const val ID_ACCESSIBILITY = "accessibility"
     const val ID_MICROPHONE = "microphone"
+    const val ID_INSTALL_PACKAGES = "install_packages"
     const val ADB_GRANT_SECURE_SETTINGS_CMD =
         "adb shell pm grant com.antigravity.mobile android.permission.WRITE_SECURE_SETTINGS"
 
@@ -141,6 +142,14 @@ object DevicePermissionHelper {
             title = "所有文件访问权限",
             purpose = "用于普通模式下直接读写手机存储 (/sdcard) 中的工作区项目与各类文件",
             granted = storageGranted
+        )
+
+        val installAllowed = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+        items += DevicePermissionItem(
+            id = ID_INSTALL_PACKAGES,
+            title = "允许安装未知应用",
+            purpose = "用于应用内下载新版 APK 后直接拉起系统安装器完成升级",
+            granted = installAllowed
         )
 
         if (hasMiuiPermEditor(context) || canResolveAction(context, ACTION_MIUI_AUTO_START)) {
@@ -322,6 +331,16 @@ object DevicePermissionHelper {
                     listOf(appDetailsIntent(pkg))
                 }
                 startFirstResolvableIntent(context, candidates)
+            }
+
+            ID_INSTALL_PACKAGES -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg")),
+                        appDetailsIntent(pkg)
+                    )
+                )
             }
 
             ID_MIUI_AUTOSTART -> {

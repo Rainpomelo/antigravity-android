@@ -2147,7 +2147,7 @@ private fun PermissionsTab(
                     CollapsiblePermissionCardHeader(
                         icon = Icons.Rounded.VerifiedUser,
                         title = "普通授权",
-                        subtitle = "通知、麦克风、文件访问、无障碍与后台保活权限",
+                        subtitle = "通知、麦克风、文件访问、应用安装、无障碍与保活权限",
                         grantedCount = normalGranted,
                         totalCount = normalTotal,
                         isChecking = false,
