@@ -72,7 +72,9 @@ data class MainUiState(
     val darkPalette: ModeColorPalette = ModeColorPalette(),
     val particleConfig: ParticleBackgroundConfig = ParticleBackgroundConfig(),
     val gcpProject: String = "",
-    val gcpLocation: String = "global"
+    val gcpLocation: String = "global",
+    val orchestratorPlanner: String = "",
+    val orchestratorExecutor: String = ""
 )
 
 data class SettingsUiState(
@@ -828,7 +830,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is AcpEvent.ConfigOptionsUpdated -> {
-                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                        if (ev.sessionId == _uiState.value.currentSessionId && activeConfigOptionSwitchCount == 0) {
                             _uiState.update { it.copy(configOptions = ev.options) }
                         }
                     }
@@ -965,8 +967,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val newRes = client.newSession(st.workspaceCwd, st.additionalDirs)
                 if (newRes.isSuccess) {
                     val cachedCfg = savedCliDeferred.await()
-                    if (cachedCfg != null && cachedCfg.enableTerminalSandbox != prefs.enableTerminalSandbox) {
-                        prefs.enableTerminalSandbox = cachedCfg.enableTerminalSandbox
+                    if (cachedCfg != null) {
+                        if (cachedCfg.enableTerminalSandbox != prefs.enableTerminalSandbox) {
+                            prefs.enableTerminalSandbox = cachedCfg.enableTerminalSandbox
+                        }
+                        _settingsState.update { cur ->
+                            cur.copy(cliSettings = cachedCfg)
+                        }
                     }
                     val (sid, opts) = newRes.getOrThrow()
                     val pendingMode = pendingModeIdAfterConnect
@@ -1005,6 +1012,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 currentVersion = client.agentVersion.ifBlank { specNow.version },
                                 isHotUpdated = specNow.isHotUpdated
                             ),
+                            orchestratorPlanner = cachedCfg?.orchestratorPlanner ?: it.orchestratorPlanner,
+                            orchestratorExecutor = cachedCfg?.orchestratorExecutor ?: it.orchestratorExecutor,
                             statusText = "${st.mode.label} · 就绪",
                             bannerMessage = null
                         )
@@ -1129,8 +1138,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val idEffortRegex = Regex("^(.*)-(low|medium|high|xhigh|extra)$", RegexOption.IGNORE_CASE)
-        val labelEffortRegex = Regex("^(.*)\\s*\\((low|medium|high|xhigh|extra)\\)$", RegexOption.IGNORE_CASE)
+        val idEffortRegex = Regex("^(.*)-(none|low|medium|high|xhigh|extra|max)$", RegexOption.IGNORE_CASE)
+        val labelEffortRegex = Regex("^(.*)\\s*\\((none|low|medium|high|xhigh|extra|max)\\)$", RegexOption.IGNORE_CASE)
         val idMatch = idEffortRegex.matchEntire(trimmed)
         val labelMatch = if (idMatch == null) labelEffortRegex.matchEntire(trimmed) else null
         val baseModel = (idMatch?.groupValues?.get(1) ?: labelMatch?.groupValues?.get(1) ?: trimmed).trim()
@@ -1210,10 +1219,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             for (optId in otherIds) {
                 val targetVal = saved[optId] ?: continue
                 val liveOpt = currentOpts.firstOrNull { it.id == optId } ?: continue
-                applyOptionIfNeeded(liveOpt, targetVal)
+                val effectiveVal = if (isThoughtConfigOpt(liveOpt)) {
+                    val activeModel = currentOpts.firstOrNull(::isModelConfigOpt)?.currentValue.orEmpty()
+                    val globalEffort = if (activeModel.isNotBlank() && !OrchestratorModelCatalog.isOrchestratorModel(activeModel)) {
+                        prefs.getModelEffort(activeModel)
+                    } else null
+                    globalEffort?.let { matchEffortChoice(liveOpt.choices, it)?.value } ?: targetVal
+                } else {
+                    targetVal
+                }
+                applyOptionIfNeeded(liveOpt, effectiveVal)
             }
         } else if (!fallbackLastModel.isNullOrBlank()) {
             currentOpts = applyModelAndEffort(sid, currentOpts, fallbackLastModel)
+        }
+
+        // Global per-model effort memory takes priority over stale per-session effort
+        val finalActiveModel = currentOpts.firstOrNull(::isModelConfigOpt)?.currentValue.orEmpty()
+        if (finalActiveModel.isNotBlank() && !OrchestratorModelCatalog.isOrchestratorModel(finalActiveModel)) {
+            val savedEffort = prefs.getModelEffort(finalActiveModel)
+            val thoughtOpt = currentOpts.firstOrNull(::isThoughtConfigOpt)
+            if (savedEffort != null && thoughtOpt != null) {
+                val matched = matchEffortChoice(thoughtOpt.choices, savedEffort)
+                if (matched != null && matched.value != thoughtOpt.currentValue) {
+                    applyOptionIfNeeded(thoughtOpt, matched.value)
+                }
+            }
         }
 
         return currentOpts
@@ -1242,6 +1273,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val rawModel = cfg?.model?.trim().orEmpty()
         if (rawModel.isNotEmpty()) {
             currentOpts = applyModelAndEffort(sid, currentOpts, rawModel)
+        }
+
+        // 1b. If default model had no explicit effort suffix, restore last remembered effort for active model
+        if (OrchestratorModelCatalog.splitModelEffort(rawModel).second.isEmpty()) {
+            val activeModelOpt = currentOpts.firstOrNull(::isModelConfigOpt)
+            val activeModelVal = activeModelOpt?.currentValue.orEmpty()
+            if (activeModelVal.isNotBlank() && !OrchestratorModelCatalog.isOrchestratorModel(activeModelVal)) {
+                val savedEffort = prefs.getModelEffort(activeModelVal)
+                val thoughtOpt = currentOpts.firstOrNull(::isThoughtConfigOpt)
+                if (savedEffort != null && thoughtOpt != null) {
+                    val matched = matchEffortChoice(thoughtOpt.choices, savedEffort)
+                    if (matched != null && matched.value != thoughtOpt.currentValue) {
+                        applyOption(thoughtOpt.id, matched.value)
+                    }
+                }
+            }
         }
 
         // 2. Apply mode override or configured agentMode (skip "auto", which is terminal-only)
@@ -2359,29 +2406,268 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistTurnDurations(savedSid, savedMessages)
     }
 
+    private var configOptionGeneration: Long = 0L
+    private var activeConfigOptionSwitchCount: Int = 0
+
+    private fun isModelConfigOpt(opt: ConfigOption): Boolean =
+        opt.category == "model" || opt.id.contains("model", ignoreCase = true)
+
+    private fun isThoughtConfigOpt(opt: ConfigOption): Boolean =
+        opt.id.contains("thought", ignoreCase = true) ||
+            opt.id.contains("thinking", ignoreCase = true) ||
+            opt.id.contains("reasoning", ignoreCase = true) ||
+            opt.id.contains("effort", ignoreCase = true) ||
+            opt.category.contains("thought", ignoreCase = true) ||
+            opt.category.contains("thinking", ignoreCase = true) ||
+            opt.category.contains("reasoning", ignoreCase = true) ||
+            opt.category.contains("effort", ignoreCase = true)
+
+    private fun matchEffortChoice(choices: List<ConfigChoice>, targetEffort: String): ConfigChoice? {
+        val norm = targetEffort.trim().lowercase().let { if (it == "extra") "xhigh" else it }
+        return choices.firstOrNull { ef ->
+            val v = ef.value.trim().lowercase()
+            val n = ef.name.trim().lowercase()
+            v == norm || n == norm || (norm == "xhigh" && (v == "extra" || n == "extra"))
+        }
+    }
+
+    fun setOrchestratorPlannerEffort(effort: String) {
+        val st = _uiState.value
+        val modelOpt = st.configOptions.firstOrNull(::isModelConfigOpt)
+        val selectedOrchVal = modelOpt?.currentValue.orEmpty()
+        val availModels = _settingsState.value.availableModels
+        val baseId = OrchestratorModelCatalog.resolvePlannerBase(selectedOrchVal, st.orchestratorPlanner)
+        val clampedEffort = OrchestratorModelCatalog.resolvePlannerEffort(
+            configuredPlanner = "$baseId-${effort.trim().lowercase()}",
+            baseId = baseId,
+            availableModels = availModels
+        )
+        val newPlanner = "$baseId-$clampedEffort"
+        val prevPlanner = st.orchestratorPlanner
+
+        if (selectedOrchVal.isNotBlank()) {
+            prefs.saveModelEffort(selectedOrchVal, clampedEffort)
+        }
+
+        _uiState.update { it.copy(orchestratorPlanner = newPlanner) }
+        _settingsState.update { cur ->
+            cur.copy(cliSettings = cur.cliSettings.copy(orchestratorPlanner = newPlanner))
+        }
+
+        viewModelScope.launch {
+            cliManager.saveOrchestratorConfig(st.mode, newPlanner, st.orchestratorExecutor)
+                .onFailure { e ->
+                    _uiState.update {
+                        it.copy(
+                            orchestratorPlanner = prevPlanner,
+                            bannerMessage = "保存编排强度失败: ${e.message}"
+                        )
+                    }
+                    _settingsState.update { cur ->
+                        cur.copy(cliSettings = cur.cliSettings.copy(orchestratorPlanner = prevPlanner))
+                    }
+                }
+        }
+    }
+
     fun setConfigOption(configId: String, value: String) {
-        val sid = _uiState.value.currentSessionId ?: return
-        val previousOptions = _uiState.value.configOptions
+        val st = _uiState.value
+        val sid = st.currentSessionId ?: return
+        val previousOptions = st.configOptions
+        val prevOrchPlanner = st.orchestratorPlanner
+        val targetOpt = previousOptions.firstOrNull { it.id == configId }
+        val gen = ++configOptionGeneration
+
+        // Case A: Changing reasoning effort / thought_level
+        val isThoughtChange = targetOpt?.let(::isThoughtConfigOpt)
+            ?: (configId.contains("thought", ignoreCase = true) ||
+                configId.contains("effort", ignoreCase = true) ||
+                configId.contains("reasoning", ignoreCase = true))
+        if (isThoughtChange) {
+            val activeModelId = previousOptions.firstOrNull(::isModelConfigOpt)?.currentValue.orEmpty()
+            if (activeModelId.isNotBlank()) {
+                prefs.saveModelEffort(activeModelId, value)
+            }
+            val optimisticOptions = previousOptions.map {
+                if (it.id == configId) it.copy(currentValue = value) else it
+            }
+            _uiState.update { it.copy(configOptions = optimisticOptions) }
+            activeConfigOptionSwitchCount++
+            viewModelScope.launch {
+                try {
+                    client.setConfigOption(sid, configId, value).onSuccess { opts ->
+                        if (configOptionGeneration != gen) return@onSuccess
+                        val finalOpts = if (opts.isNotEmpty()) opts else optimisticOptions
+                        if (opts.isNotEmpty()) {
+                            _uiState.update { it.copy(configOptions = opts) }
+                        }
+                        persistSessionConfig(sid, finalOpts)
+                    }.onFailure { e ->
+                        if (configOptionGeneration != gen) return@onFailure
+                        _uiState.update {
+                            it.copy(
+                                configOptions = previousOptions,
+                                bannerMessage = "切换选项失败: ${e.message}"
+                            )
+                        }
+                    }
+                } finally {
+                    activeConfigOptionSwitchCount = (activeConfigOptionSwitchCount - 1).coerceAtLeast(0)
+                }
+            }
+            return
+        }
+
+        // Case B: Changing model (remember per-model effort & keep slider flicker-free)
+        if (targetOpt != null && isModelConfigOpt(targetOpt)) {
+            val savedEffort = prefs.getModelEffort(value)
+            val isTargetOrch = OrchestratorModelCatalog.isOrchestratorModel(value)
+            val availModels = _settingsState.value.availableModels
+            val prevThought = previousOptions.firstOrNull(::isThoughtConfigOpt)
+            val targetEffort: String? = if (!isTargetOrch) {
+                savedEffort ?: prevThought?.currentValue?.takeIf { it.isNotBlank() }
+            } else {
+                savedEffort
+            }
+
+            var nextOrchPlanner = prevOrchPlanner
+            val optimisticOptions = if (isTargetOrch) {
+                if (savedEffort != null) {
+                    val baseId = OrchestratorModelCatalog.resolvePlannerBase(value, prevOrchPlanner)
+                    val clamped = OrchestratorModelCatalog.resolvePlannerEffort("$baseId-$savedEffort", baseId, availModels)
+                    nextOrchPlanner = "$baseId-$clamped"
+                }
+                previousOptions
+                    .filterNot(::isThoughtConfigOpt)
+                    .map { if (it.id == configId) it.copy(currentValue = value) else it }
+            } else {
+                val predictedChoices = OrchestratorModelCatalog.effortChoicesForBase(value, availModels)
+                val predictedEffort = targetEffort?.let { matchEffortChoice(predictedChoices, it)?.value }
+                    ?: predictedChoices.firstOrNull { it.value.equals("high", ignoreCase = true) }?.value
+                    ?: predictedChoices.lastOrNull()?.value.orEmpty()
+                val updatedList = previousOptions.map { opt ->
+                    when {
+                        opt.id == configId -> opt.copy(currentValue = value)
+                        isThoughtConfigOpt(opt) -> opt.copy(currentValue = predictedEffort, choices = predictedChoices)
+                        else -> opt
+                    }
+                }
+                if (updatedList.none(::isThoughtConfigOpt) && predictedChoices.isNotEmpty()) {
+                    val modelIdx = updatedList.indexOfFirst { it.id == configId }
+                    val synthetic = ConfigOption(
+                        id = "thought_level",
+                        name = "Thinking Level",
+                        category = "thought_level",
+                        currentValue = predictedEffort,
+                        choices = predictedChoices
+                    )
+                    updatedList.toMutableList().apply {
+                        add(if (modelIdx >= 0) modelIdx + 1 else size, synthetic)
+                    }
+                } else {
+                    updatedList
+                }
+            }
+
+            _uiState.update {
+                it.copy(
+                    configOptions = optimisticOptions,
+                    orchestratorPlanner = nextOrchPlanner
+                )
+            }
+            if (isTargetOrch && nextOrchPlanner != prevOrchPlanner) {
+                _settingsState.update { cur ->
+                    cur.copy(cliSettings = cur.cliSettings.copy(orchestratorPlanner = nextOrchPlanner))
+                }
+            }
+
+            activeConfigOptionSwitchCount++
+            viewModelScope.launch {
+                try {
+                    client.setConfigOption(sid, configId, value).onSuccess { opts ->
+                        if (configOptionGeneration != gen) return@onSuccess
+                        if (!isTargetOrch && targetEffort != null && opts.isNotEmpty()) {
+                            val returnedThought = opts.firstOrNull(::isThoughtConfigOpt)
+                            val matched = returnedThought?.let { matchEffortChoice(it.choices, targetEffort) }
+                            if (matched != null && matched.value != returnedThought.currentValue) {
+                                // Keep UI showing target effort while applying follow-up RPC
+                                val bridged = opts.map {
+                                    if (it.id == returnedThought.id) it.copy(currentValue = matched.value) else it
+                                }
+                                _uiState.update { it.copy(configOptions = bridged) }
+                                val followRes = client.setConfigOption(sid, returnedThought.id, matched.value)
+                                if (configOptionGeneration != gen) return@onSuccess
+                                val finalOpts = followRes.getOrNull()?.takeIf { it.isNotEmpty() } ?: bridged
+                                finalOpts.firstOrNull(::isThoughtConfigOpt)?.currentValue
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { prefs.saveModelEffort(value, it) }
+                                _uiState.update { it.copy(configOptions = finalOpts) }
+                                persistSessionConfig(sid, finalOpts)
+                                return@onSuccess
+                            }
+                        } else if (isTargetOrch && savedEffort != null && nextOrchPlanner != prevOrchPlanner) {
+                            cliManager.saveOrchestratorConfig(st.mode, nextOrchPlanner, st.orchestratorExecutor)
+                        }
+                        val finalOpts = if (opts.isNotEmpty()) opts else optimisticOptions
+                        if (!isTargetOrch) {
+                            finalOpts.firstOrNull(::isThoughtConfigOpt)?.currentValue
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { prefs.saveModelEffort(value, it) }
+                        }
+                        if (opts.isNotEmpty()) {
+                            _uiState.update { it.copy(configOptions = opts) }
+                        }
+                        persistSessionConfig(sid, finalOpts)
+                    }.onFailure { e ->
+                        if (configOptionGeneration != gen) return@onFailure
+                        _uiState.update {
+                            it.copy(
+                                configOptions = previousOptions,
+                                orchestratorPlanner = prevOrchPlanner,
+                                bannerMessage = "切换模型失败: ${e.message}"
+                            )
+                        }
+                        if (nextOrchPlanner != prevOrchPlanner) {
+                            _settingsState.update { cur ->
+                                cur.copy(cliSettings = cur.cliSettings.copy(orchestratorPlanner = prevOrchPlanner))
+                            }
+                        }
+                    }
+                } finally {
+                    activeConfigOptionSwitchCount = (activeConfigOptionSwitchCount - 1).coerceAtLeast(0)
+                }
+            }
+            return
+        }
+
+        // Case C: Other options (e.g. mode)
         val optimisticOptions = previousOptions.map {
             if (it.id == configId) it.copy(currentValue = value) else it
         }
         _uiState.update { it.copy(configOptions = optimisticOptions) }
+        activeConfigOptionSwitchCount++
         viewModelScope.launch {
-            client.setConfigOption(sid, configId, value).onSuccess { opts ->
-                val finalOpts = if (opts.isNotEmpty()) opts else optimisticOptions
-                if (opts.isNotEmpty()) {
-                    _uiState.update { it.copy(configOptions = opts) }
+            try {
+                client.setConfigOption(sid, configId, value).onSuccess { opts ->
+                    if (configOptionGeneration != gen) return@onSuccess
+                    val finalOpts = if (opts.isNotEmpty()) opts else optimisticOptions
+                    if (opts.isNotEmpty()) {
+                        _uiState.update { it.copy(configOptions = opts) }
+                    }
+                    if (configId != "mode") {
+                        persistSessionConfig(sid, finalOpts)
+                    }
+                }.onFailure { e ->
+                    if (configOptionGeneration != gen) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            configOptions = previousOptions,
+                            bannerMessage = "切换选项失败: ${e.message}"
+                        )
+                    }
                 }
-                if (configId != "mode") {
-                    persistSessionConfig(sid, finalOpts)
-                }
-            }.onFailure { e ->
-                _uiState.update {
-                    it.copy(
-                        configOptions = previousOptions,
-                        bannerMessage = "切换选项失败: ${e.message}"
-                    )
-                }
+            } finally {
+                activeConfigOptionSwitchCount = (activeConfigOptionSwitchCount - 1).coerceAtLeast(0)
             }
         }
     }
@@ -2680,16 +2966,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val st = _uiState.value
             _settingsState.update { it.copy(isLoading = true, defaultAgent = prefs.defaultAgent) }
+            if (_settingsState.value.availableModels.isEmpty()) {
+                launch {
+                    cliManager.listModels(st.mode, st.proxyUrl, st.apiKey).onSuccess { list ->
+                        if (list.isNotEmpty()) {
+                            _settingsState.update { cur -> cur.copy(availableModels = list) }
+                        }
+                    }
+                }
+            }
             val cliRes = cliManager.loadCliSettings(st.mode)
             val pluginsRes = cliManager.listPlugins(st.mode, st.proxyUrl, st.apiKey)
             val mcpRes = cliManager.listMcpServers(st.mode, st.proxyUrl, st.apiKey)
             val skillsRes = cliManager.listSkills(st.mode)
             val rules = cliManager.readGlobalRules(st.mode)
             val hooks = cliManager.readHooksJson(st.mode)
+            val cliLoaded = cliRes.getOrNull()
+            if (cliLoaded != null) {
+                _uiState.update {
+                    it.copy(
+                        orchestratorPlanner = cliLoaded.orchestratorPlanner,
+                        orchestratorExecutor = cliLoaded.orchestratorExecutor
+                    )
+                }
+            }
             _settingsState.update { cur ->
                 cur.copy(
                     isLoading = false,
-                    cliSettings = cliRes.getOrDefault(cur.cliSettings),
+                    cliSettings = cliLoaded ?: cur.cliSettings,
                     plugins = pluginsRes.getOrDefault(cur.plugins),
                     mcpServers = mcpRes.getOrDefault(cur.mcpServers),
                     skills = skillsRes.getOrDefault(cur.skills),
@@ -2728,7 +3032,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         autoApprove = autoApprove,
                         proxyUrl = proxyUrl.trim(),
                         apiKey = apiKey.trim(),
-                        themeMode = themeMode
+                        themeMode = themeMode,
+                        orchestratorPlanner = cliSettings.orchestratorPlanner.trim(),
+                        orchestratorExecutor = cliSettings.orchestratorExecutor.trim()
                     )
                 }
                 _settingsState.update {

@@ -84,6 +84,7 @@ import com.antigravity.mobile.core.AudioCaptureHelper
 import com.antigravity.mobile.core.ChatMessage
 import com.antigravity.mobile.core.ConnectionState
 import com.antigravity.mobile.core.ExecutionMode
+import com.antigravity.mobile.core.OrchestratorModelCatalog
 import com.antigravity.mobile.core.ParticleScope
 import com.antigravity.mobile.core.QuickPermissionPreset
 import com.antigravity.mobile.core.SessionSummary
@@ -374,13 +375,20 @@ fun MainScreen(vm: MainViewModel) {
         }
     }
 
-    val currentModelName = remember(state.configOptions) {
+    val currentModelName = remember(state.configOptions, state.orchestratorPlanner, settingsState.availableModels) {
         val modelOpt = state.configOptions.firstOrNull {
             it.category == "model" || it.id.contains("model", ignoreCase = true)
         }
-        modelOpt?.choices?.firstOrNull { it.value == modelOpt.currentValue }?.name
-            ?: modelOpt?.currentValue?.takeIf { it.isNotBlank() }
-            ?: "默认模型"
+        when {
+            modelOpt != null && OrchestratorModelCatalog.isOrchestratorModel(modelOpt.currentValue) -> {
+                val base = OrchestratorModelCatalog.resolvePlannerBase(modelOpt.currentValue, state.orchestratorPlanner)
+                val eff = OrchestratorModelCatalog.resolvePlannerEffort(state.orchestratorPlanner, base, settingsState.availableModels)
+                "Orchestrator · ${OrchestratorModelCatalog.formatModelWithEffort("$base-$eff", "", compact = true, availableModels = settingsState.availableModels)}"
+            }
+            else -> modelOpt?.choices?.firstOrNull { it.value == modelOpt.currentValue }?.name
+                ?: modelOpt?.currentValue?.takeIf { it.isNotBlank() }
+                ?: "默认模型"
+        }
     }
 
     val statusDotColor = when (state.connectionState) {
@@ -1871,8 +1879,13 @@ fun MainScreen(vm: MainViewModel) {
                                 currentModelName = currentModelName,
                                 statusDotColor = statusDotColor,
                                 options = state.configOptions,
+                                orchestratorPlanner = state.orchestratorPlanner,
+                                availableModels = settingsState.availableModels,
                                 onSelectOption = { cid, valId ->
                                     vm.setConfigOption(cid, valId)
+                                },
+                                onSelectOrchestratorEffort = { eff ->
+                                    vm.setOrchestratorPlannerEffort(eff)
                                 },
                                 onDismiss = { showModelSheet = false }
                             )

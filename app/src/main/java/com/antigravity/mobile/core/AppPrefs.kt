@@ -248,6 +248,27 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("group_sessions_by_workspace", true)
         set(value) = prefs.edit().putBoolean("group_sessions_by_workspace", value).apply()
 
+    fun getModelEffort(modelId: String): String? {
+        val key = modelId.trim().lowercase()
+        if (key.isEmpty()) return null
+        return runCatching {
+            val raw = prefs.getString("model_effort_map", "{}") ?: "{}"
+            JSONObject(raw).optString(key, "").trim().ifEmpty { null }
+        }.getOrNull()
+    }
+
+    fun saveModelEffort(modelId: String, effort: String) {
+        val key = modelId.trim().lowercase()
+        val eff = effort.trim().lowercase()
+        if (key.isEmpty() || eff.isEmpty()) return
+        runCatching {
+            val raw = prefs.getString("model_effort_map", "{}") ?: "{}"
+            val obj = if (raw.trim().startsWith("{")) JSONObject(raw) else JSONObject()
+            obj.put(key, eff)
+            prefs.edit().putString("model_effort_map", obj.toString()).apply()
+        }
+    }
+
     private fun modeKey(mode: ExecutionMode): String = mode.name.lowercase()
 
     private fun avatarCacheFile(mode: ExecutionMode): File =

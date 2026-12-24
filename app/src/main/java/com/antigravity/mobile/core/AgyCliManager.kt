@@ -36,7 +36,9 @@ data class CliSettingsModel(
     val denyRules: List<String> = emptyList(),
     val trustedWorkspaces: List<String> = emptyList(),
     val customModels: List<CustomModelEntry> = emptyList(),
-    val remoteHostname: String = ""
+    val remoteHostname: String = "",
+    val orchestratorPlanner: String = "",
+    val orchestratorExecutor: String = ""
 )
 
 data class PluginItem(
@@ -285,6 +287,7 @@ class AgyCliManager(private val context: Context) {
             }
         }
 
+        val orchObj = sJson.optJSONObject("orchestrator")
         CliSettingsModel(
             agentMode = if (sJson.has("agentMode")) sJson.optString("agentMode", "") else "auto",
             toolPermission = sJson.optString("toolPermission", "always-proceed"),
@@ -303,7 +306,9 @@ class AgyCliManager(private val context: Context) {
             denyRules = perms.optJSONArray("deny").toList(),
             trustedWorkspaces = sJson.optJSONArray("trustedWorkspaces").toList(),
             customModels = customModelsList,
-            remoteHostname = hostname
+            remoteHostname = hostname,
+            orchestratorPlanner = orchObj?.optString("planner", "")?.trim().orEmpty(),
+            orchestratorExecutor = orchObj?.optString("executor", "")?.trim().orEmpty()
         )
     }
 
@@ -349,6 +354,13 @@ class AgyCliManager(private val context: Context) {
             sJson.remove("customModelsConfig")
         }
 
+        val orchObj = sJson.optJSONObject("orchestrator") ?: JSONObject()
+        val plannerVal = model.orchestratorPlanner.trim()
+        val executorVal = model.orchestratorExecutor.trim()
+        if (plannerVal.isNotEmpty()) orchObj.put("planner", plannerVal) else orchObj.remove("planner")
+        if (executorVal.isNotEmpty()) orchObj.put("executor", executorVal) else orchObj.remove("executor")
+        if (orchObj.length() > 0) sJson.put("orchestrator", orchObj) else sJson.remove("orchestrator")
+
         writeTextFile(mode, ".gemini/antigravity-cli/settings.json", sJson.toString(2) + "\n").getOrThrow()
 
         if (model.remoteHostname.isNotBlank()) {
@@ -360,6 +372,22 @@ class AgyCliManager(private val context: Context) {
             cJson.put("userSettings", us)
             writeTextFile(mode, ".gemini/config/config.json", cJson.toString(2) + "\n").getOrThrow()
         }
+    }
+
+    suspend fun saveOrchestratorConfig(
+        mode: ExecutionMode,
+        planner: String,
+        executor: String
+    ): Result<Unit> = runCatching {
+        val settingsRaw = readTextFile(mode, ".gemini/antigravity-cli/settings.json").trim()
+        val sJson = if (settingsRaw.startsWith("{")) JSONObject(settingsRaw) else JSONObject()
+        val orchObj = sJson.optJSONObject("orchestrator") ?: JSONObject()
+        val plannerVal = planner.trim()
+        val executorVal = executor.trim()
+        if (plannerVal.isNotEmpty()) orchObj.put("planner", plannerVal) else orchObj.remove("planner")
+        if (executorVal.isNotEmpty()) orchObj.put("executor", executorVal) else orchObj.remove("executor")
+        if (orchObj.length() > 0) sJson.put("orchestrator", orchObj) else sJson.remove("orchestrator")
+        writeTextFile(mode, ".gemini/antigravity-cli/settings.json", sJson.toString(2) + "\n").getOrThrow()
     }
 
     suspend fun readRawJson(mode: ExecutionMode, isConfigJson: Boolean): String {

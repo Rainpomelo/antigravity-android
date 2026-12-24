@@ -26,6 +26,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -139,8 +140,6 @@ fun SettingsScreen(
     onRefreshAccountQuota: () -> Unit,
     onClearToast: () -> Unit
 ) {
-    BackHandler { onBack() }
-
     val c = agyColors()
     val tabs = listOf("常规", "权限", "插件", "MCP", "技能与规则", "账号与日志")
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -161,6 +160,34 @@ fun SettingsScreen(
     var draftTheme by remember(uiState.themeMode) { mutableStateOf(uiState.themeMode) }
     var draftAgent by remember(settingsState.defaultAgent) { mutableStateOf(settingsState.defaultAgent) }
 
+    val hasUnsavedEngineChanges = remember(
+        draft,
+        settingsState.cliSettings,
+        draftAutoApprove,
+        uiState.autoApprove,
+        draftProxy,
+        uiState.proxyUrl,
+        draftApiKey,
+        uiState.apiKey
+    ) {
+        draft != settingsState.cliSettings ||
+            draftAutoApprove != uiState.autoApprove ||
+            draftProxy.trim() != uiState.proxyUrl.trim() ||
+            draftApiKey.trim() != uiState.apiKey.trim()
+    }
+    val isSaveBusy = settingsState.isSavingAndRestarting ||
+        uiState.connectionState == ConnectionState.CONNECTING
+    var showUnsavedDialog by remember { mutableStateOf(false) }
+    val requestBack = {
+        if (hasUnsavedEngineChanges && !settingsState.isSavingAndRestarting) {
+            showUnsavedDialog = true
+        } else {
+            onBack()
+        }
+    }
+
+    BackHandler { requestBack() }
+
     var showRawJsonDialog by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var devicePermRefreshTick by remember { mutableIntStateOf(0) }
 
@@ -180,7 +207,7 @@ fun SettingsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         val backInteraction = remember { MutableInteractionSource() }
                         IconButton(
-                            onClick = onBack,
+                            onClick = requestBack,
                             interactionSource = backInteraction,
                             modifier = Modifier
                                 .size(34.dp)
@@ -219,28 +246,46 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(18.dp))
                         }
-                        val isSaveBusy = settingsState.isSavingAndRestarting ||
-                            uiState.connectionState == ConnectionState.CONNECTING
+                        val saveEnabled = hasUnsavedEngineChanges && !isSaveBusy
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(if (isSaveBusy) c.accent.copy(alpha = 0.72f) else c.accent)
-                                .appleSpringPress(pressedScale = 0.92f, enabled = !isSaveBusy) {
+                                .background(
+                                    when {
+                                        isSaveBusy -> c.accent.copy(alpha = 0.72f)
+                                        hasUnsavedEngineChanges -> c.accent
+                                        else -> c.surfaceElevated
+                                    }
+                                )
+                                .then(
+                                    if (!isSaveBusy && !hasUnsavedEngineChanges) {
+                                        Modifier.border(0.6.dp, c.border, RoundedCornerShape(999.dp))
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .appleSpringPress(pressedScale = 0.92f, enabled = saveEnabled) {
                                     onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
                                 }
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            if (isSaveBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(11.dp),
-                                    strokeWidth = 1.6.dp,
-                                    color = c.onAccent
-                                )
-                                Text("重启中", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
-                            } else {
-                                Text("保存", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                            when {
+                                isSaveBusy -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(11.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = c.onAccent
+                                    )
+                                    Text("重启中", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                                }
+                                hasUnsavedEngineChanges -> {
+                                    Text("保存并重启", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                                }
+                                else -> {
+                                    Text("已同步", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
+                                }
                             }
                         }
                     }
@@ -277,6 +322,33 @@ fun SettingsScreen(
                                 color = chipText
                             )
                         }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = hasUnsavedEngineChanges && !isSaveBusy,
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.accentContainer.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = null,
+                            tint = c.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "有待生效的引擎配置，点右上角「保存并重启」后生效",
+                            fontSize = 11.5.sp,
+                            color = c.onAccentContainer
+                        )
                     }
                 }
 
@@ -446,6 +518,40 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRawJsonDialog = null }) { Text("取消", color = c.textSecondary) }
+            }
+        )
+    }
+
+    if (showUnsavedDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedDialog = false },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("有未生效的引擎配置", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "刚修改的模型、编排器、权限或代理设置需要重启引擎才能生效，直接返回会放弃这些改动。",
+                    fontSize = 13.5.sp,
+                    color = c.textSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnsavedDialog = false
+                        onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("保存并重启") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showUnsavedDialog = false
+                        onBack()
+                    }
+                ) { Text("放弃并返回", color = c.textSecondary) }
             }
         )
     }
@@ -776,6 +882,7 @@ private fun GeneralTab(
     var editingPaletteDark by remember { mutableStateOf<Boolean?>(null) }
     var showParticleEditor by remember { mutableStateOf(false) }
     var showModelModal by remember { mutableStateOf(false) }
+    var editingOrchRole by remember { mutableStateOf<String?>(null) }
     var showCustomModelsModal by remember { mutableStateOf(false) }
     var showAddCustomModel by remember { mutableStateOf(false) }
 
@@ -824,6 +931,31 @@ private fun GeneralTab(
                     title = "自定义模型",
                     valueText = "${draft.customModels.size} 个",
                     onClick = { showCustomModelsModal = true }
+                )
+            }
+        }
+
+        Column {
+            GroupHeader("编排器设置")
+            Text(
+                text = "搭配更强的编排模型与更快的执行模型；留空则使用官方默认",
+                fontSize = 11.5.sp,
+                color = c.textMuted,
+                modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 6.dp)
+            )
+            GroupedCard {
+                SettingValueRow(
+                    title = "编排模型",
+                    subtitle = "负责规划工作、作出设计决策并审查结果",
+                    valueText = OrchestratorModelCatalog.formatModelWithEffort(draft.orchestratorPlanner, "默认 · Neon High", availableModels = models),
+                    onClick = { editingOrchRole = "planner" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "执行模型",
+                    subtitle = "按计划执行搜索、编辑、构建和测试",
+                    valueText = OrchestratorModelCatalog.formatModelWithEffort(draft.orchestratorExecutor, "默认 · Helium Medium", availableModels = models),
+                    onClick = { editingOrchRole = "executor" }
                 )
             }
         }
@@ -1069,6 +1201,157 @@ private fun GeneralTab(
                 ) { Text("确定") }
             },
             dismissButton = { TextButton(onClick = { showModelModal = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
+    editingOrchRole?.let { role ->
+        val isPlanner = role == "planner"
+        val currentRaw = if (isPlanner) draft.orchestratorPlanner else draft.orchestratorExecutor
+        val families = remember(isPlanner, models) {
+            OrchestratorModelCatalog.familiesForRole(isPlanner = isPlanner, availableModels = models)
+        }
+        val (initBase, initEffort) = remember(currentRaw) {
+            OrchestratorModelCatalog.splitModelEffort(currentRaw)
+        }
+        var selectedBase by remember(role, currentRaw) { mutableStateOf(initBase) }
+        var selectedEffort by remember(role, currentRaw) {
+            val fam = families.firstOrNull { it.baseId.equals(initBase, ignoreCase = true) }
+            val fallback = fam?.defaultEffort ?: if (isPlanner) "high" else "medium"
+            val eff = if (initEffort.isNotEmpty() && (fam == null || initEffort in fam.efforts)) initEffort else fallback
+            mutableStateOf(eff)
+        }
+        val selectedFamily = families.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
+
+        AlertDialog(
+            onDismissRequest = { editingOrchRole = null },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = {
+                Text(
+                    if (isPlanner) "编排模型 (Planner)" else "执行模型 (Executor)",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GhostActionPill("拉取账号可用模型") { onFetchModels() }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 250.dp)
+                            .verticalScroll(rememberScrollState())
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(c.surface)
+                            .border(0.8.dp, c.border, RoundedCornerShape(10.dp))
+                    ) {
+                        val isDefaultSel = selectedBase.isBlank()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isDefaultSel) c.accentContainer.copy(alpha = 0.55f) else Color.Transparent)
+                                .clickable { selectedBase = "" }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("使用默认（留空）", fontSize = 13.5.sp, color = c.textPrimary)
+                                Text(
+                                    if (isPlanner) "默认：Gemini Neon High" else "默认：Gemini Helium Medium",
+                                    fontSize = 11.sp,
+                                    color = c.textMuted
+                                )
+                            }
+                            if (isDefaultSel) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        families.forEach { fam ->
+                            Hairline()
+                            val active = selectedBase.equals(fam.baseId, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (active) c.accentContainer.copy(alpha = 0.55f) else Color.Transparent)
+                                    .clickable {
+                                        selectedBase = fam.baseId
+                                        if (selectedEffort !in fam.efforts) {
+                                            selectedEffort = fam.defaultEffort
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(fam.displayName, fontSize = 13.5.sp, color = c.textPrimary)
+                                    Text(fam.baseId, fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
+                                }
+                                if (active) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    if (selectedFamily != null && selectedFamily.efforts.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("推理强度", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                selectedFamily.efforts.forEach { eff ->
+                                    val active = selectedEffort == eff
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (active) c.accentContainer else c.surface)
+                                            .border(
+                                                0.8.dp,
+                                                if (active) c.accent else c.border,
+                                                RoundedCornerShape(999.dp)
+                                            )
+                                            .clickable { selectedEffort = eff }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = OrchestratorModelCatalog.effortDisplayName(eff),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (active) c.onAccentContainer else c.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val finalVal = if (selectedBase.isBlank()) {
+                            ""
+                        } else {
+                            val fam = families.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
+                            val eff = if (fam != null && selectedEffort in fam.efforts) selectedEffort else (fam?.defaultEffort ?: selectedEffort)
+                            if (eff.isNotBlank()) "$selectedBase-$eff" else selectedBase
+                        }
+                        val nextDraft = if (isPlanner) {
+                            draft.copy(orchestratorPlanner = finalVal)
+                        } else {
+                            draft.copy(orchestratorExecutor = finalVal)
+                        }
+                        onDraftChange(nextDraft)
+                        editingOrchRole = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { editingOrchRole = null }) { Text("取消", color = c.textSecondary) } }
         )
     }
 

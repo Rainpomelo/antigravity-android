@@ -2529,6 +2529,7 @@ fun PermissionApprovalDialog(
 private fun EffortParticleSlider(
     choices: List<ConfigChoice>,
     currentValue: String,
+    title: String = "推理强度",
     onSelect: (String) -> Unit
 ) {
     val c = agyColors()
@@ -2638,7 +2639,7 @@ private fun EffortParticleSlider(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "推理强度",
+                text = title,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = if (c.isDark) Color(0xFFF1F3F6) else c.textPrimary
@@ -2952,7 +2953,10 @@ fun ModelDropdownPopup(
     currentModelName: String,
     statusDotColor: Color,
     options: List<ConfigOption>,
+    orchestratorPlanner: String = "",
+    availableModels: List<ModelOption> = emptyList(),
     onSelectOption: (configId: String, value: String) -> Unit,
+    onSelectOrchestratorEffort: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val c = agyColors()
@@ -2982,6 +2986,9 @@ fun ModelDropdownPopup(
     }
     val thoughtOpt = remember(options) {
         options.firstOrNull { isThoughtOption(it) }
+    }
+    val isOrchestratorSelected = remember(modelOpt) {
+        modelOpt != null && OrchestratorModelCatalog.isOrchestratorModel(modelOpt.currentValue)
     }
     val extraShortControls = remember(options) {
         options.filter { opt ->
@@ -3059,7 +3066,6 @@ fun ModelDropdownPopup(
                                             if (!selected) {
                                                 onSelectOption(modelOpt.id, ch.value)
                                             }
-                                            onDismiss()
                                         }
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -3106,16 +3112,59 @@ fun ModelDropdownPopup(
                         }
                     }
 
-                    if (thoughtOpt != null && thoughtOpt.choices.isNotEmpty()) {
+                    // Unified single EffortParticleSlider slot so switching Normal <-> Orchestrator never unmounts/flickers
+                    val activeModelVal = modelOpt?.currentValue.orEmpty()
+                    val sliderTitle: String
+                    val sliderChoices: List<ConfigChoice>
+                    val sliderCurrent: String
+                    val sliderOnSelect: (String) -> Unit
+                    when {
+                        thoughtOpt != null && thoughtOpt.choices.isNotEmpty() -> {
+                            sliderTitle = "推理强度"
+                            sliderChoices = thoughtOpt.choices
+                            sliderCurrent = thoughtOpt.currentValue
+                            sliderOnSelect = { valId -> onSelectOption(thoughtOpt.id, valId) }
+                        }
+                        isOrchestratorSelected && onSelectOrchestratorEffort != null -> {
+                            val plannerBase = OrchestratorModelCatalog.resolvePlannerBase(activeModelVal, orchestratorPlanner)
+                            sliderTitle = "编排推理强度"
+                            sliderChoices = remember(plannerBase, availableModels) {
+                                OrchestratorModelCatalog.effortChoicesForBase(plannerBase, availableModels)
+                            }
+                            sliderCurrent = remember(orchestratorPlanner, plannerBase, availableModels) {
+                                OrchestratorModelCatalog.resolvePlannerEffort(orchestratorPlanner, plannerBase, availableModels)
+                            }
+                            sliderOnSelect = onSelectOrchestratorEffort
+                        }
+                        activeModelVal.isNotBlank() && !isOrchestratorSelected -> {
+                            sliderTitle = "推理强度"
+                            sliderChoices = remember(activeModelVal, availableModels) {
+                                OrchestratorModelCatalog.effortChoicesForBase(activeModelVal, availableModels)
+                            }
+                            sliderCurrent = remember(activeModelVal, availableModels) {
+                                OrchestratorModelCatalog.resolvePlannerEffort("", activeModelVal, availableModels)
+                            }
+                            sliderOnSelect = { valId -> onSelectOption("thought_level", valId) }
+                        }
+                        else -> {
+                            sliderTitle = "推理强度"
+                            sliderChoices = emptyList()
+                            sliderCurrent = ""
+                            sliderOnSelect = {}
+                        }
+                    }
+
+                    if (sliderChoices.isNotEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 6.dp)
                         ) {
                             EffortParticleSlider(
-                                choices = thoughtOpt.choices,
-                                currentValue = thoughtOpt.currentValue,
-                                onSelect = { valId -> onSelectOption(thoughtOpt.id, valId) }
+                                choices = sliderChoices,
+                                currentValue = sliderCurrent,
+                                title = sliderTitle,
+                                onSelect = sliderOnSelect
                             )
                         }
                     }
