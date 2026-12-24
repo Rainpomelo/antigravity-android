@@ -123,6 +123,19 @@ data class AttachedFile(
     val thumbnailBytes: ByteArray? = null
 )
 
+data class AttachedAudio(
+    val base64: String,
+    val mimeType: String = "audio/wav",
+    val durationMs: Long = 0L,
+    val localPath: String = ""
+)
+
+data class AudioAttachmentPreview(
+    val localPath: String,
+    val mimeType: String = "audio/wav",
+    val durationMs: Long = 0L
+)
+
 data class VideoAttachmentPreview(
     val uri: String,
     val mimeType: String = "video/mp4",
@@ -140,6 +153,7 @@ sealed class ChatMessage {
         val text: String,
         val imagePreviews: List<ByteArray> = emptyList(),
         val videoPreviews: List<VideoAttachmentPreview> = emptyList(),
+        val audioPreviews: List<AudioAttachmentPreview> = emptyList(),
         val attachedFileNames: List<String> = emptyList(),
         override val timestamp: Long = System.currentTimeMillis()
     ) : ChatMessage()
@@ -158,6 +172,7 @@ sealed class AcpEvent {
     data class UserChunk(val sessionId: String, val text: String) : AcpEvent()
     class UserImageChunk(val sessionId: String, val bytes: ByteArray) : AcpEvent()
     data class UserVideoChunk(val sessionId: String, val uri: String, val mimeType: String) : AcpEvent()
+    class UserAudioChunk(val sessionId: String, val bytes: ByteArray, val mimeType: String) : AcpEvent()
     data class AgentTextChunk(val sessionId: String, val text: String) : AcpEvent()
     data class AgentThoughtChunk(val sessionId: String, val text: String) : AcpEvent()
     data class ToolCallEvent(

@@ -37,6 +37,7 @@ class AgyEngineService : Service() {
     private var hasUnviewedCompletedReply: Boolean = false
     private var lastPostTimeMs: Long = 0L
     private var isInForegroundMode: Boolean = false
+    private var isOverlayOpen: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -119,10 +120,41 @@ class AgyEngineService : Service() {
                 onFollowUpPromptRequested?.invoke(prompt)
                 return START_NOT_STICKY
             }
+            ACTION_SHOW_OVERLAY -> {
+                isOverlayOpen = true
+                cancelLiveTaskNotification()
+                val shownTrue = AgyAccessibilityService.instance?.showFloatingOverlay() == true
+                if (!shownTrue) {
+                    val launched = runCatching {
+                        val fallback = Intent(this, LiveTaskOverlayActivity::class.java).apply {
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            )
+                        }
+                        startActivity(fallback)
+                        true
+                    }.getOrDefault(false)
+                    if (!launched) {
+                        handleOverlayVisibilityChanged(false)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_HIDE_OVERLAY -> {
+                AgyAccessibilityService.instance?.hideFloatingOverlay()
+                return START_NOT_STICKY
+            }
+            ACTION_OVERLAY_VISIBILITY_CHANGED -> {
+                val visible = intent.getBooleanExtra(EXTRA_OVERLAY_VISIBLE, false)
+                handleOverlayVisibilityChanged(visible)
+                return START_NOT_STICKY
+            }
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID)
-        if (!isMainActivityForeground && (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled())) {
+        if (!isMainActivityForeground && !isOverlayOpen && (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled())) {
             postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
         }
         return START_STICKY
@@ -164,10 +196,22 @@ class AgyEngineService : Service() {
 
     private fun syncIdleIslandState() {
         if (!liveRunning && !hasUnviewedCompletedReply) {
-            if (!isMainActivityForeground && isAlwaysShowIslandEnabled()) {
-                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
+            if (!isMainActivityForeground && !isOverlayOpen && isAlwaysShowIslandEnabled()) {
+                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
             } else {
                 cancelLiveTaskNotification()
+            }
+        }
+    }
+
+    private fun handleOverlayVisibilityChanged(visible: Boolean) {
+        if (visible) {
+            isOverlayOpen = true
+            cancelLiveTaskNotification()
+        } else {
+            isOverlayOpen = false
+            if (!isMainActivityForeground && (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled())) {
+                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
             }
         }
     }
@@ -175,8 +219,10 @@ class AgyEngineService : Service() {
     private fun handleForegroundChanged(inForeground: Boolean) {
         if (inForeground) {
             hasUnviewedCompletedReply = false
+            isOverlayOpen = false
+            AgyAccessibilityService.instance?.hideFloatingOverlay()
             cancelLiveTaskNotification()
-        } else {
+        } else if (!isOverlayOpen) {
             val snap = LiveTaskStateHolder.state.value
             val runningNow = liveRunning || snap.isRunning
             if (runningNow) {
@@ -214,6 +260,12 @@ class AgyEngineService : Service() {
             return
         }
 
+        if (isOverlayOpen) {
+            hasUnviewedCompletedReply = !isRunning
+            cancelLiveTaskNotification()
+            return
+        }
+
         if (isRunning) {
             hasUnviewedCompletedReply = false
             val now = System.currentTimeMillis()
@@ -237,9 +289,9 @@ class AgyEngineService : Service() {
         nm.cancel(NOTIF_ID)
     }
 
-    private fun postLiveTaskNotification(colorBitmap: Bitmap) {
+    private fun postLiveTaskNotification(colorBitmap: Bitmap, suppressFloat: Boolean = false) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val notif = buildSuperIslandNotification(colorBitmap)
+        val notif = buildSuperIslandNotification(colorBitmap, suppressFloat = suppressFloat)
         if (!isInForegroundMode) {
             val promoted = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -261,15 +313,11 @@ class AgyEngineService : Service() {
         }
     }
 
-    private fun buildSuperIslandNotification(colorBitmap: Bitmap): Notification {
-        val overlayIntent = PendingIntent.getActivity(
+    private fun buildSuperIslandNotification(colorBitmap: Bitmap, suppressFloat: Boolean = false): Notification {
+        val overlayIntent = PendingIntent.getService(
             this, 10,
-            Intent(this, LiveTaskOverlayActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                )
+            Intent(this, AgyEngineService::class.java).apply {
+                action = ACTION_SHOW_OVERLAY
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -293,7 +341,7 @@ class AgyEngineService : Service() {
             putParcelable(PIC_KEY_STAR, colorIcon)
         }
         val extras = Bundle().apply {
-            putString("miui.focus.param", buildFocusJson(resolvedTitle, resolvedBody, effectiveShortStatus, isStandby))
+            putString("miui.focus.param", buildFocusJson(resolvedTitle, resolvedBody, effectiveShortStatus, isStandby, suppressFloat))
             putBundle("miui.focus.pics", picsBundle)
             putBoolean("android.requestPromotedOngoing", true)
         }
@@ -336,7 +384,8 @@ class AgyEngineService : Service() {
         title: String,
         body: String,
         effectiveShortStatus: String,
-        isStandby: Boolean
+        isStandby: Boolean,
+        suppressFloat: Boolean = false
     ): String {
         val singleLineBody = body.replace('\n', ' ').take(60)
         val tickerText = if (singleLineBody.isNotBlank()) "$effectiveShortStatus · $singleLineBody" else effectiveShortStatus
@@ -345,7 +394,7 @@ class AgyEngineService : Service() {
                 put("protocol", 1)
                 put("enableFloat", true)
                 put("updatable", true)
-                put("islandFirstFloat", !isStandby)
+                put("islandFirstFloat", !isStandby && !suppressFloat)
                 put("ticker", tickerText)
                 put("tickerPic", PIC_KEY_STAR)
                 put("baseInfo", JSONObject().apply {
@@ -434,6 +483,9 @@ class AgyEngineService : Service() {
         const val ACTION_DISMISS_COMPLETED = "com.antigravity.mobile.ACTION_DISMISS_COMPLETED"
         const val ACTION_FOLLOW_UP_PROMPT = "com.antigravity.mobile.ACTION_FOLLOW_UP_PROMPT"
         const val ACTION_ALWAYS_ISLAND_CHANGED = "com.antigravity.mobile.ACTION_ALWAYS_ISLAND_CHANGED"
+        const val ACTION_SHOW_OVERLAY = "com.antigravity.mobile.ACTION_SHOW_OVERLAY"
+        const val ACTION_HIDE_OVERLAY = "com.antigravity.mobile.ACTION_HIDE_OVERLAY"
+        const val ACTION_OVERLAY_VISIBILITY_CHANGED = "com.antigravity.mobile.ACTION_OVERLAY_VISIBILITY_CHANGED"
 
         const val EXTRA_STATUS = "extra_status"
         const val EXTRA_SHORT_STATUS = "extra_short_status"
@@ -442,6 +494,7 @@ class AgyEngineService : Service() {
         const val EXTRA_PROGRESS = "extra_progress"
         const val EXTRA_IS_RUNNING = "extra_is_running"
         const val EXTRA_IN_FOREGROUND = "extra_in_foreground"
+        const val EXTRA_OVERLAY_VISIBLE = "extra_overlay_visible"
         const val EXTRA_PROMPT = "extra_prompt"
 
         @Volatile
@@ -454,6 +507,7 @@ class AgyEngineService : Service() {
         var onUserStopRequested: (() -> Unit)? = null
         var onTaskCancelRequested: (() -> Unit)? = null
         var onFollowUpPromptRequested: ((String) -> Unit)? = null
+        var onAudioPromptRequested: ((AttachedAudio) -> Unit)? = null
         var onAttachImageUriRequested: ((android.net.Uri) -> Unit)? = null
         var onAttachFileUriRequested: ((android.net.Uri) -> Unit)? = null
         var onRemoveAttachedImageRequested: ((Int) -> Unit)? = null
@@ -473,6 +527,15 @@ class AgyEngineService : Service() {
             if (!isServiceAlive) return
             val intent = Intent(context, AgyEngineService::class.java).apply {
                 action = ACTION_ALWAYS_ISLAND_CHANGED
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun notifyOverlayVisibility(context: Context, visible: Boolean) {
+            if (!isServiceAlive) return
+            val intent = Intent(context, AgyEngineService::class.java).apply {
+                action = ACTION_OVERLAY_VISIBILITY_CHANGED
+                putExtra(EXTRA_OVERLAY_VISIBLE, visible)
             }
             runCatching { context.startService(intent) }
         }
@@ -554,6 +617,13 @@ class AgyEngineService : Service() {
                     putExtra(EXTRA_PROMPT, clean)
                 }
                 runCatching { context.startService(intent) }
+            }
+        }
+
+        fun sendAudioPrompt(context: Context, audio: AttachedAudio) {
+            val cb = onAudioPromptRequested
+            if (cb != null) {
+                Handler(Looper.getMainLooper()).post { cb.invoke(audio) }
             }
         }
 

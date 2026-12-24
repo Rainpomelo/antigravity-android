@@ -24,7 +24,21 @@ data class LiveTaskSnapshot(
     val attachedImages: List<AttachedImage> = emptyList(),
     val attachedFiles: List<AttachedFile> = emptyList(),
     val summaryText: String = "",
-    val progress: Int = 0
+    val progress: Int = 0,
+    val executionMode: ExecutionMode = ExecutionMode.NORMAL,
+    val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.WARN_CLOSE,
+    val voiceTriggerMode: VoiceTriggerMode = VoiceTriggerMode.HOLD_TO_TALK,
+    val activeModelName: String = "",
+    val overlayFeedback: String = ""
+)
+
+data class OverlayVisibilityState(
+    val visible: Boolean = false,
+    val isTrueOverlay: Boolean = false,
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0
 )
 
 object LiveTaskStateHolder {
@@ -32,8 +46,58 @@ object LiveTaskStateHolder {
     private val _state = MutableStateFlow(LiveTaskSnapshot())
     val state: StateFlow<LiveTaskSnapshot> = _state.asStateFlow()
 
+    private val _overlayVisibility = MutableStateFlow(OverlayVisibilityState())
+    val overlayVisibility: StateFlow<OverlayVisibilityState> = _overlayVisibility.asStateFlow()
+
+    fun setOverlayVisibility(
+        visible: Boolean,
+        isTrueOverlay: Boolean,
+        left: Int = 0,
+        top: Int = 0,
+        right: Int = 0,
+        bottom: Int = 0
+    ) {
+        _overlayVisibility.value = OverlayVisibilityState(
+            visible = visible,
+            isTrueOverlay = isTrueOverlay,
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom
+        )
+    }
+
+    fun updateOverlayPrefs(
+        executionMode: ExecutionMode,
+        conflictMode: OverlayConflictMode,
+        voiceTriggerMode: VoiceTriggerMode,
+        activeModelName: String = _state.value.activeModelName
+    ) {
+        _state.update { cur ->
+            if (cur.executionMode == executionMode &&
+                cur.overlayConflictMode == conflictMode &&
+                cur.voiceTriggerMode == voiceTriggerMode &&
+                cur.activeModelName == activeModelName
+            ) {
+                cur
+            } else {
+                cur.copy(
+                    executionMode = executionMode,
+                    overlayConflictMode = conflictMode,
+                    voiceTriggerMode = voiceTriggerMode,
+                    activeModelName = activeModelName
+                )
+            }
+        }
+    }
+
+    fun setOverlayFeedback(msg: String) {
+        _state.update { it.copy(overlayFeedback = msg) }
+    }
+
     fun startTurn(userPrompt: String) {
         val cleanSummary = userPrompt.trim().replace('\n', ' ').ifEmpty { "处理附件中" }.take(40)
+        val prev = _state.value
         _state.value = LiveTaskSnapshot(
             isRunning = true,
             shortStatus = "思考中",
@@ -41,7 +105,12 @@ object LiveTaskStateHolder {
             thoughtText = "",
             toolSteps = emptyList(),
             summaryText = cleanSummary,
-            progress = 15
+            progress = 15,
+            messages = prev.messages,
+            executionMode = prev.executionMode,
+            overlayConflictMode = prev.overlayConflictMode,
+            voiceTriggerMode = prev.voiceTriggerMode,
+            activeModelName = prev.activeModelName
         )
     }
 
@@ -157,7 +226,13 @@ object LiveTaskStateHolder {
 
     fun clear() {
         _state.update { cur ->
-            LiveTaskSnapshot(messages = cur.messages)
+            LiveTaskSnapshot(
+                messages = cur.messages,
+                executionMode = cur.executionMode,
+                overlayConflictMode = cur.overlayConflictMode,
+                voiceTriggerMode = cur.voiceTriggerMode,
+                activeModelName = cur.activeModelName
+            )
         }
     }
 

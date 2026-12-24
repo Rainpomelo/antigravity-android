@@ -426,6 +426,23 @@ class AcpClient(private val context: Context) {
                         if (uri.isNotEmpty()) {
                             _events.emit(AcpEvent.UserVideoChunk(sid, uri, mime.ifBlank { "video/mp4" }))
                         }
+                    } else if (content != null && (contentType == "audio" || (contentType == "resource" && mime.startsWith("audio/")))) {
+                        val b64 = content.optString("data", "").trim()
+                        val audioBytes = if (b64.isNotEmpty()) {
+                            runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                        } else {
+                            val uri = content.optString("uri", "")
+                                .ifBlank { content.optJSONObject("resource")?.optString("uri").orEmpty() }
+                                .removePrefix("file://").trim()
+                            if (uri.isNotEmpty() && !uri.contains("..")) {
+                                runCatching {
+                                    File(uri).takeIf { it.isFile && it.length() in 1L..(10L * 1024L * 1024L) }?.readBytes()
+                                }.getOrNull()
+                            } else null
+                        }
+                        if (audioBytes != null && audioBytes.isNotEmpty()) {
+                            _events.emit(AcpEvent.UserAudioChunk(sid, audioBytes, mime.ifBlank { "audio/wav" }))
+                        }
                     } else {
                         val txt = extractBlockText(content)
                         if (txt.isNotEmpty()) _events.emit(AcpEvent.UserChunk(sid, txt))
@@ -924,7 +941,8 @@ class AcpClient(private val context: Context) {
         sessionId: String,
         text: String,
         images: List<AttachedImage>,
-        files: List<AttachedFile> = emptyList()
+        files: List<AttachedFile> = emptyList(),
+        audios: List<AttachedAudio> = emptyList()
     ): Result<PromptResult> = runCatching {
         val blocks = JSONArray()
         if (text.isNotBlank()) {
@@ -948,6 +966,13 @@ class AcpClient(private val context: Context) {
                 put("type", "image")
                 put("data", img.base64)
                 put("mimeType", img.mimeType)
+            })
+        }
+        audios.forEach { aud ->
+            blocks.put(JSONObject().apply {
+                put("type", "audio")
+                put("data", aud.base64)
+                put("mimeType", aud.mimeType)
             })
         }
         val params = JSONObject().apply {

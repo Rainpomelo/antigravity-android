@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.core.Animatable
@@ -48,6 +49,26 @@ class MainActivity : ComponentActivity() {
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val audioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private val overlayMediaPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachMediaUri(uri)
+        }
+    }
+
+    private val overlayFilePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachFileUri(uri)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -137,6 +158,28 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyOverlayHandoffTransitionIfNeeded(targetIntent: Intent?) {
+        if (targetIntent?.getBooleanExtra(EXTRA_REQUEST_AUDIO_PERMISSION, false) == true) {
+            targetIntent.removeExtra(EXTRA_REQUEST_AUDIO_PERMISSION)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        val pickKind = targetIntent?.getStringExtra(EXTRA_PICK_MEDIA)
+        if (!pickKind.isNullOrBlank()) {
+            targetIntent.removeExtra(EXTRA_PICK_MEDIA)
+            if (pickKind == "file") {
+                overlayFilePickerLauncher.launch(arrayOf("*/*"))
+            } else {
+                val mediaType = when (pickKind) {
+                    "video" -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                    "image" -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                    else -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                }
+                overlayMediaPickerLauncher.launch(PickVisualMediaRequest(mediaType))
+            }
+        }
         val fromOverlay = targetIntent?.getBooleanExtra(EXTRA_FROM_OVERLAY_EXPAND, false) == true
         if (!fromOverlay) return
         targetIntent?.removeExtra(EXTRA_FROM_OVERLAY_EXPAND)
@@ -151,5 +194,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_FROM_OVERLAY_EXPAND = "extra_from_overlay_expand"
+        const val EXTRA_REQUEST_AUDIO_PERMISSION = "extra_request_audio_permission"
+        const val EXTRA_PICK_MEDIA = "extra_pick_media"
     }
 }

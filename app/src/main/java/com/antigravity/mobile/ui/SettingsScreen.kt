@@ -1,8 +1,13 @@
 package com.antigravity.mobile.ui
 
+import android.Manifest
+import android.app.Activity
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -96,6 +101,9 @@ fun SettingsScreen(
     onThemeChangeImmediate: (ThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
+    onToggleShowContextIndicator: (Boolean) -> Unit,
+    onOverlayConflictModeChange: (OverlayConflictMode) -> Unit,
+    onVoiceTriggerModeChange: (VoiceTriggerMode) -> Unit,
     onLightPaletteChange: (ModeColorPalette) -> Unit,
     onDarkPaletteChange: (ModeColorPalette) -> Unit,
     onParticleConfigChange: (ParticleBackgroundConfig) -> Unit,
@@ -324,6 +332,13 @@ fun SettingsScreen(
                         onToggleDynamicColor = onToggleDynamicColor,
                         alwaysShowSuperIsland = uiState.alwaysShowSuperIsland,
                         onToggleAlwaysShowSuperIsland = onToggleAlwaysShowSuperIsland,
+                        showContextIndicator = uiState.showContextIndicator,
+                        onToggleShowContextIndicator = onToggleShowContextIndicator,
+                        isRootMode = uiState.mode == ExecutionMode.ROOT,
+                        overlayConflictMode = uiState.overlayConflictMode,
+                        onOverlayConflictModeChange = onOverlayConflictModeChange,
+                        voiceTriggerMode = uiState.voiceTriggerMode,
+                        onVoiceTriggerModeChange = onVoiceTriggerModeChange,
                         lightPalette = uiState.lightPalette,
                         darkPalette = uiState.darkPalette,
                         onLightPaletteChange = onLightPaletteChange,
@@ -581,6 +596,31 @@ private fun Hairline() {
 }
 
 @Composable
+private fun OverlayFocusNoteRow() {
+    val c = agyColors()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 9.5.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text("浮窗焦点说明", fontSize = 13.5.sp, color = c.textPrimary)
+        Text(
+            text = "不会丢：开关、拖动、折叠浮窗，展开 +，语音直发，只切到输入栏，停止任务，Root 穿透操作。",
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = c.textMuted
+        )
+        Text(
+            text = "会丢：点进输入框打字（发送、点外侧、返回或切回语音后恢复）；从 + 选图片、视频或文件；首次申请录音权限；点右上角回主界面。",
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = c.textMuted
+        )
+    }
+}
+
+@Composable
 private fun OptionPickerDialog(
     title: String,
     options: List<Pair<String, String>>,
@@ -707,6 +747,13 @@ private fun GeneralTab(
     onToggleDynamicColor: (Boolean) -> Unit,
     alwaysShowSuperIsland: Boolean,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
+    showContextIndicator: Boolean,
+    onToggleShowContextIndicator: (Boolean) -> Unit,
+    isRootMode: Boolean,
+    overlayConflictMode: OverlayConflictMode,
+    onOverlayConflictModeChange: (OverlayConflictMode) -> Unit,
+    voiceTriggerMode: VoiceTriggerMode,
+    onVoiceTriggerModeChange: (VoiceTriggerMode) -> Unit,
     lightPalette: ModeColorPalette,
     darkPalette: ModeColorPalette,
     onLightPaletteChange: (ModeColorPalette) -> Unit,
@@ -806,6 +853,29 @@ private fun GeneralTab(
                     checked = alwaysShowSuperIsland,
                     onCheckedChange = onToggleAlwaysShowSuperIsland
                 )
+                Hairline()
+                SettingToggleRow(
+                    title = "显示上下文占用",
+                    subtitle = "在输入栏显示上下文百分比圆环，关闭后仍可用 /context 查看",
+                    checked = showContextIndicator,
+                    onCheckedChange = onToggleShowContextIndicator
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "浮窗冲突处理",
+                    subtitle = "当前${if (isRootMode) "ROOT" else "普通"}模式 · ${overlayConflictMode.shortHint}",
+                    valueText = overlayConflictMode.label,
+                    onClick = { activePicker = "overlayConflict" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "浮窗语音触发方式",
+                    subtitle = voiceTriggerMode.shortHint,
+                    valueText = voiceTriggerMode.label,
+                    onClick = { activePicker = "voiceTrigger" }
+                )
+                Hairline()
+                OverlayFocusNoteRow()
             }
         }
 
@@ -890,6 +960,26 @@ private fun GeneralTab(
             options = ThemeMode.entries.map { it.name to it.label },
             selected = themeMode.name,
             onSelect = { onThemeChange(ThemeMode.valueOf(it)) },
+            onDismiss = { activePicker = null }
+        )
+        "overlayConflict" -> OptionPickerDialog(
+            title = "浮窗冲突处理（${if (isRootMode) "ROOT" else "普通"}模式）",
+            options = listOf(
+                OverlayConflictMode.WARN_CLOSE.name to "提示关闭 · 拦住误点并等关窗",
+                OverlayConflictMode.PASSTHROUGH.name to "穿透避让 · 无需关浮窗自动穿透"
+            ),
+            selected = overlayConflictMode.name,
+            onSelect = { onOverlayConflictModeChange(OverlayConflictMode.valueOf(it)) },
+            onDismiss = { activePicker = null }
+        )
+        "voiceTrigger" -> OptionPickerDialog(
+            title = "浮窗语音触发方式",
+            options = listOf(
+                VoiceTriggerMode.HOLD_TO_TALK.name to "按住说话 · 松开发送，上滑取消",
+                VoiceTriggerMode.TAP_TO_TOGGLE.name to "点击开始/发送 · 再点即发"
+            ),
+            selected = voiceTriggerMode.name,
+            onSelect = { onVoiceTriggerModeChange(VoiceTriggerMode.valueOf(it)) },
             onDismiss = { activePicker = null }
         )
         "apiKey" -> TextInputDialog(
@@ -1957,6 +2047,26 @@ private fun PermissionsTab(
     var autoKeepAcc by remember { mutableStateOf(prefs.autoKeepAccessibility) }
     val accConnected by AgyAccessibilityService.connectedFlow.collectAsState()
     var localRefreshTick by remember { mutableIntStateOf(0) }
+    var micReqStartMs by remember { mutableLongStateOf(0L) }
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        localRefreshTick++
+        if (!granted) {
+            val act = context as? Activity
+            val skippedDialog = (System.currentTimeMillis() - micReqStartMs) < 350L
+            val rationale = act?.let {
+                ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
+            } ?: true
+            if (skippedDialog && !rationale) {
+                DevicePermissionHelper.openPermissionSettings(
+                    context = context,
+                    id = DevicePermissionHelper.ID_MICROPHONE,
+                    currentlyGranted = false
+                )
+            }
+        }
+    }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -2036,7 +2146,7 @@ private fun PermissionsTab(
                     CollapsiblePermissionCardHeader(
                         icon = Icons.Rounded.VerifiedUser,
                         title = "普通授权",
-                        subtitle = "通知、文件访问、无障碍检测与后台保活权限",
+                        subtitle = "通知、麦克风、文件访问、无障碍与后台保活权限",
                         grantedCount = normalGranted,
                         totalCount = normalTotal,
                         isChecking = false,
@@ -2054,14 +2164,21 @@ private fun PermissionsTab(
                                 DevicePermissionRow(
                                     item = item,
                                     onClick = {
-                                        if (item.id == DevicePermissionHelper.ID_ACCESSIBILITY) {
-                                            showAccControlDialog = true
-                                        } else {
-                                            DevicePermissionHelper.openPermissionSettings(
-                                                context = context,
-                                                id = item.id,
-                                                currentlyGranted = item.granted
-                                            )
+                                        when {
+                                            item.id == DevicePermissionHelper.ID_ACCESSIBILITY -> {
+                                                showAccControlDialog = true
+                                            }
+                                            item.id == DevicePermissionHelper.ID_MICROPHONE && item.granted != true -> {
+                                                micReqStartMs = System.currentTimeMillis()
+                                                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                            else -> {
+                                                DevicePermissionHelper.openPermissionSettings(
+                                                    context = context,
+                                                    id = item.id,
+                                                    currentlyGranted = item.granted
+                                                )
+                                            }
                                         }
                                     }
                                 )

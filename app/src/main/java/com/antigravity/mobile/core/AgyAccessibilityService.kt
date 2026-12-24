@@ -34,9 +34,12 @@ class AgyAccessibilityService : AccessibilityService() {
         val origH: Int
     )
 
+    private var floatingOverlay: FloatingOverlayManager? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        floatingOverlay = FloatingOverlayManager(this)
         _connectedFlow.value = true
     }
 
@@ -49,6 +52,8 @@ class AgyAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        floatingOverlay?.hideImmediate()
+        floatingOverlay = null
         if (instance === this) {
             instance = null
             _connectedFlow.value = false
@@ -57,11 +62,27 @@ class AgyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        floatingOverlay?.hideImmediate()
+        floatingOverlay = null
         if (instance === this) {
             instance = null
             _connectedFlow.value = false
         }
         super.onDestroy()
+    }
+
+    fun showFloatingOverlay(): Boolean {
+        val mgr = floatingOverlay ?: return false
+        mgr.show()
+        return true
+    }
+
+    fun hideFloatingOverlay() {
+        floatingOverlay?.hideAnimated()
+    }
+
+    fun setOverlayPassthrough(enable: Boolean, hideVisual: Boolean): Boolean {
+        return floatingOverlay?.setPassthrough(enable, hideVisual) ?: false
     }
 
     @Volatile

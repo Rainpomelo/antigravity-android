@@ -601,7 +601,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
 }
 
 @Composable
-private fun formatInline(raw: String, baseFontSizeSp: Float = 14.5f): AnnotatedString {
+private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedString {
     val c = agyColors()
     val context = LocalContext.current
     val previewController = LocalMediaPreviewState.current
@@ -625,18 +625,18 @@ fun MarkdownText(
 ) {
     val c = agyColors()
     val blocks = remember(text) { parseMarkdownBlocks(text) }
-    val bodySizeSp = 14.5f
+    val bodySizeSp = 16f
     val bodyColor = if (c.isDark) Color(0xFFD2D5DA) else Color(0xFF282A2E)
     val strongColor = if (c.isDark) Color(0xFFF3F4F6) else Color(0xFF111318)
     val bodyStyle = TextStyle(
         fontSize = bodySizeSp.sp,
-        lineHeight = 25.5.sp,
+        lineHeight = 27.5.sp,
         letterSpacing = 0.15.sp,
         color = bodyColor
     )
     val sectionHeaderStyle = TextStyle(
-        fontSize = 15.sp,
-        lineHeight = 23.5.sp,
+        fontSize = 16.5.sp,
+        lineHeight = 25.5.sp,
         letterSpacing = 0.sp,
         fontWeight = FontWeight.SemiBold,
         color = strongColor
@@ -684,10 +684,10 @@ fun MarkdownText(
                 is MdBlock.Table -> MarkdownTableView(headers = block.headers, rows = block.rows)
                 is MdBlock.Heading -> {
                     val (sizeSp, lineSp, weight, letterSp) = when (block.level) {
-                        1 -> Quad(19.5f, 28f, FontWeight.Bold, -0.2f)
-                        2 -> Quad(17f, 25f, FontWeight.Bold, -0.1f)
-                        3 -> Quad(15.5f, 24f, FontWeight.SemiBold, 0f)
-                        else -> Quad(14.5f, 23f, FontWeight.SemiBold, 0f)
+                        1 -> Quad(21f, 30f, FontWeight.Bold, -0.2f)
+                        2 -> Quad(18.5f, 27f, FontWeight.Bold, -0.1f)
+                        3 -> Quad(17f, 26f, FontWeight.SemiBold, 0f)
+                        else -> Quad(16f, 24.5f, FontWeight.SemiBold, 0f)
                     }
                     Text(
                         text = formatInline(block.text, baseFontSizeSp = sizeSp),
@@ -724,10 +724,10 @@ fun MarkdownText(
                                 Spacer(Modifier.height(4.dp))
                             } else {
                                 Text(
-                                    text = formatInline(ql, baseFontSizeSp = 14f),
+                                    text = formatInline(ql, baseFontSizeSp = 15.5f),
                                     style = bodyStyle.copy(
-                                        fontSize = 14.sp,
-                                        lineHeight = 23.5.sp,
+                                        fontSize = 15.5.sp,
+                                        lineHeight = 25.5.sp,
                                         color = c.textSecondary
                                     )
                                 )
@@ -752,8 +752,8 @@ fun MarkdownText(
                         Text(
                             text = bulletGlyph,
                             color = bulletColor,
-                            fontSize = if (block.depth == 0) 14.5.sp else 13.sp,
-                            lineHeight = 25.5.sp,
+                            fontSize = if (block.depth == 0) 16.sp else 14.5.sp,
+                            lineHeight = 27.5.sp,
                             modifier = Modifier.width(15.dp)
                         )
                         Text(
@@ -765,8 +765,8 @@ fun MarkdownText(
                 }
                 is MdBlock.NumberedItem -> {
                     val indentDp = (block.depth * 16).dp
-                    val itemBaseSp = if (isCurrHeader) 15f else bodySizeSp
-                    val itemLineSp = if (isCurrHeader) 23.5f else 25.5f
+                    val itemBaseSp = if (isCurrHeader) 16.5f else bodySizeSp
+                    val itemLineSp = if (isCurrHeader) 25.5.sp else 27.5.sp
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -777,7 +777,7 @@ fun MarkdownText(
                             text = block.marker,
                             color = if (isCurrHeader) strongColor.copy(alpha = 0.9f) else c.textSecondary,
                             fontSize = itemBaseSp.sp,
-                            lineHeight = itemLineSp.sp,
+                            lineHeight = itemLineSp,
                             fontWeight = if (isCurrHeader) FontWeight.SemiBold else FontWeight.Medium,
                             style = TextStyle(fontFeatureSettings = "tnum"),
                             modifier = Modifier.widthIn(min = 22.dp).padding(end = 4.dp)
@@ -790,7 +790,7 @@ fun MarkdownText(
                     }
                 }
                 is MdBlock.TextLine -> Text(
-                    text = formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 15f else bodySizeSp),
+                    text = formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 16.5f else bodySizeSp),
                     style = if (isCurrHeader) sectionHeaderStyle else bodyStyle
                 )
             }
@@ -823,10 +823,10 @@ private fun MarkdownTableView(
         ) {
             for (col in 0 until colCount) {
                 Text(
-                    text = formatInline(headers.getOrElse(col) { "" }, baseFontSizeSp = 13f),
+                    text = formatInline(headers.getOrElse(col) { "" }, baseFontSizeSp = 14.5f),
                     style = TextStyle(
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
+                        fontSize = 14.5.sp,
+                        lineHeight = 21.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = c.textPrimary
                     ),
@@ -847,10 +847,10 @@ private fun MarkdownTableView(
             ) {
                 for (col in 0 until colCount) {
                     Text(
-                        text = formatInline(row.getOrElse(col) { "" }, baseFontSizeSp = 13f),
+                        text = formatInline(row.getOrElse(col) { "" }, baseFontSizeSp = 14.5f),
                         style = TextStyle(
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
+                            fontSize = 14.5.sp,
+                            lineHeight = 21.sp,
                             color = c.textSecondary
                         ),
                         modifier = Modifier
@@ -925,8 +925,8 @@ private fun CodeBlockView(lang: String, code: String) {
         }
         Text(
             text = code,
-            fontSize = 12.5.sp,
-            lineHeight = 20.sp,
+            fontSize = 13.5.sp,
+            lineHeight = 21.5.sp,
             fontFamily = FontFamily.Monospace,
             color = c.textPrimary,
             modifier = Modifier

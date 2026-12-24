@@ -14,7 +14,7 @@ Antigravity CLI 的原生 Android 客户端（Jetpack Compose，ARM64）。
 - **对话与工具链交互**：支持 Markdown 排版渲染、思维链与工具执行时间线（分类摘要与分段计时）、图片/视频全屏预览、文本及大文件附件（2 MB 内联 / 200 MB 分流）、`/` 斜杠命令补全，以及按工作区分组的多会话管理（置顶、重命名、删除、附加目录）。
 - **模型与权限控制**：顶部弹窗可切换模型与推理强度（动态粒子滑块），输入栏支持快速切换审批策略（Turbo / 默认询问 / 自动改文件 / 仅规划）。
 - **内核热更新与用量统计**：内置 SHA-512 校验的 CLI 内核热更新与更新日志摘要，支持上下文占用统计、缓存命中率、`/compact` 压缩及实时账号额度查询。
-- **手机操控与悬浮任务窗**：结合无障碍服务 / Root 工具与实时任务悬浮窗（`LiveTaskOverlayActivity`），方便任务执行与状态查看。
+- **手机操控与悬浮任务窗**：结合无障碍服务 / Root 工具与 `TYPE_ACCESSIBILITY_OVERLAY` 快捷浮窗（支持原生语音直发、图片/视频/文件选择、Root 穿透避让及焦点说明），方便在不切出当前应用的情况下查看进度与发指令。
 - **自定义外观与设置中心**：支持深浅色、动态取色、自定义配色方案、可选 OpenGL ES 3.0 粒子背景及独立软光玻璃顶栏；提供 MCP、插件、Skills、全局规则、Hooks 与代理配置管理。
 
 ## 直接安装
@@ -55,3 +55,9 @@ gradle assembleRelease
 - `app/src/main/java/com/antigravity/mobile/core/`：ACP 通信客户端、CLI 生命周期与热更新、无障碍/手机控制服务、配置持久化。
 - `app/src/main/java/com/antigravity/mobile/ui/`：主对话界面、设置中心、主题、动画及粒子/玻璃组件。
 - `app/src/main/jniLibs/arm64-v8a/`：随包携带的 ARM64 底层辅助工具二进制。
+
+## 开源协议
+
+- 本仓库客户端源码采用 [MIT License](LICENSE) 开源。
+- `libagy.so`（Antigravity CLI）版权归其权利人（Google）所有，不随源码仓库分发，仅在使用时从官方源拉取。
+- 随包辅助工具二进制（`librg.so`、`libbash.so`、`libjq.so`、`libbusybox.so`、`libphonectl.so`）适用各自原有的开源协议。

@@ -63,6 +63,9 @@ data class MainUiState(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val useDynamicColor: Boolean = false,
     val alwaysShowSuperIsland: Boolean = false,
+    val showContextIndicator: Boolean = true,
+    val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.WARN_CLOSE,
+    val voiceTriggerMode: VoiceTriggerMode = VoiceTriggerMode.HOLD_TO_TALK,
     val lightPalette: ModeColorPalette = ModeColorPalette(),
     val darkPalette: ModeColorPalette = ModeColorPalette(),
     val particleConfig: ParticleBackgroundConfig = ParticleBackgroundConfig(),
@@ -108,6 +111,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             themeMode = prefs.themeMode,
             useDynamicColor = prefs.useDynamicColor,
             alwaysShowSuperIsland = prefs.alwaysShowSuperIsland,
+            showContextIndicator = prefs.showContextIndicator,
+            overlayConflictMode = prefs.getOverlayConflictMode(initialMode),
+            voiceTriggerMode = prefs.voiceTriggerMode,
             lightPalette = prefs.lightPalette,
             darkPalette = prefs.darkPalette,
             particleConfig = prefs.particleConfig,
@@ -115,6 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gcpLocation = prefs.gcpLocation,
             cliUpdate = CliUpdateState(
                 currentVersion = initialSpec.version,
+                previousVersion = AgyBinaryResolver.getPreviousVersion(application),
                 isHotUpdated = initialSpec.isHotUpdated
             )
         )
@@ -156,8 +163,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class QueuedPrompt(
         val text: String,
         val images: List<AttachedImage>,
-        val files: List<AttachedFile>
+        val files: List<AttachedFile>,
+        val audios: List<AttachedAudio> = emptyList()
     )
+
+    private var lastNotifiedOverlayVisible = false
+    private var lastNotifiedOverlayPolicy: OverlayConflictMode? = null
 
     private val pendingSteeringQueue = ArrayDeque<QueuedPrompt>()
     private var lastQuotaRefreshMs: Long = 0L
@@ -576,12 +587,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onFollowUpPromptRequested = { txt ->
             viewModelScope.launch { sendSteeringMessage(txt) }
         }
+        AgyEngineService.onAudioPromptRequested = { audio ->
+            viewModelScope.launch { sendAudioPrompt(audio) }
+        }
         AgyEngineService.onAttachImageUriRequested = { uri -> attachImageUri(uri) }
         AgyEngineService.onAttachFileUriRequested = { uri -> attachFileUri(uri) }
         AgyEngineService.onRemoveAttachedImageRequested = { idx -> removeAttachedImage(idx) }
         AgyEngineService.onRemoveAttachedFileRequested = { idx -> removeAttachedFile(idx) }
         viewModelScope.launch {
             _uiState.collect { st ->
+                val activeModelOpt = st.configOptions.firstOrNull {
+                    it.category == "model" || it.id.contains("model", ignoreCase = true)
+                }
+                val activeModelLabel = activeModelOpt?.choices?.firstOrNull { it.value == activeModelOpt.currentValue }?.name
+                    ?: activeModelOpt?.currentValue.orEmpty()
+                LiveTaskStateHolder.updateOverlayPrefs(
+                    executionMode = st.mode,
+                    conflictMode = st.overlayConflictMode,
+                    voiceTriggerMode = st.voiceTriggerMode,
+                    activeModelName = activeModelLabel
+                )
                 LiveTaskStateHolder.syncConversation(
                     messages = st.messages,
                     isStreaming = st.isStreaming,
@@ -589,6 +614,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attachedFiles = st.attachedFiles
                 )
             }
+        }
+        @OptIn(kotlinx.coroutines.FlowPreview::class)
+        viewModelScope.launch {
+            LiveTaskStateHolder.overlayVisibility
+                .map { it.visible }
+                .distinctUntilChanged()
+                .debounce(500L)
+                .collect { visible ->
+                    val st = _uiState.value
+                    val hasActiveSession = st.isStreaming && st.currentSessionId != null
+                    if (visible) {
+                        if (hasActiveSession && !lastNotifiedOverlayVisible) {
+                            val policy = st.overlayConflictMode
+                            val note = if (policy == OverlayConflictMode.PASSTHROUGH) {
+                                "[系统状态] 悬浮窗已打开，当前已启用穿透避让，无需关闭浮窗；查看底层画面优先用 phone-ctl shot --app（普通 shot / tap / swipe 也会自动穿透避让）。"
+                            } else {
+                                "[系统状态] 悬浮窗已被打开，控制和查看会被遮挡，请立即提示用户关闭悬浮窗后再继续操作。"
+                            }
+                            lastNotifiedOverlayVisible = true
+                            lastNotifiedOverlayPolicy = policy
+                            sendSteeringMessage(note)
+                        }
+                    } else {
+                        if (lastNotifiedOverlayVisible) {
+                            val prevPolicy = lastNotifiedOverlayPolicy
+                            lastNotifiedOverlayVisible = false
+                            lastNotifiedOverlayPolicy = null
+                            if (prevPolicy == OverlayConflictMode.WARN_CLOSE && hasActiveSession) {
+                                sendSteeringMessage("[系统状态] 悬浮窗已被关闭，可继续正常控制和查看设备。")
+                            }
+                        }
+                    }
+                }
         }
         observeEvents()
         refreshAccountAndQuota(force = true)
@@ -612,6 +670,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is AcpEvent.UserVideoChunk -> {
                         if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
                             appendReplayedUserVideo(ev.uri, ev.mimeType)
+                        }
+                    }
+                    is AcpEvent.UserAudioChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
+                            appendReplayedUserAudio(ev.bytes, ev.mimeType)
                         }
                     }
                     is AcpEvent.AgentTextChunk -> {
@@ -986,6 +1049,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 mode = target,
+                overlayConflictMode = prefs.getOverlayConflictMode(target),
                 isSwitchingMode = true,
                 accountProfile = cachedProfile,
                 quotaSummary = cachedQuota,
@@ -1452,7 +1516,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         text: String,
         imgs: List<AttachedImage>,
         files: List<AttachedFile>,
-        appendUserMessage: Boolean
+        appendUserMessage: Boolean,
+        audios: List<AttachedAudio> = emptyList()
     ) {
         val myToken = nextTurnToken(sid)
         inFlightPrompts[sid] = 1
@@ -1479,12 +1544,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastLiveSpeedUpdateMs = 0L
             lastIslandUpdateMs = now
             activeAssistantId = assistantId
-            LiveTaskStateHolder.startTurn(text)
+            LiveTaskStateHolder.startTurn(text.ifEmpty { if (audios.isNotEmpty()) "语音指令" else "处理附件中" })
             AgyEngineService.updateLiveTask(
                 context = getApplication(),
                 shortStatus = "思考中",
                 title = "Antigravity",
-                detail = text.trim().ifEmpty { "处理附件中" }.take(36),
+                detail = text.trim().ifEmpty { if (audios.isNotEmpty()) "语音指令" else "处理附件中" }.take(36),
                 progress = 15,
                 isRunning = true
             )
@@ -1498,6 +1563,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     thumbnailBytes = f.thumbnailBytes
                 )
             }
+            val audioPreviews = audios.map { a ->
+                AudioAttachmentPreview(
+                    localPath = a.localPath,
+                    mimeType = a.mimeType,
+                    durationMs = a.durationMs
+                )
+            }
             val nonVideoFileNames = files.filterNot { it.isVideo && it.localPath.isNotBlank() }.map { it.name }
             val userMsg = if (appendUserMessage) {
                 ChatMessage.UserMessage(
@@ -1505,6 +1577,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     text = text,
                     imagePreviews = imgs.map { it.previewBytes },
                     videoPreviews = attachedVideosFromFiles,
+                    audioPreviews = audioPreviews,
                     attachedFileNames = nonVideoFileNames
                 )
             } else null
@@ -1555,6 +1628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             text = text,
             imgs = imgs,
             files = files,
+            audios = audios,
             isSteering = false
         )
     }
@@ -1565,10 +1639,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         text: String,
         imgs: List<AttachedImage>,
         files: List<AttachedFile>,
+        audios: List<AttachedAudio> = emptyList(),
         isSteering: Boolean
     ) {
         viewModelScope.launch {
-            val res = client.sendPrompt(sid, text, imgs, files)
+            val res = client.sendPrompt(sid, text, imgs, files, audios)
             res.onSuccess { promptRes ->
                 val hasRealUsage = promptRes.totalTokens > 0L || promptRes.outputTokens > 0L || promptRes.inputTokens > 0L
                 if (sessionTurnTokens[sid] == myToken && hasRealUsage) {
@@ -1617,7 +1692,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (sessionTurnTokens[sid] == myToken) {
                     if (isSteering) {
                         // Server rejected concurrent steering RPC; fall back to sending right after current turn finishes
-                        val queuedItem = QueuedPrompt(text = text, images = imgs, files = files)
+                        val queuedItem = QueuedPrompt(text = text, images = imgs, files = files, audios = audios)
                         if (_uiState.value.currentSessionId == sid) {
                             pendingSteeringQueue.addLast(queuedItem)
                         } else {
@@ -1652,7 +1727,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val combinedText = queued.mapNotNull { it.text.takeIf(String::isNotBlank) }.joinToString("\n")
                         val combinedImgs = queued.flatMap { it.images }
                         val combinedFiles = queued.flatMap { it.files }
-                        dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false)
+                        val combinedAudios = queued.flatMap { it.audios }
+                        dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false, audios = combinedAudios)
                     } else {
                         _uiState.update { it.copy(statusText = "${it.mode.label} · 就绪") }
                         if (backgroundSessions.isEmpty()) {
@@ -1669,7 +1745,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val combinedText = queued.mapNotNull { it.text.takeIf(String::isNotBlank) }.joinToString("\n")
                         val combinedImgs = queued.flatMap { it.images }
                         val combinedFiles = queued.flatMap { it.files }
-                        dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false)
+                        val combinedAudios = queued.flatMap { it.audios }
+                        dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false, audios = combinedAudios)
                     } else {
                         backgroundSessions.remove(sid)
                         if (backgroundSessions.isEmpty() && !_uiState.value.isStreaming) {
@@ -1682,6 +1759,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun sendAudioPrompt(audio: AttachedAudio) {
+        val st = _uiState.value
+        val sid = st.currentSessionId ?: run {
+            LiveTaskStateHolder.setOverlayFeedback("尚未建立会话，请先回到主界面登录或新建对话")
+            _uiState.update { it.copy(bannerMessage = "尚未建立会话，请先登录或重启引擎") }
+            return
+        }
+        persistSessionConfig(sid, st.configOptions)
+        if (!st.isStreaming) {
+            dispatchPromptTurn(
+                sid = sid,
+                text = "",
+                imgs = emptyList(),
+                files = emptyList(),
+                appendUserMessage = true,
+                audios = listOf(audio)
+            )
+            return
+        }
+        sendSteeringInternal(sid = sid, clean = "", imgs = emptyList(), files = emptyList(), audios = listOf(audio))
     }
 
     fun sendSteeringMessage(text: String) {
@@ -1698,14 +1797,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sendMessage(clean)
             return
         }
+        sendSteeringInternal(sid = sid, clean = clean, imgs = imgs, files = files, audios = emptyList())
+    }
 
+    private fun sendSteeringInternal(
+        sid: String,
+        clean: String,
+        imgs: List<AttachedImage>,
+        files: List<AttachedFile>,
+        audios: List<AttachedAudio>
+    ) {
         // agy acp v1.6.0 natively steers a running turn when another session/prompt is sent on the same session.
         // Keep the same turnToken and ref-count inFlightPrompts so an early return from prompt #1 never stops streaming.
         val now = System.currentTimeMillis()
         val myToken = sessionTurnTokens[sid] ?: nextTurnToken(sid)
         inFlightPrompts[sid] = (inFlightPrompts[sid] ?: 1) + 1
 
-        val noteText = clean.ifEmpty { "附加图片/文件 (${imgs.size + files.size})" }
+        val noteText = clean.ifEmpty {
+            if (audios.isNotEmpty()) "语音引导 (${AudioCaptureHelper.formatDuration(audios.first().durationMs)})"
+            else "附加图片/文件 (${imgs.size + files.size})"
+        }
         LiveTaskStateHolder.appendSteeringNote(noteText)
         val steerVideos = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
             VideoAttachmentPreview(
@@ -1716,12 +1827,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 thumbnailBytes = f.thumbnailBytes
             )
         }
+        val steerAudios = audios.map { a ->
+            AudioAttachmentPreview(
+                localPath = a.localPath,
+                mimeType = a.mimeType,
+                durationMs = a.durationMs
+            )
+        }
         val steerFileNames = files.filterNot { it.isVideo && it.localPath.isNotBlank() }.map { it.name }
         val userMsg = ChatMessage.UserMessage(
             id = UUID.randomUUID().toString(),
             text = clean,
             imagePreviews = imgs.map { it.previewBytes },
             videoPreviews = steerVideos,
+            audioPreviews = steerAudios,
             attachedFileNames = steerFileNames
         )
         val steerAssistantId = UUID.randomUUID().toString()
@@ -1743,8 +1862,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             cur.copy(
                 messages = closedPrev + userMsg + steerPlaceholder,
-                attachedImages = emptyList(),
-                attachedFiles = emptyList(),
+                attachedImages = if (audios.isEmpty()) emptyList() else cur.attachedImages,
+                attachedFiles = if (audios.isEmpty()) emptyList() else cur.attachedFiles,
                 isStreaming = true,
                 statusText = "${cur.mode.label} · 已插入引导"
             )
@@ -1756,6 +1875,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             text = clean,
             imgs = imgs,
             files = files,
+            audios = audios,
             isSteering = true
         )
     }
@@ -2496,6 +2616,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.setAlwaysShowSuperIsland(getApplication(), enabled)
     }
 
+    fun setShowContextIndicator(enabled: Boolean) {
+        prefs.showContextIndicator = enabled
+        _uiState.update { it.copy(showContextIndicator = enabled) }
+    }
+
+    fun setOverlayConflictMode(mode: OverlayConflictMode) {
+        val currentMode = _uiState.value.mode
+        prefs.setOverlayConflictMode(currentMode, mode)
+        _uiState.update { it.copy(overlayConflictMode = mode) }
+    }
+
+    fun setVoiceTriggerMode(mode: VoiceTriggerMode) {
+        prefs.voiceTriggerMode = mode
+        _uiState.update { it.copy(voiceTriggerMode = mode) }
+    }
+
     fun setLightPalette(palette: ModeColorPalette) {
         prefs.lightPalette = palette
         if (prefs.useDynamicColor && !palette.isDefault) {
@@ -2639,6 +2775,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         cliUpdate = it.cliUpdate.copy(
                             currentVersion = newVer,
+                            previousVersion = AgyBinaryResolver.getPreviousVersion(getApplication()),
                             isHotUpdated = true,
                             latestVersion = newVer,
                             hasUpdate = false,
@@ -2672,21 +2809,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCliToBundled() {
         if (_uiState.value.cliUpdate.isUpdating) return
-        AgyBinaryResolver.resetToBundled(getApplication())
-        val spec = AgyBinaryResolver.resolve(getApplication())
+        val spec = AgyBinaryResolver.rollbackToPrevious(getApplication())
+        val prevAfter = AgyBinaryResolver.getPreviousVersion(getApplication())
         val hasNewer = cachedManifest?.let { AgyBinaryResolver.compareSemVer(it.version, spec.version) > 0 } ?: false
+        val msg = if (spec.isHotUpdated) {
+            "已回退至上一个安装的版本 v${spec.version}"
+        } else {
+            "已回退至内置版本 v${spec.version}"
+        }
         _uiState.update {
             it.copy(
                 cliUpdate = it.cliUpdate.copy(
                     currentVersion = spec.version,
-                    isHotUpdated = false,
+                    previousVersion = prevAfter,
+                    isHotUpdated = spec.isHotUpdated,
                     hasUpdate = hasNewer,
                     errorMessage = null,
-                    statusMessage = "已还原为 APK 内置内核 v${spec.version}"
+                    statusMessage = msg
                 )
             )
         }
-        _settingsState.update { it.copy(feedbackMessage = "已还原为内置 CLI v${spec.version}") }
+        _settingsState.update { it.copy(feedbackMessage = msg) }
         loadCliUpdateChangelog(force = true)
         connectJob?.cancel()
         connectJob = null
@@ -2880,6 +3023,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     id = UUID.randomUUID().toString(),
                     text = "",
                     videoPreviews = listOf(item)
+                )
+            }
+        }
+    }
+
+    private fun appendReplayedUserAudio(bytes: ByteArray, mimeType: String) {
+        if (bytes.isEmpty()) return
+        val ext = when {
+            mimeType.contains("mp4") || mimeType.contains("m4a") -> "m4a"
+            mimeType.contains("aac") -> "aac"
+            mimeType.contains("ogg") -> "ogg"
+            mimeType.contains("mp3") || mimeType.contains("mpeg") -> "mp3"
+            else -> "wav"
+        }
+        val dir = java.io.File(getApplication<Application>().cacheDir, "audio_replay").apply { mkdirs() }
+        val file = java.io.File(dir, "replay_${System.nanoTime()}.$ext")
+        runCatching { file.writeBytes(bytes) }
+        val item = AudioAttachmentPreview(
+            localPath = if (file.isFile) file.absolutePath else "",
+            mimeType = mimeType.ifBlank { "audio/wav" },
+            durationMs = if (ext == "wav" && bytes.size > 44) ((bytes.size - 44).toLong() * 1000L / 32000L) else 0L
+        )
+        updateActiveMessages { msgs ->
+            val last = msgs.lastOrNull()
+            if (last is ChatMessage.UserMessage) {
+                msgs.dropLast(1) + last.copy(audioPreviews = last.audioPreviews + item)
+            } else {
+                activeAssistantId = null
+                msgs + ChatMessage.UserMessage(
+                    id = UUID.randomUUID().toString(),
+                    text = "",
+                    audioPreviews = listOf(item)
                 )
             }
         }

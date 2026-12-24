@@ -67,6 +67,7 @@ fun condenseChangelogBullet(raw: String): Pair<String, String> {
 
 data class CliUpdateState(
     val currentVersion: String = BUNDLED_CLI_VERSION,
+    val previousVersion: String? = null,
     val isHotUpdated: Boolean = false,
     val latestVersion: String? = null,
     val hasUpdate: Boolean = false,
@@ -144,6 +145,22 @@ object AgyBinaryResolver {
     private fun updatedVersionFile(context: Context): File =
         File(File(context.filesDir, "bin"), "agy-bin.version")
 
+    private fun previousBinaryFile(context: Context): File =
+        File(File(context.filesDir, "bin"), "agy-bin.prev")
+
+    private fun previousVersionFile(context: Context): File =
+        File(File(context.filesDir, "bin"), "agy-bin.prev.version")
+
+    fun getPreviousVersion(context: Context): String? {
+        val prevBin = previousBinaryFile(context)
+        val prevVer = runCatching { previousVersionFile(context).readText().trim() }.getOrDefault("")
+        return if (prevBin.exists() && prevBin.length() >= MIN_VALID_ELF_BYTES && prevVer.isNotBlank()) {
+            prevVer
+        } else {
+            null
+        }
+    }
+
     fun resolve(context: Context): BinaryLaunchSpec {
         val bundledPath = File(context.applicationInfo.nativeLibraryDir, "libagy.so").absolutePath
         val hotFile = updatedBinaryFile(context)
@@ -172,6 +189,34 @@ object AgyBinaryResolver {
     fun resetToBundled(context: Context) {
         runCatching { updatedBinaryFile(context).delete() }
         runCatching { updatedVersionFile(context).delete() }
+        runCatching { previousBinaryFile(context).delete() }
+        runCatching { previousVersionFile(context).delete() }
+    }
+
+    /**
+     * Rolls back to the backed-up previous hot-updated binary when present; otherwise falls back to APK built-in CLI.
+     */
+    fun rollbackToPrevious(context: Context): BinaryLaunchSpec {
+        val prevBin = previousBinaryFile(context)
+        val prevVerFile = previousVersionFile(context)
+        val prevVer = runCatching { prevVerFile.readText().trim() }.getOrDefault("")
+        val curBin = updatedBinaryFile(context)
+        val curVerFile = updatedVersionFile(context)
+
+        if (prevBin.exists() && prevBin.length() >= MIN_VALID_ELF_BYTES && prevVer.isNotBlank()) {
+            runCatching { curBin.delete() }
+            if (!prevBin.renameTo(curBin)) {
+                prevBin.copyTo(curBin, overwrite = true)
+                runCatching { prevBin.delete() }
+            }
+            curBin.setReadable(true, false)
+            curBin.setExecutable(true, false)
+            curVerFile.writeText(prevVer)
+            runCatching { prevVerFile.delete() }
+        } else {
+            resetToBundled(context)
+        }
+        return resolve(context)
     }
 
     fun compareSemVer(a: String, b: String): Int {
@@ -383,6 +428,8 @@ class AgyUpdater(private val context: Context) {
         val tmpBin = File(binDir, "agy-bin.new")
         val targetBin = File(binDir, "agy-bin")
         val targetVer = File(binDir, "agy-bin.version")
+        val prevBin = File(binDir, "agy-bin.prev")
+        val prevVer = File(binDir, "agy-bin.prev.version")
 
         try {
             onProgress(0.02f, "正在连接下载服务器...")
@@ -451,7 +498,25 @@ class AgyUpdater(private val context: Context) {
                 error("新内核自检失败 (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}")
             }
 
-            if (targetBin.exists()) targetBin.delete()
+            // Preserve currently installed hot-updated binary as one-step rollback backup
+            val oldVerStr = runCatching { targetVer.readText().trim() }.getOrDefault("")
+            if (targetBin.exists() &&
+                targetBin.length() >= 10L * 1024L * 1024L &&
+                oldVerStr.isNotBlank() &&
+                !oldVerStr.equals(manifest.version, ignoreCase = true)
+            ) {
+                runCatching { prevBin.delete() }
+                val moved = targetBin.renameTo(prevBin)
+                if (!moved) {
+                    targetBin.copyTo(prevBin, overwrite = true)
+                    targetBin.delete()
+                }
+                prevBin.setReadable(true, false)
+                prevBin.setExecutable(true, false)
+                prevVer.writeText(oldVerStr)
+            } else if (targetBin.exists()) {
+                targetBin.delete()
+            }
             if (!tmpBin.renameTo(targetBin)) {
                 tmpBin.copyTo(targetBin, overwrite = true)
                 tmpBin.delete()

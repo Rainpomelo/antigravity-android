@@ -370,6 +370,49 @@ fun UserMessageBubble(
                 onDismiss = { localPreviewIndex = -1 }
             )
         }
+        if (msg.audioPreviews.isNotEmpty()) {
+            val playingPath by AudioCaptureHelper.playingPath.collectAsState()
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.End,
+                modifier = Modifier.padding(bottom = if (msg.text.isNotBlank()) 6.dp else 0.dp)
+            ) {
+                msg.audioPreviews.forEach { aud ->
+                    val isPlaying = playingPath == aud.localPath && aud.localPath.isNotBlank()
+                    val canPlay = aud.localPath.isNotBlank() && java.io.File(aud.localPath).isFile
+                    val durLabel = if (aud.durationMs > 0L) AudioCaptureHelper.formatDuration(aud.durationMs) else "语音消息"
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp))
+                            .background(if (isPlaying) c.accentContainer else c.surfaceSubtle)
+                            .border(
+                                0.6.dp,
+                                if (isPlaying) c.accent.copy(alpha = 0.55f) else c.border.copy(alpha = 0.7f),
+                                RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp)
+                            )
+                            .clickable(enabled = canPlay) {
+                                AudioCaptureHelper.togglePlayback(aud.localPath)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.GraphicEq,
+                            contentDescription = if (isPlaying) "停止播放" else "播放语音",
+                            tint = if (isPlaying) c.onAccentContainer else c.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (isPlaying) "播放中 · $durLabel" else "语音 · $durLabel",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isPlaying) c.onAccentContainer else c.textPrimary
+                        )
+                    }
+                }
+            }
+        }
         if (msg.attachedFileNames.isNotEmpty()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -401,8 +444,8 @@ fun UserMessageBubble(
                 SelectionContainer {
                     Text(
                         text = msg.text,
-                        fontSize = 15.sp,
-                        lineHeight = 23.5.sp,
+                        fontSize = 16.5.sp,
+                        lineHeight = 25.5.sp,
                         letterSpacing = 0.1.sp,
                         color = c.textPrimary
                     )
@@ -3510,26 +3553,8 @@ fun CliUpdateSheet(
                 }
             }
 
-            if (!state.isUpdating && state.latestVersion != null && !state.hasUpdate) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.surfaceElevated)
-                        .clickable { onStartUpdate(true) }
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "重新下载并校验 v${state.latestVersion}",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.textPrimary
-                    )
-                }
-            }
-
             if (state.isHotUpdated && !state.isUpdating) {
+                val targetVer = state.previousVersion ?: BUNDLED_CLI_VERSION
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3540,7 +3565,7 @@ fun CliUpdateSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "还原内置版本 v$BUNDLED_CLI_VERSION",
+                        text = "回退上一个安装的版本 v$targetVer",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         color = c.red

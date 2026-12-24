@@ -232,12 +232,50 @@ class PhoneControlServer(
                 val text = queryApps(q)
                 writeResponse(out, 200, "text/plain; charset=utf-8", text)
             }
+            method == "GET" && path == "/overlay/state" -> {
+                val ov = LiveTaskStateHolder.overlayVisibility.value
+                val prefs = AppPrefs(context)
+                val mode = prefs.executionMode
+                val policy = prefs.getOverlayConflictMode(mode)
+                val json = JSONObject().apply {
+                    put("ok", true)
+                    put("visible", ov.visible)
+                    put("isTrueOverlay", ov.isTrueOverlay)
+                    put("mode", if (mode == ExecutionMode.ROOT) "root" else "normal")
+                    put("policy", if (policy == OverlayConflictMode.PASSTHROUGH) "passthrough" else "warn_close")
+                    put("left", ov.left)
+                    put("top", ov.top)
+                    put("right", ov.right)
+                    put("bottom", ov.bottom)
+                }.toString()
+                writeResponse(out, 200, "application/json", json)
+            }
+            method == "POST" && path == "/overlay/passthrough" -> {
+                val enable = query["enable"] == "1" || query["enable"].equals("true", ignoreCase = true)
+                val hide = query["hide"] == "1" || query["hide"].equals("true", ignoreCase = true)
+                val applied = AgyAccessibilityService.instance?.setOverlayPassthrough(enable, hide) ?: false
+                val json = JSONObject().apply {
+                    put("ok", true)
+                    put("applied", applied)
+                    put("enable", enable)
+                    put("hide", hide)
+                }.toString()
+                writeResponse(out, 200, "application/json", json)
+            }
             method == "GET" && path == "/tree" -> {
                 val displayId = query["display"]?.toIntOrNull() ?: 0
                 val includeAll = query["all"] == "1"
                 val acc = requireAccessibility(out) ?: return
                 val tree = runCatching { acc.dumpTree(displayId, includeOverlay = includeAll) }.getOrDefault("")
-                writeResponse(out, 200, "text/plain; charset=utf-8", tree.ifEmpty { "(empty tree)" })
+                val ov = LiveTaskStateHolder.overlayVisibility.value
+                val prefs = AppPrefs(context)
+                val policy = prefs.getOverlayConflictMode(prefs.executionMode)
+                val body = if (displayId == 0 && ov.visible && policy == OverlayConflictMode.WARN_CLOSE) {
+                    "[提示: 悬浮窗当前已打开；控件树已过滤浮窗，但截图或坐标点击会被遮挡，请提示用户关闭浮窗]\n" + tree.ifEmpty { "(empty tree)" }
+                } else {
+                    tree.ifEmpty { "(empty tree)" }
+                }
+                writeResponse(out, 200, "text/plain; charset=utf-8", body)
             }
             method == "POST" && path == "/click" -> {
                 val id = query["id"]?.toIntOrNull()
@@ -302,7 +340,13 @@ class PhoneControlServer(
             method == "POST" && path == "/shot" -> {
                 val maxW = (query["maxW"]?.toIntOrNull() ?: 600).coerceIn(240, 1200)
                 val acc = requireAccessibility(out) ?: return
-                val res = acc.takeScreenshotJpeg(File(context.cacheDir, "main_shot.jpg"), maxW)
+                if (checkOverlayBlocked("截屏", out, isKey = false)) return
+                val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = true)
+                val res = try {
+                    acc.takeScreenshotJpeg(File(context.cacheDir, "main_shot.jpg"), maxW)
+                } finally {
+                    if (usedPassthrough) acc.setOverlayPassthrough(false, false)
+                }
                 res.onSuccess { info ->
                     val json = JSONObject().apply {
                         put("ok", true)
@@ -329,7 +373,13 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
-                val ok = acc.tap(x, y)
+                if (checkOverlayBlocked("坐标点击", out, isKey = false)) return
+                val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = false)
+                val ok = try {
+                    acc.tap(x, y)
+                } finally {
+                    if (usedPassthrough) acc.setOverlayPassthrough(false, false)
+                }
                 val json = JSONObject().apply {
                     put("ok", ok)
                     if (!ok) put("error", "tap gesture failed")
@@ -347,7 +397,13 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
-                val ok = acc.swipe(x1, y1, x2, y2, ms)
+                if (checkOverlayBlocked("滑动", out, isKey = false)) return
+                val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = false)
+                val ok = try {
+                    acc.swipe(x1, y1, x2, y2, ms)
+                } finally {
+                    if (usedPassthrough) acc.setOverlayPassthrough(false, false)
+                }
                 val json = JSONObject().apply {
                     put("ok", ok)
                     if (!ok) put("error", "swipe gesture failed")
@@ -376,6 +432,7 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
+                if (checkOverlayBlocked("按键 $k", out, isKey = true)) return
                 val (ok, msg) = acc.performKey(k)
                 val json = JSONObject().apply {
                     put("ok", ok)
@@ -541,6 +598,37 @@ class PhoneControlServer(
             .sortedBy { it.first.lowercase() }
             .take(30)
             .joinToString("\n") { (label, pkg, comp) -> "$label\t$pkg\t$comp" }
+    }
+
+    private fun checkOverlayBlocked(
+        actionLabel: String,
+        out: java.io.OutputStream,
+        isKey: Boolean
+    ): Boolean {
+        val ov = LiveTaskStateHolder.overlayVisibility.value
+        if (!ov.visible) return false
+        val prefs = AppPrefs(context)
+        val policy = prefs.getOverlayConflictMode(prefs.executionMode)
+        if (policy != OverlayConflictMode.WARN_CLOSE) return false
+        // Zero-focus true overlay lets global hardware/IME keys hit the underlying app cleanly
+        if (isKey && ov.isTrueOverlay) return false
+        val msg = "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再执行$actionLabel。"
+        val json = JSONObject().apply {
+            put("ok", false)
+            put("error", msg)
+            put("code", "OVERLAY_OPEN")
+        }.toString()
+        writeResponse(out, 423, "application/json", json)
+        return true
+    }
+
+    private fun enterPassthroughIfNeeded(acc: AgyAccessibilityService, hideVisual: Boolean): Boolean {
+        val ov = LiveTaskStateHolder.overlayVisibility.value
+        if (!ov.visible || !ov.isTrueOverlay) return false
+        val prefs = AppPrefs(context)
+        val policy = prefs.getOverlayConflictMode(prefs.executionMode)
+        if (policy != OverlayConflictMode.PASSTHROUGH) return false
+        return acc.setOverlayPassthrough(true, hideVisual)
     }
 
     private fun requireAccessibility(out: java.io.OutputStream): AgyAccessibilityService? {
@@ -824,6 +912,7 @@ class PhoneControlServer(
             403 -> "Forbidden"
             404 -> "Not Found"
             412 -> "Precondition Failed"
+            423 -> "Locked"
             else -> "Error"
         }
         val bytes = body.toByteArray(StandardCharsets.UTF_8)

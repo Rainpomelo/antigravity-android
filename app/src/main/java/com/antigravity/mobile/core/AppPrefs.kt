@@ -22,6 +22,16 @@ enum class ParticleScope(val label: String) {
     ALL_CHAT("主页 + 对话")
 }
 
+enum class OverlayConflictMode(val label: String, val shortHint: String) {
+    WARN_CLOSE("提示关闭", "浮窗开着时提示 AI 请你关闭，并拦住普通截图/坐标操作"),
+    PASSTHROUGH("穿透避让", "无需关闭浮窗，点击/截图瞬间自动穿透或透视底层画面")
+}
+
+enum class VoiceTriggerMode(val label: String, val shortHint: String) {
+    HOLD_TO_TALK("按住说话", "按住麦克风说话，松开发送，上滑取消"),
+    TAP_TO_TOGGLE("点击开始/发送", "点一下开始录音，再点一下发送")
+}
+
 data class ParticleBackgroundConfig(
     val scope: ParticleScope = ParticleScope.WELCOME_ONLY,
     val presetId: String = "official",
@@ -103,9 +113,40 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("always_show_super_island", false)
         set(value) = prefs.edit().putBoolean("always_show_super_island", value).apply()
 
+    var showContextIndicator: Boolean
+        get() = prefs.getBoolean("show_context_indicator", true)
+        set(value) = prefs.edit().putBoolean("show_context_indicator", value).apply()
+
     var autoKeepAccessibility: Boolean
         get() = prefs.getBoolean("auto_keep_accessibility", true)
         set(value) = prefs.edit().putBoolean("auto_keep_accessibility", value).apply()
+
+    fun getOverlayConflictMode(mode: ExecutionMode): OverlayConflictMode {
+        val key = if (mode == ExecutionMode.ROOT) "overlay_conflict_root" else "overlay_conflict_normal"
+        val def = if (mode == ExecutionMode.ROOT) OverlayConflictMode.PASSTHROUGH else OverlayConflictMode.WARN_CLOSE
+        return runCatching {
+            OverlayConflictMode.valueOf(prefs.getString(key, def.name)!!)
+        }.getOrDefault(def)
+    }
+
+    fun setOverlayConflictMode(mode: ExecutionMode, value: OverlayConflictMode) {
+        val key = if (mode == ExecutionMode.ROOT) "overlay_conflict_root" else "overlay_conflict_normal"
+        prefs.edit().putString(key, value.name).apply()
+    }
+
+    var voiceTriggerMode: VoiceTriggerMode
+        get() = runCatching {
+            VoiceTriggerMode.valueOf(prefs.getString("voice_trigger_mode", VoiceTriggerMode.HOLD_TO_TALK.name)!!)
+        }.getOrDefault(VoiceTriggerMode.HOLD_TO_TALK)
+        set(value) = prefs.edit().putString("voice_trigger_mode", value.name).apply()
+
+    var overlayPosX: Int
+        get() = prefs.getInt("overlay_pos_x", -1)
+        set(value) = prefs.edit().putInt("overlay_pos_x", value).apply()
+
+    var overlayPosY: Int
+        get() = prefs.getInt("overlay_pos_y", -1)
+        set(value) = prefs.edit().putInt("overlay_pos_y", value).apply()
 
     var lightPalette: ModeColorPalette
         get() = readPalette("custom_light_palette")

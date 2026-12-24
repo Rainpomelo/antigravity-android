@@ -58,7 +58,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -116,6 +118,7 @@ fun MainScreen(vm: MainViewModel) {
     var showSettingsScreen by remember { mutableStateOf(false) }
     var showCwdDialog by remember { mutableStateOf(false) }
     var showPermissionMenu by remember { mutableStateOf(false) }
+    var showComposerAddMenu by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
     var actionSheetSession by remember { mutableStateOf<SessionSummary?>(null) }
     var renameTargetSession by remember { mutableStateOf<SessionSummary?>(null) }
@@ -180,16 +183,34 @@ fun MainScreen(vm: MainViewModel) {
         }
     }
 
+    val context = LocalContext.current
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) vm.attachMediaUri(uri)
+        if (uri != null) vm.attachImageUri(uri)
+    }
+
+    val videoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.attachFileUri(uri)
     }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) vm.attachFileUri(uri)
+    }
+
+    var pendingCameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { ok ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (ok && uri != null) {
+            vm.attachImageUri(uri)
+        }
     }
 
     val settingsProgress by animateFloatAsState(
@@ -1040,162 +1061,219 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 14.dp)
-                ) {
-                    if (inputText.isEmpty()) {
-                        Text(
-                            text = if (state.isStreaming) "运行中，可输入插话引导..." else "问问 Antigravity，或输入 / 命令",
-                            fontSize = 15.5.sp,
-                            color = c.textMuted
-                        )
-                    }
-                    BasicTextField(
-                        value = inputText,
-                        onValueChange = { inputText = it },
-                        textStyle = TextStyle(
-                            fontSize = 15.5.sp,
-                            lineHeight = 23.sp,
-                            color = c.textPrimary
-                        ),
-                        cursorBrush = SolidColor(c.accent),
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                val isCompactComposer = !isEmptyChat
+                val canSend = state.connectionState == ConnectionState.READY &&
+                    (inputText.isNotBlank() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty())
+                val modeVal = state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
+                    ?.currentValue.orEmpty().lowercase()
+                val activePreset = when {
+                    modeVal.contains("plan") -> QuickPermissionPreset.PLAN
+                    !state.autoApprove && modeVal.contains("accept") -> QuickPermissionPreset.ACCEPT_EDITS
+                    !state.autoApprove -> QuickPermissionPreset.DEFAULT
+                    else -> QuickPermissionPreset.TURBO
+                }
+                fun presetIcon(p: QuickPermissionPreset) = when (p) {
+                    QuickPermissionPreset.TURBO -> Icons.Rounded.Bolt
+                    QuickPermissionPreset.DEFAULT -> Icons.Rounded.Lock
+                    QuickPermissionPreset.ACCEPT_EDITS -> Icons.Rounded.EditNote
+                    QuickPermissionPreset.PLAN -> Icons.Rounded.Visibility
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        val imageBtnInteraction = remember { MutableInteractionSource() }
-                        val fileBtnInteraction = remember { MutableInteractionSource() }
+                @Composable
+                fun ComposerAddMenuControl(btnSize: androidx.compose.ui.unit.Dp) {
+                    Box(contentAlignment = Alignment.BottomStart) {
+                        val addBtnRotation by animateFloatAsState(
+                            targetValue = if (showComposerAddMenu) 45f else 0f,
+                            animationSpec = AgyMotion.AppleChevronSpring,
+                            label = "composerAddPlusRot"
+                        )
+                        val addBtnInteraction = remember { MutableInteractionSource() }
                         IconButton(
-                            onClick = {
-                                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                            },
-                            interactionSource = imageBtnInteraction,
+                            onClick = { showComposerAddMenu = !showComposerAddMenu },
+                            interactionSource = addBtnInteraction,
                             modifier = Modifier
-                                .size(36.dp)
-                                .applePressScale(imageBtnInteraction, pressedScale = 0.86f)
+                                .size(btnSize)
+                                .applePressScale(addBtnInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.Rounded.Image, contentDescription = "添加图片或视频", tint = c.textSecondary, modifier = Modifier.size(20.dp))
-                        }
-                        IconButton(
-                            onClick = { filePicker.launch(arrayOf("*/*")) },
-                            interactionSource = fileBtnInteraction,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .applePressScale(fileBtnInteraction, pressedScale = 0.86f)
-                        ) {
-                            Icon(Icons.Rounded.AttachFile, contentDescription = "添加文件", tint = c.textSecondary, modifier = Modifier.size(20.dp))
-                        }
-                        if (state.connectionState == ConnectionState.READY || state.contextMaxTokens > 0L) {
-                            val fraction = if (state.contextMaxTokens > 0L) {
-                                (state.contextUsedTokens.toFloat() / state.contextMaxTokens.toFloat()).coerceIn(0f, 1f)
-                            } else 0f
-                            val pct = (fraction * 100f).toInt().coerceIn(0, 100)
-                            val ringColor = when {
-                                pct >= 90 -> c.red
-                                pct >= 75 -> c.amber
-                                else -> c.accent
-                            }
-                            val pctTextColor = when {
-                                pct >= 90 -> c.red
-                                pct >= 75 -> c.amber
-                                else -> c.textSecondary
-                            }
-                            Row(
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "添加或操作",
+                                tint = if (showComposerAddMenu) c.textPrimary else c.textSecondary,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .appleSpringPress(pressedScale = 0.90f) { showContextSheet = true }
-                                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    .size(21.dp)
+                                    .graphicsLayer { rotationZ = addBtnRotation }
+                            )
+                        }
+
+                        val density = LocalDensity.current
+                        AppleSpringPopup(
+                            expanded = showComposerAddMenu,
+                            onDismissRequest = { showComposerAddMenu = false },
+                            alignment = Alignment.BottomStart,
+                            offset = IntOffset(
+                                -with(density) { 26.dp.roundToPx() },
+                                -with(density) { 18.dp.roundToPx() }
+                            ),
+                            transformOrigin = TransformOrigin(0.08f, 1f)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(
+                                    start = 26.dp,
+                                    end = 26.dp,
+                                    top = 20.dp,
+                                    bottom = 28.dp
+                                )
                             ) {
-                                val trackColor = c.borderStrong.copy(alpha = 0.55f)
-                                Canvas(modifier = Modifier.size(15.dp)) {
-                                    val strokeWidth = 2.dp.toPx()
-                                    drawArc(
-                                        color = trackColor,
-                                        startAngle = 0f,
-                                        sweepAngle = 360f,
-                                        useCenter = false,
-                                        style = Stroke(width = strokeWidth)
-                                    )
-                                    if (fraction > 0f) {
-                                        drawArc(
-                                            color = ringColor,
-                                            startAngle = -90f,
-                                            sweepAngle = 360f * fraction,
-                                            useCenter = false,
-                                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-                                        )
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = if (c.isDark) c.surfaceElevated else c.bg,
+                                    shadowElevation = 0.dp,
+                                    border = BorderStroke(
+                                        0.6.dp,
+                                        c.border.copy(alpha = if (c.isDark) 0.70f else 0.85f)
+                                    ),
+                                    modifier = Modifier
+                                        .width(164.dp)
+                                        .applePopoverShadow(cornerRadius = 18.dp, isDark = c.isDark)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 6.dp)
+                                    ) {
+                                        ComposerAddMenuItem(
+                                            icon = Icons.Rounded.Image,
+                                            label = "照片"
+                                        ) {
+                                            showComposerAddMenu = false
+                                            imagePicker.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        }
+                                        ComposerAddMenuItem(
+                                            icon = Icons.Rounded.PhotoCamera,
+                                            label = "相机"
+                                        ) {
+                                            showComposerAddMenu = false
+                                            runCatching {
+                                                val dir = java.io.File(context.cacheDir, "camera").apply { mkdirs() }
+                                                val photoFile = java.io.File(dir, "cap_${System.currentTimeMillis()}.jpg")
+                                                val uri = androidx.core.content.FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    photoFile
+                                                )
+                                                pendingCameraUri = uri
+                                                cameraLauncher.launch(uri)
+                                            }
+                                        }
+                                        ComposerAddMenuItem(
+                                            icon = Icons.Rounded.Videocam,
+                                            label = "视频"
+                                        ) {
+                                            showComposerAddMenu = false
+                                            videoPicker.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                            )
+                                        }
+                                        ComposerAddMenuItem(
+                                            icon = Icons.Rounded.AttachFile,
+                                            label = "文件"
+                                        ) {
+                                            showComposerAddMenu = false
+                                            filePicker.launch(arrayOf("*/*"))
+                                        }
                                     }
                                 }
-                                Text(
-                                    text = "$pct%",
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium,
-                                    color = pctTextColor
-                                )
                             }
                         }
                     }
+                }
 
-                    val canSend = state.connectionState == ConnectionState.READY &&
-                        (inputText.isNotBlank() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty())
-                    val modeVal = state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
-                        ?.currentValue.orEmpty().lowercase()
-                    val activePreset = when {
-                        modeVal.contains("plan") -> QuickPermissionPreset.PLAN
-                        !state.autoApprove && modeVal.contains("accept") -> QuickPermissionPreset.ACCEPT_EDITS
-                        !state.autoApprove -> QuickPermissionPreset.DEFAULT
-                        else -> QuickPermissionPreset.TURBO
-                    }
-                    fun presetIcon(p: QuickPermissionPreset) = when (p) {
-                        QuickPermissionPreset.TURBO -> Icons.Rounded.Bolt
-                        QuickPermissionPreset.DEFAULT -> Icons.Rounded.Lock
-                        QuickPermissionPreset.ACCEPT_EDITS -> Icons.Rounded.EditNote
-                        QuickPermissionPreset.PLAN -> Icons.Rounded.Visibility
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.BottomEnd) {
-                            val permChevronRot by animateFloatAsState(
-                                targetValue = if (showPermissionMenu) 180f else 0f,
-                                animationSpec = AgyMotion.AppleChevronSpring,
-                                label = "permChevronRot"
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .appleSpringPress(
-                                        pressedScale = 0.90f,
-                                        enabled = !state.isSwitchingMode
-                                    ) {
-                                        showPermissionMenu = !showPermissionMenu
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = presetIcon(activePreset),
-                                    contentDescription = null,
-                                    tint = if (activePreset == QuickPermissionPreset.TURBO) c.accent else c.textSecondary,
-                                    modifier = Modifier.size(14.dp)
+                @Composable
+                fun ContextRingControl(compact: Boolean) {
+                    if (state.showContextIndicator && (state.connectionState == ConnectionState.READY || state.contextMaxTokens > 0L)) {
+                        val fraction = if (state.contextMaxTokens > 0L) {
+                            (state.contextUsedTokens.toFloat() / state.contextMaxTokens.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        val pct = (fraction * 100f).toInt().coerceIn(0, 100)
+                        val ringColor = when {
+                            pct >= 90 -> c.red
+                            pct >= 75 -> c.amber
+                            else -> c.accent
+                        }
+                        val pctTextColor = when {
+                            pct >= 90 -> c.red
+                            pct >= 75 -> c.amber
+                            else -> c.textSecondary
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .appleSpringPress(pressedScale = 0.90f) { showContextSheet = true }
+                                .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 5.dp)
+                        ) {
+                            val trackColor = c.borderStrong.copy(alpha = 0.55f)
+                            Canvas(modifier = Modifier.size(if (compact) 13.dp else 15.dp)) {
+                                val strokeWidth = (if (compact) 1.8.dp else 2.dp).toPx()
+                                drawArc(
+                                    color = trackColor,
+                                    startAngle = 0f,
+                                    sweepAngle = 360f,
+                                    useCenter = false,
+                                    style = Stroke(width = strokeWidth)
                                 )
+                                if (fraction > 0f) {
+                                    drawArc(
+                                        color = ringColor,
+                                        startAngle = -90f,
+                                        sweepAngle = 360f * fraction,
+                                        useCenter = false,
+                                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "$pct%",
+                                fontSize = if (compact) 11.sp else 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                color = pctTextColor
+                            )
+                        }
+                    }
+                }
+
+                @Composable
+                fun PermissionMenuControl(compact: Boolean) {
+                    Box(contentAlignment = Alignment.BottomEnd) {
+                        val permChevronRot by animateFloatAsState(
+                            targetValue = if (showPermissionMenu) 180f else 0f,
+                            animationSpec = AgyMotion.AppleChevronSpring,
+                            label = "permChevronRot"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .appleSpringPress(
+                                    pressedScale = 0.90f,
+                                    enabled = !state.isSwitchingMode
+                                ) {
+                                    showPermissionMenu = !showPermissionMenu
+                                }
+                                .padding(horizontal = if (compact) 5.dp else 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = presetIcon(activePreset),
+                                contentDescription = activePreset.label,
+                                tint = if (activePreset == QuickPermissionPreset.TURBO) c.accent else c.textSecondary,
+                                modifier = Modifier.size(if (compact) 16.dp else 14.dp)
+                            )
+                            if (!compact) {
                                 Text(
                                     text = activePreset.label,
                                     fontSize = 12.5.sp,
@@ -1203,109 +1281,108 @@ fun MainScreen(vm: MainViewModel) {
                                     color = c.textSecondary,
                                     maxLines = 1
                                 )
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = c.textMuted,
-                                    modifier = Modifier
-                                        .size(15.dp)
-                                        .graphicsLayer { rotationZ = permChevronRot }
-                                )
                             }
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = c.textMuted,
+                                modifier = Modifier
+                                    .size(if (compact) 13.dp else 15.dp)
+                                    .graphicsLayer { rotationZ = permChevronRot }
+                            )
+                        }
 
-                            val density = LocalDensity.current
-                            AppleSpringPopup(
-                                expanded = showPermissionMenu,
-                                onDismissRequest = { showPermissionMenu = false },
-                                alignment = Alignment.BottomEnd,
-                                offset = IntOffset(
-                                    with(density) { 26.dp.roundToPx() },
-                                    -with(density) { 14.dp.roundToPx() }
-                                ),
-                                transformOrigin = TransformOrigin(0.92f, 1f)
+                        val density = LocalDensity.current
+                        AppleSpringPopup(
+                            expanded = showPermissionMenu,
+                            onDismissRequest = { showPermissionMenu = false },
+                            alignment = Alignment.BottomEnd,
+                            offset = IntOffset(
+                                with(density) { 26.dp.roundToPx() },
+                                -with(density) { 14.dp.roundToPx() }
+                            ),
+                            transformOrigin = TransformOrigin(0.92f, 1f)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(
+                                    start = 26.dp,
+                                    end = 26.dp,
+                                    top = 20.dp,
+                                    bottom = 28.dp
+                                )
                             ) {
-                                Box(
-                                    modifier = Modifier.padding(
-                                        start = 26.dp,
-                                        end = 26.dp,
-                                        top = 20.dp,
-                                        bottom = 28.dp
-                                    )
+                                Surface(
+                                    shape = RoundedCornerShape(15.dp),
+                                    color = if (c.isDark) c.surfaceElevated else c.bg,
+                                    shadowElevation = 0.dp,
+                                    border = BorderStroke(
+                                        0.6.dp,
+                                        c.border.copy(alpha = if (c.isDark) 0.70f else 0.85f)
+                                    ),
+                                    modifier = Modifier
+                                        .width(232.dp)
+                                        .applePopoverShadow(cornerRadius = 15.dp, isDark = c.isDark)
                                 ) {
-                                            Surface(
-                                                shape = RoundedCornerShape(15.dp),
-                                                color = if (c.isDark) c.surfaceElevated else c.bg,
-                                                shadowElevation = 0.dp,
-                                                border = BorderStroke(
-                                                    0.6.dp,
-                                                    c.border.copy(alpha = if (c.isDark) 0.70f else 0.85f)
-                                                ),
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp)
+                                    ) {
+                                        QuickPermissionPreset.entries.forEach { preset ->
+                                            val isSel = preset == activePreset
+                                            Box(
                                                 modifier = Modifier
-                                                    .width(232.dp)
-                                                    .applePopoverShadow(cornerRadius = 15.dp, isDark = c.isDark)
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
                                             ) {
-                                                Column(
+                                                Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .padding(vertical = 4.dp)
-                                                ) {
-                                                    QuickPermissionPreset.entries.forEach { preset ->
-                                                    val isSel = preset == activePreset
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                    ) {
-                                                        Row(
-                                                            modifier = Modifier
-                                                                .fillMaxWidth()
-                                                                .clip(RoundedCornerShape(10.dp))
-                                                                .background(
-                                                                    if (isSel) c.accentContainer.copy(alpha = 0.78f) else Color.Transparent
-                                                                )
-                                                                .clickable {
-                                                                    showPermissionMenu = false
-                                                                    vm.setQuickPermissionPreset(preset)
-                                                                }
-                                                                .padding(horizontal = 9.dp, vertical = 6.5.dp),
-                                                            verticalAlignment = Alignment.CenterVertically,
-                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                        ) {
-                                                            Icon(
-                                                                imageVector = presetIcon(preset),
-                                                                contentDescription = null,
-                                                                tint = if (isSel) c.onAccentContainer else c.textSecondary,
-                                                                modifier = Modifier.size(14.5.dp)
-                                                            )
-                                                            Column(modifier = Modifier.weight(1f)) {
-                                                                Text(
-                                                                    text = preset.label,
-                                                                    fontSize = 12.5.sp,
-                                                                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
-                                                                    color = if (isSel) c.onAccentContainer else c.textPrimary
-                                                                )
-                                                                Text(
-                                                                    text = preset.subtitle,
-                                                                    fontSize = 10.5.sp,
-                                                                    lineHeight = 13.5.sp,
-                                                                    color = if (isSel) {
-                                                                        c.onAccentContainer.copy(alpha = 0.8f)
-                                                                    } else {
-                                                                        c.textMuted
-                                                                    },
-                                                                    maxLines = 1,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
-                                                            }
-                                                            if (isSel) {
-                                                                Icon(
-                                                                    imageVector = Icons.Rounded.Check,
-                                                                    contentDescription = null,
-                                                                    tint = c.onAccentContainer,
-                                                                    modifier = Modifier.size(14.dp)
-                                                                )
-                                                            }
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(
+                                                            if (isSel) c.accentContainer.copy(alpha = 0.78f) else Color.Transparent
+                                                        )
+                                                        .clickable {
+                                                            showPermissionMenu = false
+                                                            vm.setQuickPermissionPreset(preset)
                                                         }
+                                                        .padding(horizontal = 9.dp, vertical = 6.5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = presetIcon(preset),
+                                                        contentDescription = null,
+                                                        tint = if (isSel) c.onAccentContainer else c.textSecondary,
+                                                        modifier = Modifier.size(14.5.dp)
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = preset.label,
+                                                            fontSize = 12.5.sp,
+                                                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                                                            color = if (isSel) c.onAccentContainer else c.textPrimary
+                                                        )
+                                                        Text(
+                                                            text = preset.subtitle,
+                                                            fontSize = 10.5.sp,
+                                                            lineHeight = 13.5.sp,
+                                                            color = if (isSel) {
+                                                                c.onAccentContainer.copy(alpha = 0.8f)
+                                                            } else {
+                                                                c.textMuted
+                                                            },
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    if (isSel) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = c.onAccentContainer,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
                                                     }
                                                 }
                                             }
@@ -1313,54 +1390,147 @@ fun MainScreen(vm: MainViewModel) {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
 
-                        when {
-                            state.isStreaming -> {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    if (canSend) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(c.accent)
-                                                .appleSpringPress(pressedScale = 0.88f) { submitCurrentInput() },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(Icons.Rounded.ArrowUpward, contentDescription = "插话引导", tint = c.onAccent, modifier = Modifier.size(20.dp))
-                                        }
-                                    }
+                @Composable
+                fun SendOrStopControl(btnSize: androidx.compose.ui.unit.Dp) {
+                    val iconSize = if (btnSize < 38.dp) 18.dp else 20.dp
+                    when {
+                        state.isStreaming -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (canSend) {
                                     Box(
                                         modifier = Modifier
-                                            .size(40.dp)
+                                            .size(btnSize)
                                             .clip(CircleShape)
-                                            .background(c.redBg)
-                                            .appleSpringPress(pressedScale = 0.88f) { vm.cancelGeneration() },
+                                            .background(c.accent)
+                                            .appleSpringPress(pressedScale = 0.88f) { submitCurrentInput() },
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(20.dp))
+                                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "插话引导", tint = c.onAccent, modifier = Modifier.size(iconSize))
                                     }
                                 }
-                            }
-                            else -> {
                                 Box(
                                     modifier = Modifier
-                                        .size(40.dp)
+                                        .size(btnSize)
                                         .clip(CircleShape)
-                                        .background(if (canSend) c.accent else c.surfaceSubtle)
-                                        .appleSpringPress(pressedScale = 0.88f, enabled = canSend) { submitCurrentInput() },
+                                        .background(c.redBg)
+                                        .appleSpringPress(pressedScale = 0.88f) { vm.cancelGeneration() },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.ArrowUpward,
-                                        contentDescription = "发送",
-                                        tint = if (canSend) c.onAccent else c.textMuted,
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                    Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(iconSize))
                                 }
                             }
+                        }
+                        else -> {
+                            Box(
+                                modifier = Modifier
+                                    .size(btnSize)
+                                    .clip(CircleShape)
+                                    .background(if (canSend) c.accent else c.surfaceSubtle)
+                                    .appleSpringPress(pressedScale = 0.88f, enabled = canSend) { submitCurrentInput() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.ArrowUpward,
+                                    contentDescription = "发送",
+                                    tint = if (canSend) c.onAccent else c.textMuted,
+                                    modifier = Modifier.size(iconSize)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (isCompactComposer) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ComposerAddMenuControl(btnSize = 34.dp)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                        ) {
+                            if (inputText.isEmpty()) {
+                                Text(
+                                    text = if (state.isStreaming) "引导或提问" else "问问 Antigravity",
+                                    fontSize = 15.5.sp,
+                                    color = c.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = inputText,
+                                onValueChange = { inputText = it },
+                                textStyle = TextStyle(
+                                    fontSize = 15.5.sp,
+                                    lineHeight = 22.sp,
+                                    color = c.textPrimary
+                                ),
+                                cursorBrush = SolidColor(c.accent),
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        ContextRingControl(compact = true)
+                        PermissionMenuControl(compact = true)
+                        SendOrStopControl(btnSize = 34.dp)
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp)
+                    ) {
+                        if (inputText.isEmpty()) {
+                            Text(
+                                text = if (state.isStreaming) "运行中，可输入插话引导..." else "问问 Antigravity，或输入 / 命令",
+                                fontSize = 15.5.sp,
+                                color = c.textMuted
+                            )
+                        }
+                        BasicTextField(
+                            value = inputText,
+                            onValueChange = { inputText = it },
+                            textStyle = TextStyle(
+                                fontSize = 15.5.sp,
+                                lineHeight = 23.sp,
+                                color = c.textPrimary
+                            ),
+                            cursorBrush = SolidColor(c.accent),
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            ComposerAddMenuControl(btnSize = 36.dp)
+                            ContextRingControl(compact = false)
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            PermissionMenuControl(compact = false)
+                            SendOrStopControl(btnSize = 40.dp)
                         }
                     }
                 }
@@ -1707,6 +1877,9 @@ fun MainScreen(vm: MainViewModel) {
                     onThemeChangeImmediate = { vm.setThemeMode(it) },
                     onToggleDynamicColor = { vm.setUseDynamicColor(it) },
                     onToggleAlwaysShowSuperIsland = { vm.setAlwaysShowSuperIsland(it) },
+                    onToggleShowContextIndicator = { vm.setShowContextIndicator(it) },
+                    onOverlayConflictModeChange = { vm.setOverlayConflictMode(it) },
+                    onVoiceTriggerModeChange = { vm.setVoiceTriggerMode(it) },
                     onLightPaletteChange = { vm.setLightPalette(it) },
                     onDarkPaletteChange = { vm.setDarkPalette(it) },
                     onParticleConfigChange = { vm.setParticleConfig(it) },
@@ -1794,7 +1967,7 @@ private fun DrawerSessionRow(
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) c.accentContainer else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(start = 10.dp, end = 2.dp, top = 5.dp, bottom = 5.dp),
+            .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1811,30 +1984,41 @@ private fun DrawerSessionRow(
                     modifier = Modifier.size(12.dp)
                 )
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
                 Text(
                     text = session.title,
                     fontSize = 13.sp,
+                    lineHeight = 16.5.sp,
                     color = if (selected) c.onAccentContainer else c.textPrimary,
                     fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    style = LocalTextStyle.current.copy(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    )
                 )
                 if (showCwdSubtitle && session.cwd.isNotBlank()) {
                     Text(
                         text = session.cwd.substringAfterLast('/').ifEmpty { session.cwd },
                         fontSize = 10.5.sp,
+                        lineHeight = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
                         color = if (selected) c.onAccentContainer.copy(alpha = 0.72f) else c.textMuted,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        style = LocalTextStyle.current.copy(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                        )
                     )
                 }
             }
         }
         IconButton(
             onClick = onMoreClick,
-            modifier = Modifier.size(26.dp)
+            modifier = Modifier.size(24.dp)
         ) {
             Icon(
                 Icons.Rounded.MoreVert,
@@ -1843,6 +2027,38 @@ private fun DrawerSessionRow(
                 modifier = Modifier.size(14.5.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun ComposerAddMenuItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = c.textPrimary,
+            modifier = Modifier.size(19.dp)
+        )
+        Text(
+            text = label,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = c.textPrimary
+        )
     }
 }
 

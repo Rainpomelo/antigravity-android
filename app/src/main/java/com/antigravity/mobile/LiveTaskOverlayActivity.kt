@@ -104,6 +104,24 @@ import kotlinx.coroutines.launch
 
 class LiveTaskOverlayActivity : ComponentActivity() {
 
+    override fun onResume() {
+        super.onResume()
+        LiveTaskStateHolder.setOverlayVisibility(visible = true, isTrueOverlay = false)
+        AgyEngineService.notifyOverlayVisibility(this, true)
+    }
+
+    override fun onPause() {
+        LiveTaskStateHolder.setOverlayVisibility(visible = false, isTrueOverlay = false)
+        AgyEngineService.notifyOverlayVisibility(this, false)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        LiveTaskStateHolder.setOverlayVisibility(visible = false, isTrueOverlay = false)
+        AgyEngineService.notifyOverlayVisibility(this, false)
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (!LiveTaskStateHolder.state.value.isRunning) {

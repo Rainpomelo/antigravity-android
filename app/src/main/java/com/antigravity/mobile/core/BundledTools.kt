@@ -250,6 +250,41 @@ resolve_main_size() {
   echo "1200 2608"
 }
 
+OVERLAY_PT_ACTIVE=0
+OVERLAY_PT_HIDE=0
+overlay_root_prepare() {
+  local action_label="${'$'}1"
+  local hide_vis="${'$'}2"
+  local is_key="${'$'}{3:-0}"
+  OVERLAY_PT_ACTIVE=0
+  OVERLAY_PT_HIDE="${'$'}hide_vis"
+  local resp vis is_true pol
+  resp=${'$'}(api_get "/overlay/state" 2>/dev/null || true)
+  split_resp "${'$'}resp"
+  [ "${'$'}RESP_CODE" = "200" ] || return 0
+  vis=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.visible // false' 2>/dev/null || echo "false")
+  [ "${'$'}vis" = "true" ] || return 0
+  is_true=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.isTrueOverlay // false' 2>/dev/null || echo "false")
+  pol=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.policy // "warn_close"' 2>/dev/null || echo "warn_close")
+  if [ "${'$'}pol" = "warn_close" ]; then
+    if [ "${'$'}is_key" = "1" ] && [ "${'$'}is_true" = "true" ]; then
+      return 0
+    fi
+    die "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再执行${'$'}action_label。"
+  fi
+  if [ "${'$'}pol" = "passthrough" ] && [ "${'$'}is_true" = "true" ] && [ "${'$'}is_key" != "1" ]; then
+    api_post "/overlay/passthrough?enable=1&hide=${'$'}hide_vis" "" >/dev/null 2>&1 || true
+    OVERLAY_PT_ACTIVE=1
+  fi
+}
+
+overlay_root_finish() {
+  if [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ]; then
+    api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
+    OVERLAY_PT_ACTIVE=0
+  fi
+}
+
 USE_VD=0
 USE_APP=0
 USE_ALL=0
@@ -421,8 +456,12 @@ case "${'$'}CMD" in
       chmod 644 "${'$'}out" 2>/dev/null || true
       echo "OK path=${'$'}out display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
     else
+      overlay_root_prepare "截屏" 1 0
       raw_png="/data/data/com.antigravity.mobile/cache/raw_shot.png"
-      /system/bin/screencap -p "${'$'}raw_png" || die "screencap failed"
+      /system/bin/screencap -p "${'$'}raw_png"
+      sc_rc=${'$'}?
+      overlay_root_finish
+      [ "${'$'}sc_rc" -eq 0 ] || die "screencap failed"
       chmod 644 "${'$'}raw_png"
       enc_src=${'$'}(url_enc "${'$'}raw_png")
       resp=${'$'}(api_post "/compress?src=${'$'}enc_src&maxW=600" "") || die "compress failed"
@@ -482,7 +521,11 @@ case "${'$'}CMD" in
       [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
       /system/bin/input -d "${'$'}DID" tap "${'$'}x" "${'$'}y"
     else
+      overlay_root_prepare "坐标点击" 0 0
       /system/bin/input tap "${'$'}x" "${'$'}y"
+      rc=${'$'}?
+      overlay_root_finish
+      [ "${'$'}rc" -eq 0 ] || exit "${'$'}rc"
     fi
     echo "TAP ${'$'}x ${'$'}y"
     ;;
@@ -508,7 +551,11 @@ case "${'$'}CMD" in
         split_resp "${'$'}resp"
         [ "${'$'}RESP_CODE" = "200" ] || die_resp "tap-norm failed"
       else
+        overlay_root_prepare "坐标点击" 0 0
         /system/bin/input tap "${'$'}px" "${'$'}py"
+        rc=${'$'}?
+        overlay_root_finish
+        [ "${'$'}rc" -eq 0 ] || exit "${'$'}rc"
       fi
       echo "TAP_NORM (${'$'}nx,${'$'}ny) -> ${'$'}px,${'$'}py display=0"
     fi
@@ -529,7 +576,11 @@ case "${'$'}CMD" in
       [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
       /system/bin/input -d "${'$'}DID" swipe "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2" "${'$'}ms"
     else
+      overlay_root_prepare "滑动" 0 0
       /system/bin/input swipe "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2" "${'$'}ms"
+      rc=${'$'}?
+      overlay_root_finish
+      [ "${'$'}rc" -eq 0 ] || exit "${'$'}rc"
     fi
     echo "SWIPE ${'$'}x1,${'$'}y1 -> ${'$'}x2,${'$'}y2"
     ;;
@@ -557,7 +608,15 @@ case "${'$'}CMD" in
       split_resp "${'$'}resp"
       [ "${'$'}RESP_CODE" = "200" ] || die_resp "scroll failed"
     else
+      if [ "${'$'}USE_VD" -ne 1 ]; then
+        overlay_root_prepare "滑动" 0 0
+      fi
       /system/bin/input ${'$'}DFLAG swipe "${'$'}sx1" "${'$'}sy1" "${'$'}sx2" "${'$'}sy2" "${'$'}sms"
+      rc=${'$'}?
+      if [ "${'$'}USE_VD" -ne 1 ]; then
+        overlay_root_finish
+      fi
+      [ "${'$'}rc" -eq 0 ] || exit "${'$'}rc"
     fi
     echo "SCROLL ${'$'}dir"
     ;;
@@ -613,6 +672,9 @@ case "${'$'}CMD" in
       /system/bin/input -d "${'$'}DID" keyevent "${'$'}code"
       echo "KEY ${'$'}k (${'$'}code)"
     else
+      if [ "${'$'}k" != "wakeup" ]; then
+        overlay_root_prepare "按键 ${'$'}k" 0 1
+      fi
       /system/bin/input keyevent "${'$'}code"
       echo "KEY ${'$'}k (${'$'}code)"
     fi

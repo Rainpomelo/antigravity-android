@@ -35,6 +35,7 @@ data class DevicePermissionItem(
 object DevicePermissionHelper {
 
     const val ID_ACCESSIBILITY = "accessibility"
+    const val ID_MICROPHONE = "microphone"
     const val ADB_GRANT_SECURE_SETTINGS_CMD =
         "adb shell pm grant com.antigravity.mobile android.permission.WRITE_SECURE_SETTINGS"
 
@@ -96,6 +97,15 @@ object DevicePermissionHelper {
                 granted = promotedGranted
             )
         }
+
+        val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        items += DevicePermissionItem(
+            id = ID_MICROPHONE,
+            title = "麦克风权限",
+            purpose = "用于浮窗语音直发（16kHz 原生音频），不抢占底层应用音频与窗口焦点",
+            granted = micGranted
+        )
 
         val accEnabled = isAccessibilityEnabled(context)
         val accModeLabel = when {
@@ -269,6 +279,10 @@ object DevicePermissionHelper {
                         appDetailsIntent(pkg)
                     )
                 )
+            }
+
+            ID_MICROPHONE -> {
+                startFirstResolvableIntent(context, listOf(appDetailsIntent(pkg)))
             }
 
             ID_ACCESSIBILITY -> {
