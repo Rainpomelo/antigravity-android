@@ -62,12 +62,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -103,6 +107,7 @@ import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.AntigravityTheme
 import com.antigravity.mobile.ui.theme.agyColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -601,17 +606,73 @@ private fun FloatingOverlayCardRoot(
     var collapsed by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = snap.messages.size)
+    val bottomThresholdPx = with(density) { 36.dp.roundToPx() }
     var followBottom by remember { mutableStateOf(true) }
+    var userInteractedScroll by remember { mutableStateOf(false) }
     var lastUserMsgId by remember {
         mutableStateOf(snap.messages.lastOrNull { it is ChatMessage.UserMessage }?.id)
     }
 
-    // Track user-driven scroll: pause auto-follow immediately when scrolling up, resume when back at the bottom
+    fun isListAtBottom(): Boolean {
+        val info = listState.layoutInfo
+        val total = info.totalItemsCount
+        if (total == 0) return true
+        if (!listState.canScrollForward) return true
+        val lastVis = info.visibleItemsInfo.lastOrNull() ?: return false
+        val distFromBottom = (lastVis.offset + lastVis.size) - info.viewportEndOffset
+        return lastVis.index >= total - 1 && distFromBottom <= bottomThresholdPx
+    }
+
+    val followScrollConnection = remember(listState, bottomThresholdPx) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    userInteractedScroll = true
+                    if (consumed.y > 0f) {
+                        followBottom = false
+                    } else if (consumed.y < 0f && isListAtBottom()) {
+                        followBottom = true
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    // Re-evaluate auto-follow after a user scroll/fling settles, without falsely pausing on content growth
     LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
-            .collect { (scrolling, canScrollFwd) ->
-                if (scrolling) {
-                    followBottom = !canScrollFwd
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (!scrolling && userInteractedScroll) {
+                    userInteractedScroll = false
+                    val atBottom = isListAtBottom()
+                    followBottom = atBottom
+                    val total = listState.layoutInfo.totalItemsCount
+                    if (atBottom && total > 0 && listState.canScrollForward) {
+                        listState.scrollToItem(total - 1, Int.MAX_VALUE)
+                    }
+                }
+            }
+    }
+
+    // Keep pinned to the bottom whenever content grows (new items, streaming text, expanding tool cards)
+    LaunchedEffect(listState, collapsed) {
+        if (collapsed) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVis = info.visibleItemsInfo.lastOrNull()
+            val tailDist = lastVis?.let { (it.offset + it.size) - info.viewportEndOffset } ?: 0
+            Triple(info.totalItemsCount, listState.canScrollForward, lastVis?.index to tailDist)
+        }
+            .distinctUntilChanged()
+            .collect { (total, canScrollFwd, _) ->
+                if (followBottom && !listState.isScrollInProgress && total > 0 && canScrollFwd) {
+                    listState.scrollToItem(total - 1, Int.MAX_VALUE)
                 }
             }
     }
@@ -640,7 +701,7 @@ private fun FloatingOverlayCardRoot(
     val lastMsg = snap.messages.lastOrNull()
     val curLastUserMsgId = snap.messages.lastOrNull { it is ChatMessage.UserMessage }?.id
     val lastKey = when (lastMsg) {
-        is ChatMessage.AssistantMessage -> "${lastMsg.id}:${lastMsg.blocks.size}:${lastMsg.blocks.lastOrNull().hashCode()}"
+        is ChatMessage.AssistantMessage -> "${lastMsg.id}:${lastMsg.blocks.size}:${lastMsg.blocks.sumOf { it.hashCode() }}"
         is ChatMessage.UserMessage -> "${lastMsg.id}:${lastMsg.text.length}:${lastMsg.audioPreviews.size}"
         null -> "empty"
     }
@@ -650,8 +711,9 @@ private fun FloatingOverlayCardRoot(
         if (userSentNew) {
             followBottom = true
         }
-        if (!collapsed && snap.messages.isNotEmpty() && followBottom && !listState.isScrollInProgress) {
-            listState.scrollToItem(snap.messages.size)
+        val total = listState.layoutInfo.totalItemsCount
+        if (!collapsed && total > 0 && followBottom && !listState.isScrollInProgress) {
+            listState.scrollToItem(total - 1, Int.MAX_VALUE)
         }
     }
     LaunchedEffect(voiceStatusTip) {
@@ -867,6 +929,7 @@ private fun FloatingOverlayCardRoot(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 84.dp, max = 260.dp)
+                                .nestedScroll(followScrollConnection)
                                 .pointerInput(Unit) {
                                     // Keep touch sequence attached inside the card body even on sparse gaps
                                 }

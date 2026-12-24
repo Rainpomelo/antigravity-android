@@ -1,6 +1,7 @@
 package com.antigravity.mobile.core
 
 import android.content.Context
+import com.antigravity.mobile.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -27,6 +28,50 @@ import java.util.zip.GZIPInputStream
 const val BUNDLED_CLI_VERSION = "1.5.18"
 const val CLI_MANIFEST_URL =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/android_arm64.json"
+const val APP_RELEASES_API_URL =
+    "https://api.github.com/repos/Rainpomelo/antigravity-android/releases?per_page=8"
+
+data class AppReleaseSection(
+    val version: String,
+    val title: String,
+    val publishedDate: String,
+    val items: List<String>,
+    val htmlUrl: String,
+    val apkUrl: String? = null
+)
+
+data class AppUpdateState(
+    val currentVersion: String = BuildConfig.VERSION_NAME,
+    val latestVersion: String? = null,
+    val hasUpdate: Boolean = false,
+    val latestHtmlUrl: String = "",
+    val latestApkUrl: String? = null,
+    val isChecking: Boolean = false,
+    val statusMessage: String = "",
+    val errorMessage: String? = null,
+    val releases: List<AppReleaseSection> = emptyList(),
+    val isLoadingReleases: Boolean = false
+)
+
+fun parseAppReleaseItems(body: String): List<String> {
+    val items = mutableListOf<String>()
+    body.lineSequence().forEach { rawLine ->
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
+        val cleaned = trimmed
+            .removePrefix("- ")
+            .removePrefix("* ")
+            .removePrefix("• ")
+            .replace("**", "")
+            .replace("`", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isNotEmpty()) {
+            items += cleaned
+        }
+    }
+    return items
+}
 
 data class BinaryLaunchSpec(
     val commandPrefix: List<String>,
@@ -392,6 +437,60 @@ class AgyUpdater(private val context: Context) {
             translateViaGoogle(condensed, proxyUrl)
                 ?: translateViaMyMemory(condensed, proxyUrl)
                 ?: error("翻译服务暂不可达")
+        }
+    }
+
+    suspend fun fetchAppReleases(proxyUrl: String): Result<List<AppReleaseSection>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = openConnection(APP_RELEASES_API_URL, proxyUrl).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "AntigravityMobile/${BuildConfig.VERSION_NAME}")
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("检查应用更新失败 (HTTP $code)")
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val arr = JSONArray(body)
+                val list = mutableListOf<AppReleaseSection>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) continue
+                    val tag = obj.optString("tag_name", "").trim().removePrefix("v").trim()
+                    if (tag.isEmpty()) continue
+                    val title = obj.optString("name", "").trim().ifEmpty { "v$tag" }
+                    val publishedDate = obj.optString("published_at", "").trim().take(10)
+                    val htmlUrl = obj.optString("html_url", "").trim()
+                    val notes = obj.optString("body", "")
+                    val assets = obj.optJSONArray("assets")
+                    var apkUrl: String? = null
+                    if (assets != null) {
+                        for (j in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(j) ?: continue
+                            val name = asset.optString("name", "").lowercase()
+                            val dl = asset.optString("browser_download_url", "").trim()
+                            if (name.endsWith(".apk") && dl.isNotEmpty()) {
+                                apkUrl = dl
+                                break
+                            }
+                        }
+                    }
+                    list += AppReleaseSection(
+                        version = tag,
+                        title = title,
+                        publishedDate = publishedDate,
+                        items = parseAppReleaseItems(notes),
+                        htmlUrl = htmlUrl,
+                        apkUrl = apkUrl
+                    )
+                }
+                list.sortedWith { a, b -> AgyBinaryResolver.compareSemVer(b.version, a.version) }
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 

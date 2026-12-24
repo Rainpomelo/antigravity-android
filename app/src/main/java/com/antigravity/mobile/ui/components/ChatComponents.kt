@@ -3,7 +3,9 @@ package com.antigravity.mobile.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
@@ -500,7 +502,7 @@ private fun buildAssistantSegments(blocks: List<AssistantBlock>): List<Assistant
 
 private fun computeActivityTiming(
     blocks: List<AssistantBlock>,
-    isSingleActivitySegment: Boolean,
+    allowFallback: Boolean,
     fallbackStartedAtMs: Long,
     fallbackDurationMs: Long
 ): Pair<Long, Long> {
@@ -520,8 +522,9 @@ private fun computeActivityTiming(
         }
     }
     return if (minStart != Long.MAX_VALUE) {
-        minStart to (maxEnd - minStart).coerceAtLeast(0L)
-    } else if (isSingleActivitySegment) {
+        val span = (maxEnd - minStart).coerceAtLeast(0L)
+        minStart to if (span > 0L || !allowFallback) span else fallbackDurationMs
+    } else if (allowFallback) {
         fallbackStartedAtMs to fallbackDurationMs
     } else {
         0L to 0L
@@ -1003,6 +1006,12 @@ fun AssistantMessageCard(
     }
     val segments = remember(msg.blocks) { buildAssistantSegments(msg.blocks) }
     val activitySegmentCount = remember(segments) { segments.count { it is AssistantSegment.ActivityRun } }
+    val timelineSegIndices = remember(segments) {
+        segments.mapIndexedNotNull { idx, seg ->
+            if (seg is AssistantSegment.ActivityRun && seg.blocks.singleOrNull() !is AssistantBlock.ThoughtBlock) idx else null
+        }
+    }
+    val lastTimelineSegIdx = timelineSegIndices.lastOrNull() ?: -1
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1035,14 +1044,18 @@ fun AssistantMessageCard(
                         is AssistantSegment.ActivityRun -> {
                             val singleBlock = segment.blocks.singleOrNull()
                             if (singleBlock is AssistantBlock.ThoughtBlock) {
+                                val shownThought = if (!msg.isStreaming && singleBlock.durationMs == 0L && activitySegmentCount == 1 && msg.durationMs > 0L) {
+                                    singleBlock.copy(durationMs = msg.durationMs)
+                                } else singleBlock
                                 StandaloneThoughtCard(
-                                    block = singleBlock,
+                                    block = shownThought,
                                     isActivelyStreaming = msg.isStreaming && isLastSegment && singleBlock.durationMs == 0L
                                 )
                             } else {
+                                val allowFallback = timelineSegIndices.size == 1 || segIdx == lastTimelineSegIdx
                                 val (segStartedAtMs, segDurationMs) = computeActivityTiming(
                                     blocks = segment.blocks,
-                                    isSingleActivitySegment = activitySegmentCount == 1,
+                                    allowFallback = allowFallback,
                                     fallbackStartedAtMs = msg.startedAtMs,
                                     fallbackDurationMs = msg.durationMs
                                 )
@@ -2890,11 +2903,20 @@ fun ContextUsageSheet(
                     String.format(java.util.Locale.US, "%.1fs", usageStats.lastDurationMs / 1000.0)
                 } else "--"
 
+                val avgSpeedSub = if (usageStats.speedCount > 0) {
+                    "均值 ${String.format(java.util.Locale.US, "%.1f", usageStats.avgTokensPerSec)}"
+                } else "均值 --"
+                val avgTtftSub = if (usageStats.ttftCount > 0) {
+                    "均值 ${String.format(java.util.Locale.US, "%.2fs", usageStats.avgTtftMs / 1000.0)}"
+                } else "均值 --"
+                val sampleRounds = maxOf(usageStats.speedCount, usageStats.ttftCount)
+                val roundsSub = if (sampleRounds > 0) "共 $sampleRounds 轮" else ""
+
                 listOf(
-                    "生成速度" to speedText,
-                    "首字延迟" to ttftText,
-                    "本轮耗时" to durText
-                ).forEach { (title, value) ->
+                    Triple("生成速度", speedText, avgSpeedSub),
+                    Triple("首字延迟", ttftText, avgTtftSub),
+                    Triple("本轮耗时", durText, roundsSub)
+                ).forEach { (title, value, sub) ->
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -2910,6 +2932,14 @@ fun ContextUsageSheet(
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = FontFamily.Monospace,
                             color = c.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = sub.ifEmpty { " " },
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = c.textMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -3182,14 +3212,20 @@ fun DeleteSessionConfirmDialog(
 
 @Composable
 fun CliUpdateSheet(
+    appUpdate: AppUpdateState,
     state: CliUpdateState,
+    onCheckAppUpdate: () -> Unit,
     onCheckUpdate: () -> Unit,
     onStartUpdate: (forceReinstall: Boolean) -> Unit,
     onResetToBundled: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val c = agyColors()
+    val context = LocalContext.current
     val maxHeightDp = (LocalConfiguration.current.screenHeightDp * 0.86f).dp
+    var appExpanded by remember { mutableStateOf(false) }
+    var cliExpanded by remember { mutableStateOf(false) }
+
     AppleBottomSheet(
         onDismiss = onDismiss,
         containerColor = c.surface,
@@ -3203,373 +3239,856 @@ fun CliUpdateSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("CLI 内核更新", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+            Text("版本", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
 
+            // Option 1: App Version (GitHub Releases)
+            val appChevronRot by animateFloatAsState(
+                targetValue = if (appExpanded) 90f else 0f,
+                animationSpec = AgyMotion.AppleChevronSpring,
+                label = "appVersionChevronRot"
+            )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
                     .background(c.surfaceElevated)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            appExpanded = !appExpanded
+                            if (appExpanded && appUpdate.releases.isEmpty() && !appUpdate.isChecking) {
+                                onCheckAppUpdate()
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("当前内核", fontSize = 13.5.sp, color = c.textSecondary)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.surfaceSubtle),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = if (appUpdate.hasUpdate) c.accent else c.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("应用版本", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                            Text(
+                                text = "v${appUpdate.currentVersion}",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = c.textMuted
+                            )
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = "v${state.currentVersion}",
-                            fontSize = 14.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            color = c.textPrimary
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (state.isHotUpdated) c.accentContainer else c.surfaceSubtle)
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = if (state.isHotUpdated) "热更新版" else "内置版",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (state.isHotUpdated) c.onAccentContainer else c.textSecondary
+                        if (appUpdate.hasUpdate && appUpdate.latestVersion != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accentContainer)
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp)
+                            ) {
+                                Text(
+                                    text = "新版本 v${appUpdate.latestVersion}",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.onAccentContainer
+                                )
+                            }
+                        } else if (appUpdate.isChecking) {
+                            AnimatedEllipsisText(
+                                text = "检查中…",
+                                fontSize = 11.5.sp,
+                                color = c.textMuted
                             )
                         }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = c.textMuted,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = appChevronRot }
+                        )
                     }
                 }
 
-                HorizontalDivider(thickness = 0.6.dp, color = c.border)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                AnimatedVisibility(
+                    visible = appExpanded,
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
                 ) {
-                    Text("官方最新", fontSize = 13.5.sp, color = c.textSecondary)
-                    AnimatedEllipsisText(
-                        text = state.latestVersion?.let { "v$it" } ?: if (state.isChecking) "检查中..." else "未检查",
-                        fontSize = 14.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium,
-                        color = if (state.hasUpdate) c.accent else c.textPrimary,
-                        animate = state.latestVersion == null && state.isChecking
-                    )
-                }
-
-                if (state.isUpdating) {
-                    LinearProgressIndicator(
-                        progress = { state.progress.coerceIn(0f, 1f) },
+                    var showAllAppReleases by remember { mutableStateOf(false) }
+                    var expandAppLatestItems by remember { mutableStateOf(false) }
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                        color = c.accent,
-                        trackColor = c.surfaceSubtle
-                    )
-                }
-
-                if (state.statusMessage.isNotBlank()) {
-                    AnimatedEllipsisText(
-                        text = state.statusMessage,
-                        fontSize = 12.5.sp,
-                        color = if (state.hasUpdate) c.accent else c.textSecondary,
-                        animate = state.isChecking || state.isUpdating
-                    )
-                }
-                if (!state.errorMessage.isNullOrBlank()) {
-                    Text(
-                        text = state.errorMessage,
-                        fontSize = 12.5.sp,
-                        color = c.red
-                    )
-                }
-            }
-
-            Text(
-                text = "直接从 Google 官方更新源拉取 Android ARM64 原生内核并校验 SHA-512，无需重新安装 APK 即可热切换。",
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-                color = c.textMuted
-            )
-
-            // Built-in CLI Release Notes Section
-            var showAllVersions by remember { mutableStateOf(false) }
-            var showRawEnglish by remember { mutableStateOf(false) }
-            var expandLatestItems by remember { mutableStateOf(false) }
-            val hasAnyZh = remember(state.changelogSections) {
-                state.changelogSections.any { it.zhItems.isNotEmpty() }
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(c.surfaceElevated)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = "更新内容",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = c.textPrimary
-                        )
-                        if (state.isLoadingChangelog && state.changelogSections.isNotEmpty() && !hasAnyZh) {
-                            AnimatedEllipsisText(
-                                text = "生成中文摘要中…",
-                                fontSize = 11.sp,
-                                color = c.textMuted
-                            )
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (hasAnyZh) {
-                            Text(
-                                text = if (showRawEnglish) "中文" else "原文",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.textSecondary,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(c.surfaceSubtle)
-                                    .clickable { showRawEnglish = !showRawEnglish }
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
-                        if (state.changelogSections.size > 1) {
-                            Text(
-                                text = if (showAllVersions) "收起更早" else "更早版本",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.accent,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { showAllVersions = !showAllVersions }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                }
+                        HorizontalDivider(thickness = 0.6.dp, color = c.border)
 
-                when {
-                    state.isLoadingChangelog && state.changelogSections.isEmpty() -> {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(vertical = 4.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 1.8.dp,
-                                color = c.accent
-                            )
-                            AnimatedEllipsisText(
-                                text = "正在读取内核更新日志…",
-                                fontSize = 12.5.sp,
-                                color = c.textMuted
-                            )
-                        }
-                    }
-                    !state.changelogError.isNullOrBlank() && state.changelogSections.isEmpty() -> {
-                        Text(
-                            text = state.changelogError,
-                            fontSize = 12.sp,
-                            color = c.textMuted
-                        )
-                    }
-                    state.changelogSections.isNotEmpty() -> {
-                        val topSec = state.changelogSections.first()
-                        if (AgyBinaryResolver.compareSemVer(state.currentVersion, topSec.version) > 0) {
+                            Text("当前安装", fontSize = 13.sp, color = c.textSecondary)
                             Text(
-                                text = "v${state.currentVersion} 暂无单独条目，以下为最近记录的 v${topSec.version} 变更",
-                                fontSize = 11.5.sp,
-                                color = c.textMuted
+                                text = "v${appUpdate.currentVersion}",
+                                fontSize = 13.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary
                             )
                         }
-                        val displayedSections = if (showAllVersions) {
-                            state.changelogSections
-                        } else {
-                            state.changelogSections.take(1)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("GitHub 最新", fontSize = 13.sp, color = c.textSecondary)
+                            AnimatedEllipsisText(
+                                text = appUpdate.latestVersion?.let { "v$it" }
+                                    ?: if (appUpdate.isChecking) "检查中..." else "未检查",
+                                fontSize = 13.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                color = if (appUpdate.hasUpdate) c.accent else c.textPrimary,
+                                animate = appUpdate.latestVersion == null && appUpdate.isChecking
+                            )
                         }
+
+                        if (appUpdate.statusMessage.isNotBlank()) {
+                            AnimatedEllipsisText(
+                                text = appUpdate.statusMessage,
+                                fontSize = 12.sp,
+                                color = if (appUpdate.hasUpdate) c.accent else c.textSecondary,
+                                animate = appUpdate.isChecking
+                            )
+                        }
+                        if (!appUpdate.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = appUpdate.errorMessage,
+                                fontSize = 12.sp,
+                                color = c.red
+                            )
+                        }
+
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 260.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(c.surface)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            displayedSections.forEachIndexed { secIdx, sec ->
-                                val sourceItems = if (!showRawEnglish && sec.zhItems.isNotEmpty()) {
-                                    sec.zhItems
-                                } else {
-                                    sec.items
-                                }
-                                val limitItems = !showAllVersions && secIdx == 0 && !expandLatestItems && sourceItems.size > 5
-                                val visibleItems = if (limitItems) sourceItems.take(5) else sourceItems
-
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Box(
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "更新详情",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.textPrimary
+                                )
+                                if (appUpdate.releases.size > 1) {
+                                    Text(
+                                        text = if (showAllAppReleases) "收起更早" else "更早版本",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.accent,
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(c.accentContainer)
-                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { showAllAppReleases = !showAllAppReleases }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+
+                            when {
+                                (appUpdate.isChecking || appUpdate.isLoadingReleases) && appUpdate.releases.isEmpty() -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(vertical = 4.dp)
                                     ) {
-                                        Text(
-                                            text = "v${sec.version}",
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = c.onAccentContainer
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = c.accent
+                                        )
+                                        AnimatedEllipsisText(
+                                            text = "正在读取应用更新详情…",
+                                            fontSize = 12.sp,
+                                            color = c.textMuted
                                         )
                                     }
-                                    visibleItems.forEach { item ->
-                                        var itemExpanded by remember(item) { mutableStateOf(false) }
-                                        var itemHasOverflow by remember(item) { mutableStateOf(false) }
-                                        val canToggle = itemHasOverflow || itemExpanded
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable(enabled = canToggle) { itemExpanded = !itemExpanded }
-                                                .padding(vertical = 1.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.Top
-                                        ) {
-                                            Text(
-                                                text = "•",
-                                                fontSize = 12.5.sp,
-                                                lineHeight = 18.sp,
-                                                color = c.accent
-                                            )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = item,
-                                                    fontSize = 12.5.sp,
-                                                    lineHeight = 18.sp,
-                                                    color = c.textSecondary,
-                                                    maxLines = if (itemExpanded) Int.MAX_VALUE else 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    onTextLayout = { layout ->
-                                                        if (!itemExpanded) {
-                                                            itemHasOverflow = layout.hasVisualOverflow
+                                }
+                                appUpdate.releases.isNotEmpty() -> {
+                                    val displayed = if (showAllAppReleases) appUpdate.releases else appUpdate.releases.take(1)
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 240.dp)
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        displayed.forEachIndexed { secIdx, rel ->
+                                            val limitItems = !showAllAppReleases && secIdx == 0 && !expandAppLatestItems && rel.items.size > 6
+                                            val visibleItems = if (limitItems) rel.items.take(6) else rel.items
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(c.accentContainer)
+                                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "v${rel.version}",
+                                                            fontSize = 11.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = c.onAccentContainer
+                                                        )
+                                                    }
+                                                    if (rel.publishedDate.isNotBlank()) {
+                                                        Text(
+                                                            text = rel.publishedDate,
+                                                            fontSize = 11.sp,
+                                                            color = c.textMuted
+                                                        )
+                                                    }
+                                                }
+                                                if (visibleItems.isEmpty()) {
+                                                    Text(
+                                                        text = "暂无更新说明",
+                                                        fontSize = 12.sp,
+                                                        color = c.textMuted
+                                                    )
+                                                } else {
+                                                    visibleItems.forEach { item ->
+                                                        var itemExpanded by remember(item) { mutableStateOf(false) }
+                                                        var itemHasOverflow by remember(item) { mutableStateOf(false) }
+                                                        val canToggle = itemHasOverflow || itemExpanded
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .clickable(enabled = canToggle) { itemExpanded = !itemExpanded }
+                                                                .padding(vertical = 1.dp),
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalAlignment = Alignment.Top
+                                                        ) {
+                                                            Text("•", fontSize = 12.5.sp, lineHeight = 18.sp, color = c.accent)
+                                                            Column(modifier = Modifier.weight(1f)) {
+                                                                Text(
+                                                                    text = item,
+                                                                    fontSize = 12.5.sp,
+                                                                    lineHeight = 18.sp,
+                                                                    color = c.textSecondary,
+                                                                    maxLines = if (itemExpanded) Int.MAX_VALUE else 2,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    onTextLayout = { layout ->
+                                                                        if (!itemExpanded) {
+                                                                            itemHasOverflow = layout.hasVisualOverflow
+                                                                        }
+                                                                    }
+                                                                )
+                                                                if (canToggle) {
+                                                                    Text(
+                                                                        text = if (itemExpanded) "收起" else "展开",
+                                                                        fontSize = 11.5.sp,
+                                                                        fontWeight = FontWeight.Medium,
+                                                                        color = c.accent,
+                                                                        modifier = Modifier.padding(top = 2.dp)
+                                                                    )
+                                                                }
+                                                            }
                                                         }
                                                     }
-                                                )
-                                                if (canToggle) {
+                                                }
+                                                if (limitItems) {
                                                     Text(
-                                                        text = if (itemExpanded) "收起" else "展开",
+                                                        text = "展开其余 ${rel.items.size - 6} 条",
                                                         fontSize = 11.5.sp,
                                                         fontWeight = FontWeight.Medium,
                                                         color = c.accent,
-                                                        modifier = Modifier.padding(top = 2.dp)
+                                                        modifier = Modifier
+                                                            .clickable { expandAppLatestItems = true }
+                                                            .padding(start = 12.dp, top = 2.dp)
                                                     )
                                                 }
                                             }
                                         }
                                     }
-                                    if (limitItems) {
-                                        Text(
-                                            text = "展开其余 ${sourceItems.size - 5} 条",
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = c.accent,
-                                            modifier = Modifier
-                                                .clickable { expandLatestItems = true }
-                                                .padding(start = 12.dp, top = 2.dp)
-                                        )
+                                }
+                                else -> {
+                                    Text(
+                                        text = if (!appUpdate.errorMessage.isNullOrBlank()) "读取失败，请点下方重试" else "暂无发布记录",
+                                        fontSize = 12.sp,
+                                        color = c.textMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        val downloadUrl = appUpdate.latestApkUrl?.takeIf { it.isNotBlank() }
+                            ?: appUpdate.latestHtmlUrl.takeIf { it.isNotBlank() }
+                        if (appUpdate.hasUpdate && appUpdate.latestVersion != null && downloadUrl != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl))
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
                                     }
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "下载新版本 v${appUpdate.latestVersion}",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (!appUpdate.isChecking) 1f else 0.5f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable(enabled = !appUpdate.isChecking, onClick = onCheckAppUpdate)
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedEllipsisText(
+                                    text = if (appUpdate.isChecking) "正在检查..." else "检查更新",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent,
+                                    animate = appUpdate.isChecking
+                                )
+                            }
+                        }
+
+                        val releasePageUrl = appUpdate.latestHtmlUrl.ifBlank {
+                            appUpdate.releases.firstOrNull()?.htmlUrl.orEmpty()
+                        }
+                        if (releasePageUrl.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(releasePageUrl))
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "在 GitHub 查看发布页",
+                                    fontSize = 12.sp,
+                                    color = c.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Option 2: CLI Kernel Version
+            val cliChevronRot by animateFloatAsState(
+                targetValue = if (cliExpanded) 90f else 0f,
+                animationSpec = AgyMotion.AppleChevronSpring,
+                label = "cliVersionChevronRot"
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(c.surfaceElevated)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            cliExpanded = !cliExpanded
+                            if (cliExpanded && state.latestVersion == null && !state.isChecking) {
+                                onCheckUpdate()
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.surfaceSubtle),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Terminal,
+                                contentDescription = null,
+                                tint = if (state.hasUpdate) c.accent else c.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("内核版本", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "v${state.currentVersion}",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = c.textMuted
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (state.isHotUpdated) c.accentContainer else c.surfaceSubtle)
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.isHotUpdated) "热更新版" else "内置版",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (state.isHotUpdated) c.onAccentContainer else c.textSecondary
+                                    )
                                 }
                             }
                         }
                     }
-                    else -> {
-                        Text(
-                            text = "暂无更新记录",
-                            fontSize = 12.sp,
-                            color = c.textMuted
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (state.hasUpdate && state.latestVersion != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accentContainer)
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp)
+                            ) {
+                                Text(
+                                    text = "新版本 v${state.latestVersion}",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.onAccentContainer
+                                )
+                            }
+                        } else if (state.isChecking) {
+                            AnimatedEllipsisText(
+                                text = "检查中…",
+                                fontSize = 11.5.sp,
+                                color = c.textMuted
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = c.textMuted,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = cliChevronRot }
                         )
                     }
                 }
-            }
 
-            if (state.hasUpdate && state.latestVersion != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .alpha(if (state.isUpdating) 0.5f else 1f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.accent)
-                        .clickable(enabled = !state.isUpdating) { onStartUpdate(false) }
-                        .padding(vertical = 13.dp),
-                    contentAlignment = Alignment.Center
+                AnimatedVisibility(
+                    visible = cliExpanded,
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
                 ) {
-                    AnimatedEllipsisText(
-                        text = if (state.isUpdating) "正在更新..." else "一键更新至 v${state.latestVersion}",
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = c.onAccent,
-                        animate = state.isUpdating
-                    )
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .alpha(if (!state.isChecking && !state.isUpdating) 1f else 0.5f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.accent)
-                        .clickable(enabled = !state.isChecking && !state.isUpdating, onClick = onCheckUpdate)
-                        .padding(vertical = 13.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AnimatedEllipsisText(
-                        text = if (state.isChecking) "正在检查..." else "检查更新",
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = c.onAccent,
-                        animate = state.isChecking
-                    )
-                }
-            }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        HorizontalDivider(thickness = 0.6.dp, color = c.border)
 
-            if (state.isHotUpdated && !state.isUpdating) {
-                val targetVer = state.previousVersion ?: BUNDLED_CLI_VERSION
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.redBg)
-                        .clickable(onClick = onResetToBundled)
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "回退上一个安装的版本 v$targetVer",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.red
-                    )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("当前内核", fontSize = 13.sp, color = c.textSecondary)
+                            Text(
+                                text = "v${state.currentVersion}",
+                                fontSize = 13.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("官方最新", fontSize = 13.sp, color = c.textSecondary)
+                            AnimatedEllipsisText(
+                                text = state.latestVersion?.let { "v$it" } ?: if (state.isChecking) "检查中..." else "未检查",
+                                fontSize = 13.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                color = if (state.hasUpdate) c.accent else c.textPrimary,
+                                animate = state.latestVersion == null && state.isChecking
+                            )
+                        }
+
+                        if (state.isUpdating) {
+                            LinearProgressIndicator(
+                                progress = { state.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = c.accent,
+                                trackColor = c.surfaceSubtle
+                            )
+                        }
+
+                        if (state.statusMessage.isNotBlank()) {
+                            AnimatedEllipsisText(
+                                text = state.statusMessage,
+                                fontSize = 12.sp,
+                                color = if (state.hasUpdate) c.accent else c.textSecondary,
+                                animate = state.isChecking || state.isUpdating
+                            )
+                        }
+                        if (!state.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = state.errorMessage,
+                                fontSize = 12.sp,
+                                color = c.red
+                            )
+                        }
+
+                        Text(
+                            text = "直接从 Google 官方更新源拉取 Android ARM64 原生内核并校验 SHA-512，无需重新安装 APK 即可热切换。",
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp,
+                            color = c.textMuted
+                        )
+
+                        // Built-in CLI Release Notes Section
+                        var showAllVersions by remember { mutableStateOf(false) }
+                        var showRawEnglish by remember { mutableStateOf(false) }
+                        var expandLatestItems by remember { mutableStateOf(false) }
+                        val hasAnyZh = remember(state.changelogSections) {
+                            state.changelogSections.any { it.zhItems.isNotEmpty() }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(c.surface)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "更新详情",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.textPrimary
+                                    )
+                                    if (state.isLoadingChangelog && state.changelogSections.isNotEmpty() && !hasAnyZh) {
+                                        AnimatedEllipsisText(
+                                            text = "生成中文摘要中…",
+                                            fontSize = 11.sp,
+                                            color = c.textMuted
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (hasAnyZh) {
+                                        Text(
+                                            text = if (showRawEnglish) "中文" else "原文",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.textSecondary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(c.surfaceSubtle)
+                                                .clickable { showRawEnglish = !showRawEnglish }
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    if (state.changelogSections.size > 1) {
+                                        Text(
+                                            text = if (showAllVersions) "收起更早" else "更早版本",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.accent,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { showAllVersions = !showAllVersions }
+                                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            when {
+                                state.isLoadingChangelog && state.changelogSections.isEmpty() -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(vertical = 4.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = c.accent
+                                        )
+                                        AnimatedEllipsisText(
+                                            text = "正在读取内核更新日志…",
+                                            fontSize = 12.sp,
+                                            color = c.textMuted
+                                        )
+                                    }
+                                }
+                                !state.changelogError.isNullOrBlank() && state.changelogSections.isEmpty() -> {
+                                    Text(
+                                        text = state.changelogError,
+                                        fontSize = 12.sp,
+                                        color = c.textMuted
+                                    )
+                                }
+                                state.changelogSections.isNotEmpty() -> {
+                                    val topSec = state.changelogSections.first()
+                                    if (AgyBinaryResolver.compareSemVer(state.currentVersion, topSec.version) > 0) {
+                                        Text(
+                                            text = "v${state.currentVersion} 暂无单独条目，以下为最近记录的 v${topSec.version} 变更",
+                                            fontSize = 11.5.sp,
+                                            color = c.textMuted
+                                        )
+                                    }
+                                    val displayedSections = if (showAllVersions) {
+                                        state.changelogSections
+                                    } else {
+                                        state.changelogSections.take(1)
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 240.dp)
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        displayedSections.forEachIndexed { secIdx, sec ->
+                                            val sourceItems = if (!showRawEnglish && sec.zhItems.isNotEmpty()) {
+                                                sec.zhItems
+                                            } else {
+                                                sec.items
+                                            }
+                                            val limitItems = !showAllVersions && secIdx == 0 && !expandLatestItems && sourceItems.size > 5
+                                            val visibleItems = if (limitItems) sourceItems.take(5) else sourceItems
+
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(c.accentContainer)
+                                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "v${sec.version}",
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = c.onAccentContainer
+                                                    )
+                                                }
+                                                visibleItems.forEach { item ->
+                                                    var itemExpanded by remember(item) { mutableStateOf(false) }
+                                                    var itemHasOverflow by remember(item) { mutableStateOf(false) }
+                                                    val canToggle = itemHasOverflow || itemExpanded
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .clickable(enabled = canToggle) { itemExpanded = !itemExpanded }
+                                                            .padding(vertical = 1.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        verticalAlignment = Alignment.Top
+                                                    ) {
+                                                        Text("•", fontSize = 12.5.sp, lineHeight = 18.sp, color = c.accent)
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                text = item,
+                                                                fontSize = 12.5.sp,
+                                                                lineHeight = 18.sp,
+                                                                color = c.textSecondary,
+                                                                maxLines = if (itemExpanded) Int.MAX_VALUE else 2,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                onTextLayout = { layout ->
+                                                                    if (!itemExpanded) {
+                                                                        itemHasOverflow = layout.hasVisualOverflow
+                                                                    }
+                                                                }
+                                                            )
+                                                            if (canToggle) {
+                                                                Text(
+                                                                    text = if (itemExpanded) "收起" else "展开",
+                                                                    fontSize = 11.5.sp,
+                                                                    fontWeight = FontWeight.Medium,
+                                                                    color = c.accent,
+                                                                    modifier = Modifier.padding(top = 2.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if (limitItems) {
+                                                    Text(
+                                                        text = "展开其余 ${sourceItems.size - 5} 条",
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = c.accent,
+                                                        modifier = Modifier
+                                                            .clickable { expandLatestItems = true }
+                                                            .padding(start = 12.dp, top = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    Text(
+                                        text = "暂无更新记录",
+                                        fontSize = 12.sp,
+                                        color = c.textMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        if (state.hasUpdate && state.latestVersion != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (state.isUpdating) 0.5f else 1f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable(enabled = !state.isUpdating) { onStartUpdate(false) }
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedEllipsisText(
+                                    text = if (state.isUpdating) "正在更新..." else "一键更新至 v${state.latestVersion}",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent,
+                                    animate = state.isUpdating
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (!state.isChecking && !state.isUpdating) 1f else 0.5f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable(enabled = !state.isChecking && !state.isUpdating, onClick = onCheckUpdate)
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedEllipsisText(
+                                    text = if (state.isChecking) "正在检查..." else "检查更新",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent,
+                                    animate = state.isChecking
+                                )
+                            }
+                        }
+
+                        if (state.isHotUpdated && !state.isUpdating) {
+                            val targetVer = state.previousVersion ?: BUNDLED_CLI_VERSION
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.redBg)
+                                    .clickable(onClick = onResetToBundled)
+                                    .padding(vertical = 11.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "回退上一个安装的版本 v$targetVer",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.red
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -174,6 +174,7 @@ sealed class AcpEvent {
     class UserImageChunk(val sessionId: String, val bytes: ByteArray) : AcpEvent()
     data class UserVideoChunk(val sessionId: String, val uri: String, val mimeType: String) : AcpEvent()
     class UserAudioChunk(val sessionId: String, val bytes: ByteArray, val mimeType: String) : AcpEvent()
+    class UserAudioUriChunk(val sessionId: String, val uri: String, val mimeType: String) : AcpEvent()
     data class AgentTextChunk(val sessionId: String, val text: String) : AcpEvent()
     data class AgentThoughtChunk(val sessionId: String, val text: String) : AcpEvent()
     data class ToolCallEvent(
@@ -222,8 +223,17 @@ data class TurnUsageStats(
     val lastTokensPerSec: Double = 0.0,
     val lastTtftMs: Long = 0L,
     val lastDurationMs: Long = 0L,
-    val speedIsEstimated: Boolean = false
-)
+    val speedIsEstimated: Boolean = false,
+    val speedSum: Double = 0.0,
+    val speedCount: Int = 0,
+    val ttftSumMs: Long = 0L,
+    val ttftCount: Int = 0
+) {
+    val avgTokensPerSec: Double
+        get() = if (speedCount > 0) speedSum / speedCount else 0.0
+    val avgTtftMs: Long
+        get() = if (ttftCount > 0) ttftSumMs / ttftCount else 0L
+}
 
 data class AccountProfile(
     val displayName: String = "",

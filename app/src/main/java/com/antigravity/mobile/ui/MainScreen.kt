@@ -160,7 +160,10 @@ fun MainScreen(vm: MainViewModel) {
 
     fun openCliUpdateSheet() {
         showCliUpdateSheet = true
-        if (state.cliUpdate.latestVersion == null) {
+        if (state.appUpdate.latestVersion == null && !state.appUpdate.isChecking) {
+            vm.checkAppUpdate()
+        }
+        if (state.cliUpdate.latestVersion == null && !state.cliUpdate.isChecking) {
             vm.checkCliUpdate()
         }
         vm.loadCliUpdateChangelog()
@@ -754,7 +757,7 @@ fun MainScreen(vm: MainViewModel) {
                         }
                     }
 
-                    val verText = state.engineVersion.ifBlank { state.cliUpdate.currentVersion }
+                    val hasAnyUpdate = state.cliUpdate.hasUpdate || state.appUpdate.hasUpdate
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -776,19 +779,19 @@ fun MainScreen(vm: MainViewModel) {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(if (state.cliUpdate.hasUpdate) c.accentContainer else c.surfaceElevated)
+                                    .background(if (hasAnyUpdate) c.accentContainer else c.surfaceElevated)
                                     .clickable { openCliUpdateSheet() }
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    "v$verText",
-                                    fontSize = 10.5.sp,
-                                    color = if (state.cliUpdate.hasUpdate) c.onAccentContainer else c.textMuted,
-                                    fontFamily = FontFamily.Monospace
+                                    "版本",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (hasAnyUpdate) c.onAccentContainer else c.textMuted
                                 )
-                                if (state.cliUpdate.hasUpdate) {
+                                if (hasAnyUpdate) {
                                     Box(
                                         modifier = Modifier
                                             .size(5.dp)
@@ -1632,7 +1635,7 @@ fun MainScreen(vm: MainViewModel) {
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
-                            if (state.cliUpdate.hasUpdate) {
+                            if (state.cliUpdate.hasUpdate || state.appUpdate.hasUpdate) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
@@ -1964,7 +1967,9 @@ fun MainScreen(vm: MainViewModel) {
 
     if (showCliUpdateSheet) {
         CliUpdateSheet(
+            appUpdate = state.appUpdate,
             state = state.cliUpdate,
+            onCheckAppUpdate = { vm.checkAppUpdate() },
             onCheckUpdate = { vm.checkCliUpdate() },
             onStartUpdate = { force -> vm.performCliUpdate(forceReinstall = force) },
             onResetToBundled = { vm.resetCliToBundled() },

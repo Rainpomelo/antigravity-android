@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.antigravity.mobile.BuildConfig
 import com.antigravity.mobile.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,6 +53,7 @@ data class MainUiState(
     val contextMaxTokens: Long = 0L,
     val usageStats: TurnUsageStats = TurnUsageStats(),
     val isSwitchingMode: Boolean = false,
+    val appUpdate: AppUpdateState = AppUpdateState(),
     val cliUpdate: CliUpdateState = CliUpdateState(),
     val accountProfile: AccountProfile = AccountProfile(),
     val quotaSummary: QuotaSummary = QuotaSummary(),
@@ -344,6 +346,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             promptRes.inputTokens + totalOutForSession
         }
+        val nextSpeedSum = if (speed > 0.0) prev.speedSum + speed else prev.speedSum
+        val nextSpeedCount = if (speed > 0.0) prev.speedCount + 1 else prev.speedCount
+        val nextTtftSum = if (ttftMs > 0L) prev.ttftSumMs + ttftMs else prev.ttftSumMs
+        val nextTtftCount = if (ttftMs > 0L) prev.ttftCount + 1 else prev.ttftCount
         return prev.copy(
             lastInputTokens = promptRes.inputTokens,
             lastOutputTokens = visibleOut,
@@ -356,7 +362,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastTokensPerSec = speed,
             lastTtftMs = ttftMs,
             lastDurationMs = durationMs,
-            speedIsEstimated = (serverGen == 0L && totalOutForSession > 0L)
+            speedIsEstimated = (serverGen == 0L && totalOutForSession > 0L),
+            speedSum = nextSpeedSum,
+            speedCount = nextSpeedCount,
+            ttftSumMs = nextTtftSum,
+            ttftCount = nextTtftCount
         )
     }
 
@@ -656,6 +666,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         observeEvents()
         refreshAccountAndQuota(force = true)
+        checkAppUpdate(silent = true)
+        checkCliUpdate(silent = true)
         connectAndReady()
     }
 
@@ -681,6 +693,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is AcpEvent.UserAudioChunk -> {
                         if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
                             appendReplayedUserAudio(ev.bytes, ev.mimeType)
+                        }
+                    }
+                    is AcpEvent.UserAudioUriChunk -> {
+                        if (ev.sessionId == _uiState.value.currentSessionId && replayingHistory) {
+                            appendReplayedUserAudioPlaceholder(ev.uri, ev.mimeType)
                         }
                     }
                     is AcpEvent.AgentTextChunk -> {
@@ -1470,6 +1487,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val activeMode = _uiState.value.mode
                         val transcriptMeta = cliManager.loadSessionTranscriptMeta(activeMode, session.sessionId)
                         val turnMedia = transcriptMeta.turns
+                        val savedDurs = prefs.loadSessionTurnDurations(session.sessionId)
                         val baseOpts = opts.ifEmpty { _uiState.value.configOptions }
                         val restoredOpts = restoreSessionConfig(
                             sid = session.sessionId,
@@ -1477,29 +1495,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             fallbackLastModel = transcriptMeta.lastModel
                         )
                         val replayed = replayBuffer.toList()
-                        val nextMessages = if (turnMedia.any { it.images.isNotEmpty() || it.videos.isNotEmpty() }) {
+                        val hasMedia = turnMedia.any {
+                            it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
+                        }
+                        val hasDurations = savedDurs.any { it > 0L } || turnMedia.any { it.durationMs > 0L }
+                        val mappedMessages = if (hasMedia || hasDurations) {
                             var uIdx = 0
+                            var lastUserIdx = -1
+                            var aIdx = 0
                             replayed.map { m ->
-                                if (m is ChatMessage.UserMessage) {
-                                    val curIdx = uIdx++
-                                    if (m.imagePreviews.isEmpty() || m.videoPreviews.isEmpty()) {
-                                        val byIdx = turnMedia.getOrNull(curIdx)?.takeIf { it.images.isNotEmpty() || it.videos.isNotEmpty() }
-                                        val matched = byIdx ?: turnMedia.firstOrNull { tm ->
-                                            (tm.images.isNotEmpty() || tm.videos.isNotEmpty()) &&
-                                                tm.userText.isNotBlank() &&
-                                                tm.userText == m.text.trim()
-                                        }
-                                        if (matched != null) {
-                                            m.copy(
-                                                imagePreviews = m.imagePreviews.ifEmpty { matched.images },
-                                                videoPreviews = m.videoPreviews.ifEmpty { matched.videos }
-                                            )
+                                when (m) {
+                                    is ChatMessage.UserMessage -> {
+                                        val curIdx = uIdx++
+                                        lastUserIdx = curIdx
+                                        if (hasMedia) {
+                                            val needsAudioRestore = m.audioPreviews.isEmpty() || m.audioPreviews.any {
+                                                it.localPath.isBlank() || !java.io.File(it.localPath).canRead()
+                                            }
+                                            val needsImgOrVid = m.imagePreviews.isEmpty() || m.videoPreviews.isEmpty()
+                                            if (needsImgOrVid || needsAudioRestore) {
+                                                val byIdx = turnMedia.getOrNull(curIdx)?.takeIf {
+                                                    it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
+                                                }
+                                                val matched = byIdx ?: turnMedia.firstOrNull { tm ->
+                                                    (tm.images.isNotEmpty() || tm.videos.isNotEmpty() || tm.audios.isNotEmpty()) &&
+                                                        tm.userText.isNotBlank() &&
+                                                        tm.userText == m.text.trim()
+                                                }
+                                                if (matched != null) {
+                                                    val nextAudios = when {
+                                                        matched.audios.isEmpty() -> m.audioPreviews
+                                                        m.audioPreviews.isEmpty() -> matched.audios
+                                                        m.audioPreviews.any { it.localPath.isBlank() || !java.io.File(it.localPath).canRead() } -> matched.audios
+                                                        else -> m.audioPreviews
+                                                    }
+                                                    m.copy(
+                                                        imagePreviews = m.imagePreviews.ifEmpty { matched.images },
+                                                        videoPreviews = m.videoPreviews.ifEmpty { matched.videos },
+                                                        audioPreviews = nextAudios
+                                                    )
+                                                } else m
+                                            } else m
                                         } else m
-                                    } else m
-                                } else m
+                                    }
+                                    is ChatMessage.AssistantMessage -> {
+                                        val curAIdx = aIdx++
+                                        if (m.durationMs <= 0L) {
+                                            val restoredDur = savedDurs.getOrNull(curAIdx)?.takeIf { it > 0L }
+                                                ?: turnMedia.getOrNull(lastUserIdx)?.durationMs?.takeIf { it > 0L }
+                                                ?: 0L
+                                            if (restoredDur > 0L) m.copy(durationMs = restoredDur) else m
+                                        } else m
+                                    }
+                                }
                             }
                         } else {
                             replayed
+                        }
+                        // Recover pure-audio user turns that agy acp omitted completely during replay
+                        val nextMessages = if (turnMedia.any { it.audios.isNotEmpty() }) {
+                            val userCount = mappedMessages.count { it is ChatMessage.UserMessage }
+                            val assistantCount = mappedMessages.count { it is ChatMessage.AssistantMessage }
+                            if (userCount < turnMedia.size && assistantCount == turnMedia.size) {
+                                val out = mutableListOf<ChatMessage>()
+                                var curTurn = 0
+                                mappedMessages.forEach { msg ->
+                                    if (msg is ChatMessage.AssistantMessage) {
+                                        val prevIsUser = out.lastOrNull() is ChatMessage.UserMessage
+                                        val turnAudios = turnMedia.getOrNull(curTurn)?.audios.orEmpty()
+                                        if (!prevIsUser && turnAudios.isNotEmpty()) {
+                                            out += ChatMessage.UserMessage(
+                                                id = UUID.randomUUID().toString(),
+                                                text = "",
+                                                audioPreviews = turnAudios
+                                            )
+                                        }
+                                        curTurn++
+                                    }
+                                    out += msg
+                                }
+                                // Re-apply fallback transcript duration for any assistant whose preceding user turn was just restored
+                                var lastRestoredUserIdx = -1
+                                var aOrdinal = 0
+                                out.map { msg ->
+                                    when (msg) {
+                                        is ChatMessage.UserMessage -> {
+                                            lastRestoredUserIdx++
+                                            msg
+                                        }
+                                        is ChatMessage.AssistantMessage -> {
+                                            val ord = aOrdinal++
+                                            if (msg.durationMs <= 0L) {
+                                                val dur = savedDurs.getOrNull(ord)?.takeIf { it > 0L }
+                                                    ?: turnMedia.getOrNull(lastRestoredUserIdx)?.durationMs?.takeIf { it > 0L }
+                                                    ?: 0L
+                                                if (dur > 0L) msg.copy(durationMs = dur) else msg
+                                            } else msg
+                                        }
+                                    }
+                                }
+                            } else {
+                                mappedMessages
+                            }
+                        } else {
+                            mappedMessages
                         }
                         if (replayGeneration == gen) {
                             replayingHistory = false
@@ -1624,7 +1723,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             _uiState.update { cur ->
                 val finishedPrevious = cur.messages.map { m ->
-                    if (m is ChatMessage.AssistantMessage && m.isStreaming) m.copy(isStreaming = false) else m
+                    if (m is ChatMessage.AssistantMessage && m.isStreaming) closeMessageDuration(m, now) else m
                 }
                 val nextMsgs = if (userMsg != null) {
                     finishedPrevious + userMsg + placeholder
@@ -1643,7 +1742,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             val bg = backgroundSessions[sid] ?: return
             val finishedPrev = bg.messages.map { m ->
-                if (m is ChatMessage.AssistantMessage && m.isStreaming) m.copy(isStreaming = false) else m
+                if (m is ChatMessage.AssistantMessage && m.isStreaming) closeMessageDuration(m, now) else m
             }
             backgroundSessions[sid] = bg.copy(
                 messages = finishedPrev + placeholder,
@@ -1789,6 +1888,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false, audios = combinedAudios)
                     } else {
                         backgroundSessions.remove(sid)
+                        bg?.let {
+                            val finNow = System.currentTimeMillis()
+                            val finalized = it.messages.map { m ->
+                                if (m is ChatMessage.AssistantMessage && (m.id == it.activeAssistantId || m.isStreaming)) {
+                                    closeMessageDuration(m, finNow)
+                                } else m
+                            }
+                            persistTurnDurations(sid, finalized)
+                        }
                         if (backgroundSessions.isEmpty() && !_uiState.value.isStreaming) {
                             LiveTaskStateHolder.finishTurn("点击查看回复")
                             AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
@@ -1892,14 +2000,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val prevAid = activeAssistantId
         activeAssistantId = steerAssistantId
+        var savedMessages: List<ChatMessage> = emptyList()
         _uiState.update { cur ->
             val closedPrev = cur.messages.map { m ->
                 if (m is ChatMessage.AssistantMessage && (m.id == prevAid || m.isStreaming)) {
-                    val closedBlocks = closeOpenActivities(m.blocks, now)
-                    val dur = if (m.startedAtMs > 0L && m.durationMs == 0L) (now - m.startedAtMs).coerceAtLeast(1000L) else m.durationMs
-                    m.copy(isStreaming = false, blocks = closedBlocks, durationMs = dur)
+                    closeMessageDuration(m, now)
                 } else m
             }
+            savedMessages = closedPrev
             cur.copy(
                 messages = closedPrev + userMsg + steerPlaceholder,
                 attachedImages = if (audios.isEmpty()) emptyList() else cur.attachedImages,
@@ -1908,6 +2016,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 statusText = "${cur.mode.label} · 已插入引导"
             )
         }
+        persistTurnDurations(sid, savedMessages)
 
         launchTrackedPromptRpc(
             sid = sid,
@@ -1955,25 +2064,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sendMessage(prevUser.text)
     }
 
+    private fun closeMessageDuration(
+        m: ChatMessage.AssistantMessage,
+        now: Long
+    ): ChatMessage.AssistantMessage {
+        val closedBlocks = closeOpenActivities(m.blocks, now)
+        val dur = if (m.startedAtMs > 0L && m.durationMs == 0L) {
+            (now - m.startedAtMs).coerceAtLeast(1000L)
+        } else {
+            m.durationMs
+        }
+        return m.copy(isStreaming = false, blocks = closedBlocks, durationMs = dur)
+    }
+
+    private fun persistTurnDurations(sessionId: String?, messages: List<ChatMessage>) {
+        val sid = sessionId?.trim().orEmpty()
+        if (sid.isEmpty()) return
+        val durs = messages.filterIsInstance<ChatMessage.AssistantMessage>().map { m ->
+            m.durationMs.coerceAtLeast(0L)
+        }
+        if (durs.any { it > 0L }) {
+            prefs.saveSessionTurnDurations(sid, durs)
+        }
+    }
+
     private fun finishStreaming(targetId: String?) {
         activeAssistantId = null
         val now = System.currentTimeMillis()
+        var savedSid: String? = null
+        var savedMessages: List<ChatMessage> = emptyList()
         _uiState.update { st ->
+            savedSid = st.currentSessionId
+            val updatedMessages = st.messages.map { m ->
+                if (m is ChatMessage.AssistantMessage && (targetId == null || m.id == targetId || m.isStreaming)) {
+                    closeMessageDuration(m, now)
+                } else m
+            }
+            savedMessages = updatedMessages
             st.copy(
                 isStreaming = false,
-                messages = st.messages.map { m ->
-                    if (m is ChatMessage.AssistantMessage && (targetId == null || m.id == targetId)) {
-                        val closedBlocks = closeOpenActivities(m.blocks, now)
-                        val dur = if (m.startedAtMs > 0L && m.durationMs == 0L) {
-                            (now - m.startedAtMs).coerceAtLeast(1000L)
-                        } else {
-                            m.durationMs
-                        }
-                        m.copy(isStreaming = false, blocks = closedBlocks, durationMs = dur)
-                    } else m
-                }
+                messages = updatedMessages
             )
         }
+        persistTurnDurations(savedSid, savedMessages)
     }
 
     fun setConfigOption(configId: String, value: String) {
@@ -2729,6 +2862,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(particleConfig = config) }
     }
 
+    fun checkAppUpdate(silent: Boolean = false) {
+        if (_uiState.value.appUpdate.isChecking) return
+        viewModelScope.launch {
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isChecking = true,
+                            isLoadingReleases = it.appUpdate.releases.isEmpty(),
+                            errorMessage = null,
+                            statusMessage = "正在检查应用版本..."
+                        )
+                    )
+                }
+            }
+            val res = updater.fetchAppReleases(_uiState.value.proxyUrl)
+            res.onSuccess { releases ->
+                val curVer = BuildConfig.VERSION_NAME
+                val latest = releases.firstOrNull()
+                val newer = latest != null && AgyBinaryResolver.compareSemVer(latest.version, curVer) > 0
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            currentVersion = curVer,
+                            latestVersion = latest?.version ?: curVer,
+                            hasUpdate = newer,
+                            latestHtmlUrl = latest?.htmlUrl.orEmpty(),
+                            latestApkUrl = latest?.apkUrl,
+                            isChecking = false,
+                            isLoadingReleases = false,
+                            releases = releases,
+                            errorMessage = null,
+                            statusMessage = when {
+                                newer && latest != null -> "发现新版本 v${latest.version}"
+                                !silent -> "当前已是最新版本 v$curVer"
+                                else -> it.appUpdate.statusMessage
+                            }
+                        )
+                    )
+                }
+            }.onFailure { e ->
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isChecking = false,
+                            isLoadingReleases = false,
+                            errorMessage = if (silent) null else "检查应用更新失败: ${e.message}",
+                            statusMessage = if (silent) it.appUpdate.statusMessage else ""
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun checkCliUpdate(silent: Boolean = false) {
         if (_uiState.value.cliUpdate.isChecking || _uiState.value.cliUpdate.isUpdating) return
         viewModelScope.launch {
@@ -3101,10 +3289,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val dir = java.io.File(getApplication<Application>().cacheDir, "audio_replay").apply { mkdirs() }
         val file = java.io.File(dir, "replay_${System.nanoTime()}.$ext")
         runCatching { file.writeBytes(bytes) }
+        val wavDurationMs = if (ext == "wav" && bytes.size > 44) {
+            val isRiff = bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()
+            val byteRate = if (isRiff) {
+                java.nio.ByteBuffer.wrap(bytes, 28, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+            } else 0L
+            val effRate = if (byteRate > 0L) byteRate else 32_000L
+            ((bytes.size - 44).toLong() * 1000L / effRate).coerceAtLeast(1000L)
+        } else 0L
         val item = AudioAttachmentPreview(
             localPath = if (file.isFile) file.absolutePath else "",
             mimeType = mimeType.ifBlank { "audio/wav" },
-            durationMs = if (ext == "wav" && bytes.size > 44) ((bytes.size - 44).toLong() * 1000L / 32000L) else 0L
+            durationMs = wavDurationMs
+        )
+        updateActiveMessages { msgs ->
+            val last = msgs.lastOrNull()
+            if (last is ChatMessage.UserMessage) {
+                msgs.dropLast(1) + last.copy(audioPreviews = last.audioPreviews + item)
+            } else {
+                activeAssistantId = null
+                msgs + ChatMessage.UserMessage(
+                    id = UUID.randomUUID().toString(),
+                    text = "",
+                    audioPreviews = listOf(item)
+                )
+            }
+        }
+    }
+
+    private fun appendReplayedUserAudioPlaceholder(uri: String, mimeType: String) {
+        val clean = uri.removePrefix("file://").trim()
+        if (clean.isEmpty()) return
+        val item = AudioAttachmentPreview(
+            localPath = clean,
+            mimeType = mimeType.ifBlank { "audio/wav" },
+            durationMs = 0L
         )
         updateActiveMessages { msgs ->
             val last = msgs.lastOrNull()

@@ -798,8 +798,64 @@ class AgyCliManager(private val context: Context) {
     class SessionTurnMedia(
         val userText: String,
         val images: List<ByteArray>,
-        val videos: List<VideoAttachmentPreview> = emptyList()
+        val videos: List<VideoAttachmentPreview> = emptyList(),
+        val audios: List<AudioAttachmentPreview> = emptyList(),
+        val durationMs: Long = 0L
     )
+
+    private fun readWavDurationMs(file: File): Long {
+        if (!file.isFile || !file.canRead() || file.length() <= 44L) return 0L
+        return runCatching {
+            val header = ByteArray(44)
+            java.io.FileInputStream(file).use { it.read(header) }
+            val isRiff = header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte()
+            val byteRate = if (isRiff) {
+                java.nio.ByteBuffer.wrap(header, 28, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+            } else 0L
+            val effRate = if (byteRate > 0L) byteRate else 32_000L
+            ((file.length() - 44L) * 1000L / effRate).coerceAtLeast(1000L)
+        }.getOrDefault(0L)
+    }
+
+    private fun stageAudioForPlayback(mode: ExecutionMode, uri: String, ext: String): String {
+        val direct = File(uri)
+        if (direct.isFile && direct.canRead() && direct.length() > 0L) {
+            return direct.absolutePath
+        }
+        if (mode != ExecutionMode.ROOT) return ""
+        val cacheDir = File(context.cacheDir, "audio_replay").apply { mkdirs() }
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(uri.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(20)
+        val safeExt = ext.takeIf { it.matches(Regex("^[a-z0-9]{1,8}$")) } ?: "wav"
+        val target = File(cacheDir, "$hash.$safeExt")
+        if (target.isFile && target.canRead() && target.length() > 0L) {
+            return target.absolutePath
+        }
+        val ok = runCatching {
+            val cpProc = ProcessBuilder(
+                "/system/bin/su", "-c",
+                "if [ -f ${shellEscape(uri)} ]; then cp ${shellEscape(uri)} ${shellEscape(target.absolutePath)} && chmod 644 ${shellEscape(target.absolutePath)}; fi"
+            ).redirectErrorStream(true).start()
+            val done = cpProc.waitFor(10, TimeUnit.SECONDS)
+            done && cpProc.exitValue() == 0 && target.isFile && target.canRead() && target.length() > 0L
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching { target.delete() }
+            return ""
+        }
+        return target.absolutePath
+    }
+
+    private fun parseIsoTimestampMs(raw: String): Long? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        return runCatching { java.time.Instant.parse(s).toEpochMilli() }
+            .recoverCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }
+            .getOrNull()
+    }
 
     suspend fun stageFileForPreview(
         mode: ExecutionMode,
@@ -879,20 +935,58 @@ class AgyCliManager(private val context: Context) {
         val allowedPrefix = "$home/.gemini/antigravity-cli/brain/$cleanId/"
         val turns = mutableListOf<SessionTurnMedia>()
         var lastModel: String? = null
+        var curTurnStartMs = 0L
+        var curTurnEndMs = 0L
+        var curTurnHadReply = false
+        val completedAtRegex = Regex("""Completed At:\s*(\S+)""")
+
+        fun finalizeCurrentTurn() {
+            if (turns.isNotEmpty() && curTurnHadReply && curTurnStartMs > 0L && curTurnEndMs >= curTurnStartMs) {
+                val dur = (curTurnEndMs - curTurnStartMs).coerceAtLeast(1000L)
+                val last = turns[turns.lastIndex]
+                turns[turns.lastIndex] = SessionTurnMedia(
+                    userText = last.userText,
+                    images = last.images,
+                    videos = last.videos,
+                    audios = last.audios,
+                    durationMs = dur
+                )
+            }
+        }
 
         raw.lineSequence().forEach { line ->
             val trimmed = line.trim()
             if (trimmed.isEmpty() || !trimmed.startsWith("{")) return@forEach
             val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@forEach
             val entryType = obj.optString("type")
+            val entryMs = parseIsoTimestampMs(obj.optString("created_at", "")) ?: 0L
             if (entryType == "PLANNER_RESPONSE") {
                 val model = obj.optString("model", "").trim()
                 if (model.isNotEmpty()) lastModel = model
+                if (curTurnStartMs > 0L) {
+                    curTurnHadReply = true
+                    if (entryMs > curTurnEndMs) curTurnEndMs = entryMs
+                }
+                return@forEach
+            }
+            if (entryType == "GENERIC") {
+                if (curTurnStartMs > 0L) {
+                    curTurnHadReply = true
+                    if (entryMs > curTurnEndMs) curTurnEndMs = entryMs
+                    val completedStr = completedAtRegex.find(obj.optString("content", ""))?.groupValues?.getOrNull(1)
+                    val completedMs = completedStr?.let { parseIsoTimestampMs(it) } ?: 0L
+                    if (completedMs > curTurnEndMs) curTurnEndMs = completedMs
+                }
                 return@forEach
             }
             if (entryType != "USER_INPUT") return@forEach
             val source = obj.optString("source", "")
             if (source.isNotBlank() && source != "USER_EXPLICIT") return@forEach
+
+            finalizeCurrentTurn()
+            curTurnStartMs = entryMs
+            curTurnEndMs = entryMs
+            curTurnHadReply = false
 
             val content = obj.optString("content", "")
             val reqStart = content.indexOf("<USER_REQUEST>")
@@ -906,17 +1000,36 @@ class AgyCliManager(private val context: Context) {
             val mediaArr = obj.optJSONArray("media")
             val imgs = mutableListOf<ByteArray>()
             val vids = mutableListOf<VideoAttachmentPreview>()
+            val auds = mutableListOf<AudioAttachmentPreview>()
             if (mediaArr != null) {
                 for (i in 0 until mediaArr.length()) {
                     val m = mediaArr.optJSONObject(i) ?: continue
-                    val mime = m.optString("mime_type", "").lowercase()
+                    val mime = m.optString("mime_type", m.optString("mimeType", "")).lowercase()
                     val uri = m.optString("uri", "").removePrefix("file://").trim()
                     val ext = uri.substringAfterLast('.', "").lowercase()
                     val looksLikeImage = mime.startsWith("image/") ||
                         ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
                     val looksLikeVideo = mime.startsWith("video/") ||
                         ext in setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp", "avi")
-                    if ((!looksLikeImage && !looksLikeVideo) || uri.isBlank() || uri.contains("..") || !uri.startsWith(allowedPrefix)) {
+                    val looksLikeAudio = mime.startsWith("audio/") ||
+                        ext in setOf("wav", "m4a", "aac", "ogg", "opus", "mp3", "flac")
+                    if ((!looksLikeImage && !looksLikeVideo && !looksLikeAudio) || uri.isBlank() || uri.contains("..") || !uri.startsWith(allowedPrefix)) {
+                        continue
+                    }
+                    if (looksLikeAudio) {
+                        val playable = stageAudioForPlayback(mode, uri, ext.ifBlank { "wav" })
+                        val durMs = if (playable.isNotEmpty() && (ext == "wav" || mime.contains("wav"))) {
+                            readWavDurationMs(File(playable))
+                        } else 0L
+                        if (playable.isNotEmpty() || uri.isNotEmpty()) {
+                            auds.add(
+                                AudioAttachmentPreview(
+                                    localPath = playable,
+                                    mimeType = mime.ifBlank { "audio/wav" },
+                                    durationMs = durMs
+                                )
+                            )
+                        }
                         continue
                     }
                     if (looksLikeVideo) {
@@ -966,8 +1079,9 @@ class AgyCliManager(private val context: Context) {
                     }
                 }
             }
-            turns.add(SessionTurnMedia(userText = reqText, images = imgs, videos = vids))
+            turns.add(SessionTurnMedia(userText = reqText, images = imgs, videos = vids, audios = auds))
         }
+        finalizeCurrentTurn()
         SessionTranscriptMeta(turns = turns, lastModel = lastModel)
     }
 }

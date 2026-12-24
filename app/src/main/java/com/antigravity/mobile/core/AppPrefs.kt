@@ -475,6 +475,16 @@ class AppPrefs(context: Context) {
         return runCatching {
             val root = JSONObject(raw)
             val obj = root.optJSONObject(sid) ?: return TurnUsageStats()
+            val lastSpeed = obj.optDouble("lastTokensPerSec", 0.0).takeIf { !it.isNaN() } ?: 0.0
+            val lastTtft = obj.optLong("lastTtftMs", 0L)
+            val savedSpeedCount = obj.optInt("speedCount", 0).coerceAtLeast(0)
+            val savedSpeedSum = obj.optDouble("speedSum", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+            val savedTtftCount = obj.optInt("ttftCount", 0).coerceAtLeast(0)
+            val savedTtftSum = obj.optLong("ttftSumMs", 0L).coerceAtLeast(0L)
+            val effSpeedCount = if (savedSpeedCount > 0) savedSpeedCount else if (lastSpeed > 0.0) 1 else 0
+            val effSpeedSum = if (savedSpeedCount > 0) savedSpeedSum else if (lastSpeed > 0.0) lastSpeed else 0.0
+            val effTtftCount = if (savedTtftCount > 0) savedTtftCount else if (lastTtft > 0L) 1 else 0
+            val effTtftSum = if (savedTtftCount > 0) savedTtftSum else if (lastTtft > 0L) lastTtft else 0L
             TurnUsageStats(
                 lastInputTokens = obj.optLong("lastInputTokens", 0L),
                 lastOutputTokens = obj.optLong("lastOutputTokens", 0L),
@@ -484,10 +494,14 @@ class AppPrefs(context: Context) {
                 sessionInputTokens = obj.optLong("sessionInputTokens", 0L),
                 sessionOutputTokens = obj.optLong("sessionOutputTokens", 0L),
                 sessionTotalTokens = obj.optLong("sessionTotalTokens", 0L),
-                lastTokensPerSec = obj.optDouble("lastTokensPerSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-                lastTtftMs = obj.optLong("lastTtftMs", 0L),
+                lastTokensPerSec = lastSpeed,
+                lastTtftMs = lastTtft,
                 lastDurationMs = obj.optLong("lastDurationMs", 0L),
-                speedIsEstimated = obj.optBoolean("speedIsEstimated", false)
+                speedIsEstimated = obj.optBoolean("speedIsEstimated", false),
+                speedSum = effSpeedSum,
+                speedCount = effSpeedCount,
+                ttftSumMs = effTtftSum,
+                ttftCount = effTtftCount
             )
         }.getOrDefault(TurnUsageStats())
     }
@@ -515,6 +529,10 @@ class AppPrefs(context: Context) {
             put("lastTtftMs", stats.lastTtftMs)
             put("lastDurationMs", stats.lastDurationMs)
             put("speedIsEstimated", stats.speedIsEstimated)
+            put("speedSum", stats.speedSum)
+            put("speedCount", stats.speedCount)
+            put("ttftSumMs", stats.ttftSumMs)
+            put("ttftCount", stats.ttftCount)
         })
         val keys = root.keys().asSequence().toList()
         if (keys.size > 60) {
@@ -526,14 +544,61 @@ class AppPrefs(context: Context) {
             .apply()
     }
 
+    fun loadSessionTurnDurations(sessionId: String): List<Long> {
+        val sid = sessionId.trim()
+        if (sid.isEmpty()) return emptyList()
+        val raw = prefs.getString("session_turn_durations_map", null) ?: return emptyList()
+        return runCatching {
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray(sid) ?: return emptyList()
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    add(arr.optLong(i, 0L).coerceAtLeast(0L))
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSessionTurnDurations(sessionId: String, durations: List<Long>) {
+        val sid = sessionId.trim()
+        if (sid.isEmpty() || durations.none { it > 0L }) return
+        val root = runCatching {
+            JSONObject(prefs.getString("session_turn_durations_map", "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+        val arr = JSONArray()
+        durations.forEach { arr.put(it.coerceAtLeast(0L)) }
+        root.remove(sid)
+        root.put(sid, arr)
+        val keys = root.keys().asSequence().toList()
+        if (keys.size > 120) {
+            keys.take(keys.size - 120).forEach { root.remove(it) }
+        }
+        prefs.edit()
+            .putString("session_turn_durations_map", root.toString())
+            .apply()
+    }
+
     fun removeSessionUsageStats(sessionId: String) {
         val sid = sessionId.trim()
         if (sid.isEmpty()) return
-        val raw = prefs.getString("session_usage_stats_map", null) ?: return
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        if (root.has(sid)) {
-            root.remove(sid)
-            prefs.edit().putString("session_usage_stats_map", root.toString()).apply()
+        val editor = prefs.edit()
+        var dirty = false
+        prefs.getString("session_usage_stats_map", null)?.let { raw ->
+            val root = runCatching { JSONObject(raw) }.getOrNull()
+            if (root != null && root.has(sid)) {
+                root.remove(sid)
+                editor.putString("session_usage_stats_map", root.toString())
+                dirty = true
+            }
         }
+        prefs.getString("session_turn_durations_map", null)?.let { raw ->
+            val root = runCatching { JSONObject(raw) }.getOrNull()
+            if (root != null && root.has(sid)) {
+                root.remove(sid)
+                editor.putString("session_turn_durations_map", root.toString())
+                dirty = true
+            }
+        }
+        if (dirty) editor.apply()
     }
 }

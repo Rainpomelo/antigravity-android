@@ -439,22 +439,32 @@ class AcpClient(private val context: Context) {
                         if (uri.isNotEmpty()) {
                             _events.emit(AcpEvent.UserVideoChunk(sid, uri, mime.ifBlank { "video/mp4" }))
                         }
-                    } else if (content != null && (contentType == "audio" || (contentType == "resource" && mime.startsWith("audio/")))) {
-                        val b64 = content.optString("data", "").trim()
+                    } else if (content != null && (contentType == "audio" ||
+                            ((contentType == "resource" || contentType == "resource_link") &&
+                                (mime.startsWith("audio/") ||
+                                    content.optJSONObject("resource")?.optString("mimeType", "").orEmpty().lowercase().startsWith("audio/"))))
+                    ) {
+                        val resObj = content.optJSONObject("resource")
+                        val effMime = mime.ifBlank {
+                            resObj?.optString("mimeType", resObj.optString("mime_type", "")).orEmpty().lowercase()
+                        }.ifBlank { "audio/wav" }
+                        val b64 = content.optString("data", "")
+                            .ifBlank { resObj?.optString("blob").orEmpty() }
+                            .trim()
+                        val uri = content.optString("uri", "")
+                            .ifBlank { resObj?.optString("uri").orEmpty() }
+                            .removePrefix("file://").trim()
                         val audioBytes = if (b64.isNotEmpty()) {
                             runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
-                        } else {
-                            val uri = content.optString("uri", "")
-                                .ifBlank { content.optJSONObject("resource")?.optString("uri").orEmpty() }
-                                .removePrefix("file://").trim()
-                            if (uri.isNotEmpty() && !uri.contains("..")) {
-                                runCatching {
-                                    File(uri).takeIf { it.isFile && it.length() in 1L..(10L * 1024L * 1024L) }?.readBytes()
-                                }.getOrNull()
-                            } else null
-                        }
+                        } else if (uri.isNotEmpty() && !uri.contains("..")) {
+                            runCatching {
+                                File(uri).takeIf { it.isFile && it.canRead() && it.length() in 1L..(10L * 1024L * 1024L) }?.readBytes()
+                            }.getOrNull()
+                        } else null
                         if (audioBytes != null && audioBytes.isNotEmpty()) {
-                            _events.emit(AcpEvent.UserAudioChunk(sid, audioBytes, mime.ifBlank { "audio/wav" }))
+                            _events.emit(AcpEvent.UserAudioChunk(sid, audioBytes, effMime))
+                        } else if (uri.isNotEmpty() && !uri.contains("..")) {
+                            _events.emit(AcpEvent.UserAudioUriChunk(sid, uri, effMime))
                         }
                     } else {
                         val txt = extractBlockText(content)

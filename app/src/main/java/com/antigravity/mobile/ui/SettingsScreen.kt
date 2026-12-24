@@ -392,6 +392,7 @@ fun SettingsScreen(
                     )
                     5 -> AccountAndLogsTab(
                         mode = uiState.mode,
+                        appUpdate = uiState.appUpdate,
                         cliUpdate = uiState.cliUpdate,
                         accountProfile = uiState.accountProfile,
                         quotaSummary = uiState.quotaSummary,
@@ -3338,6 +3339,7 @@ private fun SkillsAndRulesTab(
 @Composable
 private fun AccountAndLogsTab(
     mode: ExecutionMode,
+    appUpdate: AppUpdateState,
     cliUpdate: CliUpdateState,
     accountProfile: AccountProfile,
     quotaSummary: QuotaSummary,
@@ -3494,9 +3496,13 @@ private fun AccountAndLogsTab(
             GroupHeader("引擎与底层文件")
             GroupedCard {
                 SettingValueRow(
-                    title = "CLI 内核更新",
-                    subtitle = if (cliUpdate.isHotUpdated) "当前使用应用内热更新内核" else "当前使用 APK 内置内核",
-                    valueText = if (cliUpdate.hasUpdate) "有新版本 v${cliUpdate.latestVersion}" else "v${cliUpdate.currentVersion}",
+                    title = "版本与更新",
+                    subtitle = "应用 v${appUpdate.currentVersion} · 内核 v${cliUpdate.currentVersion}",
+                    valueText = when {
+                        appUpdate.hasUpdate || cliUpdate.hasUpdate -> "有新版本"
+                        cliUpdate.isHotUpdated -> "热更新内核"
+                        else -> "已最新"
+                    },
                     onClick = onOpenCliUpdate
                 )
                 Hairline()
