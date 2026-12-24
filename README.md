@@ -1,5 +1,7 @@
 # Antigravity Android
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 Antigravity CLI 的原生 Android 客户端（Jetpack Compose，ARM64）。
 
 ## 界面预览
