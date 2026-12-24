@@ -121,6 +121,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("auto_keep_accessibility", true)
         set(value) = prefs.edit().putBoolean("auto_keep_accessibility", value).apply()
 
+    var learnedInlineMediaLimitMb: Int
+        get() = prefs.getInt("learned_inline_media_limit_mb", 0)
+        set(value) = prefs.edit().putInt("learned_inline_media_limit_mb", value).apply()
+
     fun getOverlayConflictMode(mode: ExecutionMode): OverlayConflictMode {
         val key = if (mode == ExecutionMode.ROOT) "overlay_conflict_root" else "overlay_conflict_normal"
         val def = if (mode == ExecutionMode.ROOT) OverlayConflictMode.PASSTHROUGH else OverlayConflictMode.WARN_CLOSE

@@ -256,9 +256,13 @@ overlay_root_prepare() {
   local action_label="${'$'}1"
   local hide_vis="${'$'}2"
   local is_key="${'$'}{3:-0}"
+  local bx1="${'$'}{4:-}"
+  local by1="${'$'}{5:-}"
+  local bx2="${'$'}{6:-}"
+  local by2="${'$'}{7:-}"
   OVERLAY_PT_ACTIVE=0
   OVERLAY_PT_HIDE="${'$'}hide_vis"
-  local resp vis is_true pol
+  local resp vis is_true pol ol ot orr ob rminx rmaxx rminy rmaxy
   resp=${'$'}(api_get "/overlay/state" 2>/dev/null || true)
   split_resp "${'$'}resp"
   [ "${'$'}RESP_CODE" = "200" ] || return 0
@@ -273,6 +277,21 @@ overlay_root_prepare() {
     die "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再执行${'$'}action_label。"
   fi
   if [ "${'$'}pol" = "passthrough" ] && [ "${'$'}is_true" = "true" ] && [ "${'$'}is_key" != "1" ]; then
+    # When touch bounds are given and do NOT overlap the overlay card, keep the overlay touchable so user scrolling never leaks through!
+    if [ "${'$'}hide_vis" = "0" ] && [ -n "${'$'}bx1" ] && [ -n "${'$'}by1" ]; then
+      read -r ol ot orr ob <<< "${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '[.left,.top,.right,.bottom] | map(tostring) | join(" ")' 2>/dev/null || echo "0 0 0 0")"
+      if [ "${'$'}orr" -gt "${'$'}ol" ] 2>/dev/null && [ "${'$'}ob" -gt "${'$'}ot" ] 2>/dev/null; then
+        [ -z "${'$'}bx2" ] && bx2="${'$'}bx1"
+        [ -z "${'$'}by2" ] && by2="${'$'}by1"
+        rminx=$(( bx1 < bx2 ? bx1 : bx2 ))
+        rmaxx=$(( bx1 > bx2 ? bx1 : bx2 ))
+        rminy=$(( by1 < by2 ? by1 : by2 ))
+        rmaxy=$(( by1 > by2 ? by1 : by2 ))
+        if [ "${'$'}rmaxx" -lt $(( ol - 36 )) ] || [ "${'$'}rminx" -gt $(( orr + 36 )) ] || [ "${'$'}rmaxy" -lt $(( ot - 36 )) ] || [ "${'$'}rminy" -gt $(( ob + 36 )) ]; then
+          return 0
+        fi
+      fi
+    fi
     api_post "/overlay/passthrough?enable=1&hide=${'$'}hide_vis" "" >/dev/null 2>&1 || true
     OVERLAY_PT_ACTIVE=1
   fi
@@ -288,6 +307,9 @@ overlay_root_finish() {
 USE_VD=0
 USE_APP=0
 USE_ALL=0
+WITH_TREE=0
+WITH_SHOT=0
+BATCH_WAIT_MS=-1
 NODE_ID=""
 ARGS=()
 SKIP_NEXT=0
@@ -296,10 +318,17 @@ idx=0
 while [ "${'$'}idx" -lt "${'$'}{#raw_args[@]}" ]; do
   a="${'$'}{raw_args[${'$'}idx]}"
   case "${'$'}a" in
-    --vd)  USE_VD=1 ;;
-    --app) USE_APP=1 ;;
-    --all) USE_ALL=1 ;;
-    --id=*) NODE_ID="${'$'}{a#--id=}" ;;
+    --vd)        USE_VD=1 ;;
+    --app)       USE_APP=1 ;;
+    --all)       USE_ALL=1 ;;
+    --with-tree) WITH_TREE=1 ;;
+    --with-shot) WITH_SHOT=1 ;;
+    --wait=*)    BATCH_WAIT_MS="${'$'}{a#--wait=}" ;;
+    --wait)
+      idx=$((idx + 1))
+      BATCH_WAIT_MS="${'$'}{raw_args[${'$'}idx]:-0}"
+      ;;
+    --id=*)      NODE_ID="${'$'}{a#--id=}" ;;
     --id)
       idx=$((idx + 1))
       NODE_ID="${'$'}{raw_args[${'$'}idx]:-}"
@@ -308,6 +337,54 @@ while [ "${'$'}idx" -lt "${'$'}{#raw_args[@]}" ]; do
   esac
   idx=$((idx + 1))
 done
+
+sleep_ms() {
+  local ms="${'$'}{1:-0}"
+  [ "${'$'}ms" -gt 0 ] 2>/dev/null || return 0
+  local sec
+  sec=${'$'}(awk -v m="${'$'}ms" 'BEGIN{printf "%.3f", m/1000}' 2>/dev/null || echo "0.15")
+  sleep "${'$'}sec"
+}
+
+capture_root_main_shot() {
+  local out_path="${'$'}1"
+  local max_w="${'$'}{2:-600}"
+  local raw_file="/data/data/com.antigravity.mobile/cache/raw_shot.raw"
+  local raw_png="/data/data/com.antigravity.mobile/cache/raw_shot.png"
+  local enc_src resp comp_path imgW imgH origW origH
+  local ok=0
+  if /system/bin/screencap "${'$'}raw_file" 2>/dev/null && [ -s "${'$'}raw_file" ]; then
+    chmod 644 "${'$'}raw_file" 2>/dev/null || true
+    enc_src=${'$'}(url_enc "${'$'}raw_file")
+    resp=${'$'}(api_post "/compress?src=${'$'}enc_src&maxW=${'$'}max_w&q=74" "" 2>/dev/null || true)
+    split_resp "${'$'}resp"
+    rm -f "${'$'}raw_file"
+    if [ "${'$'}RESP_CODE" = "200" ]; then
+      ok=1
+    fi
+  else
+    rm -f "${'$'}raw_file"
+  fi
+  if [ "${'$'}ok" -ne 1 ]; then
+    /system/bin/screencap -p "${'$'}raw_png" || return 1
+    chmod 644 "${'$'}raw_png" 2>/dev/null || true
+    enc_src=${'$'}(url_enc "${'$'}raw_png")
+    resp=${'$'}(api_post "/compress?src=${'$'}enc_src&maxW=${'$'}max_w&q=74" "") || { rm -f "${'$'}raw_png"; return 1; }
+    split_resp "${'$'}resp"
+    rm -f "${'$'}raw_png"
+    [ "${'$'}RESP_CODE" = "200" ] || return 1
+  fi
+  comp_path=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
+  imgW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgW')
+  imgH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgH')
+  origW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origW')
+  origH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origH')
+  if [ "${'$'}comp_path" != "${'$'}out_path" ]; then
+    cp -f "${'$'}comp_path" "${'$'}out_path"
+  fi
+  chmod 644 "${'$'}out_path" 2>/dev/null || true
+  echo "OK path=${'$'}out_path display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
+}
 
 CMD="${'$'}{ARGS[0]:-help}"
 
@@ -457,25 +534,10 @@ case "${'$'}CMD" in
       echo "OK path=${'$'}out display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
     else
       overlay_root_prepare "截屏" 1 0
-      raw_png="/data/data/com.antigravity.mobile/cache/raw_shot.png"
-      /system/bin/screencap -p "${'$'}raw_png"
+      capture_root_main_shot "${'$'}out" 600
       sc_rc=${'$'}?
       overlay_root_finish
-      [ "${'$'}sc_rc" -eq 0 ] || die "screencap failed"
-      chmod 644 "${'$'}raw_png"
-      enc_src=${'$'}(url_enc "${'$'}raw_png")
-      resp=${'$'}(api_post "/compress?src=${'$'}enc_src&maxW=600" "") || die "compress failed"
-      split_resp "${'$'}resp"
-      rm -f "${'$'}raw_png"
-      [ "${'$'}RESP_CODE" = "200" ] || die "compress failed (${'$'}RESP_CODE): ${'$'}RESP_BODY"
-      comp_path=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
-      imgW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgW')
-      imgH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.imgH')
-      origW=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origW')
-      origH=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.origH')
-      cp -f "${'$'}comp_path" "${'$'}out"
-      chmod 644 "${'$'}out"
-      echo "OK path=${'$'}out display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
+      [ "${'$'}sc_rc" -eq 0 ] || die "shot failed"
     fi
     ;;
   tree)
@@ -521,7 +583,7 @@ case "${'$'}CMD" in
       [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
       /system/bin/input -d "${'$'}DID" tap "${'$'}x" "${'$'}y"
     else
-      overlay_root_prepare "坐标点击" 0 0
+      overlay_root_prepare "坐标点击" 0 0 "${'$'}x" "${'$'}y" "${'$'}x" "${'$'}y"
       /system/bin/input tap "${'$'}x" "${'$'}y"
       rc=${'$'}?
       overlay_root_finish
@@ -551,7 +613,7 @@ case "${'$'}CMD" in
         split_resp "${'$'}resp"
         [ "${'$'}RESP_CODE" = "200" ] || die_resp "tap-norm failed"
       else
-        overlay_root_prepare "坐标点击" 0 0
+        overlay_root_prepare "坐标点击" 0 0 "${'$'}px" "${'$'}py" "${'$'}px" "${'$'}py"
         /system/bin/input tap "${'$'}px" "${'$'}py"
         rc=${'$'}?
         overlay_root_finish
@@ -576,7 +638,7 @@ case "${'$'}CMD" in
       [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
       /system/bin/input -d "${'$'}DID" swipe "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2" "${'$'}ms"
     else
-      overlay_root_prepare "滑动" 0 0
+      overlay_root_prepare "滑动" 0 0 "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2"
       /system/bin/input swipe "${'$'}x1" "${'$'}y1" "${'$'}x2" "${'$'}y2" "${'$'}ms"
       rc=${'$'}?
       overlay_root_finish
@@ -609,7 +671,7 @@ case "${'$'}CMD" in
       [ "${'$'}RESP_CODE" = "200" ] || die_resp "scroll failed"
     else
       if [ "${'$'}USE_VD" -ne 1 ]; then
-        overlay_root_prepare "滑动" 0 0
+        overlay_root_prepare "滑动" 0 0 "${'$'}sx1" "${'$'}sy1" "${'$'}sx2" "${'$'}sy2"
       fi
       /system/bin/input ${'$'}DFLAG swipe "${'$'}sx1" "${'$'}sy1" "${'$'}sx2" "${'$'}sy2" "${'$'}sms"
       rc=${'$'}?
@@ -757,6 +819,229 @@ case "${'$'}CMD" in
       esac
     fi
     ;;
+  batch)
+    [ "${'$'}{#ARGS[@]}" -ge 2 ] || die "Usage: phone-ctl batch [--with-tree | --with-shot] [--wait <ms>] [--vd] \"<step1>\" \"<step2>\" ..."
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      BDID=${'$'}(get_vd_id)
+      [ "${'$'}BDID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
+      BW=720; BH=1560
+      BDFLAG="-d ${'$'}BDID"
+    else
+      BDID=0
+      read -r BW BH <<< "${'$'}(resolve_main_size)"
+      BDFLAG=""
+    fi
+    if [ "${'$'}IS_ROOT" -eq 1 ]; then
+      default_shot_out="/data/adb/agy-root/tmp/screen.jpg"
+    else
+      default_shot_out="${'$'}{TMPDIR:-${'$'}HOME/tmp}/screen.jpg"
+    fi
+    if [ "${'$'}IS_ROOT" -eq 1 ] && [ "${'$'}USE_VD" -ne 1 ]; then
+      overlay_root_prepare "批量操作" 0 0
+      trap overlay_root_finish EXIT
+    fi
+    step_count=0
+    for raw_step in "${'$'}{ARGS[@]:1}"; do
+      step_cmd="${'$'}{raw_step%% *}"
+      if [ "${'$'}step_cmd" = "${'$'}raw_step" ]; then
+        step_arg=""
+      else
+        step_arg="${'$'}{raw_step#* }"
+      fi
+      step_count=$((step_count + 1))
+      case "${'$'}step_cmd" in
+        tap)
+          read -r bx by <<< "${'$'}step_arg"
+          [ -n "${'$'}bx" ] && [ -n "${'$'}by" ] || die "batch tap invalid: ${'$'}raw_step"
+          if [ "${'$'}IS_ROOT" -eq 0 ]; then
+            resp=${'$'}(api_post "/tap?x=${'$'}bx&y=${'$'}by" "") || die "batch tap failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch tap failed"
+          else
+            /system/bin/input ${'$'}BDFLAG tap "${'$'}bx" "${'$'}by" || die "batch tap failed"
+          fi
+          echo "TAP ${'$'}bx ${'$'}by"
+          ;;
+        tap-norm)
+          read -r bnx bny <<< "${'$'}step_arg"
+          [ -n "${'$'}bnx" ] && [ -n "${'$'}bny" ] || die "batch tap-norm invalid: ${'$'}raw_step"
+          bpx=$(( bnx * BW / 1000 ))
+          bpy=$(( bny * BH / 1000 ))
+          if [ "${'$'}IS_ROOT" -eq 0 ]; then
+            resp=${'$'}(api_post "/tap?x=${'$'}bpx&y=${'$'}bpy" "") || die "batch tap-norm failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch tap-norm failed"
+          else
+            /system/bin/input ${'$'}BDFLAG tap "${'$'}bpx" "${'$'}bpy" || die "batch tap-norm failed"
+          fi
+          echo "TAP_NORM (${'$'}bnx,${'$'}bny) -> ${'$'}bpx,${'$'}bpy"
+          ;;
+        click)
+          [ -n "${'$'}step_arg" ] || die "batch click missing node id"
+          resp=${'$'}(api_post "/click?id=${'$'}step_arg" "") || die "batch click failed"
+          split_resp "${'$'}resp"
+          [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch click failed"
+          echo "CLICK [${'$'}step_arg]"
+          ;;
+        scroll-node)
+          read -r bsdir bsnid <<< "${'$'}step_arg"
+          bsdir="${'$'}{bsdir:-down}"
+          bsnid="${'$'}{bsnid:--1}"
+          resp=${'$'}(api_post "/scroll-node?dir=${'$'}bsdir&id=${'$'}bsnid" "") || die "batch scroll-node failed"
+          split_resp "${'$'}resp"
+          [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch scroll-node failed"
+          echo "SCROLL_NODE ${'$'}bsdir"
+          ;;
+        swipe)
+          read -r bx1 by1 bx2 by2 bms <<< "${'$'}step_arg"
+          bms="${'$'}{bms:-320}"
+          [ -n "${'$'}bx1" ] && [ -n "${'$'}by2" ] || die "batch swipe invalid: ${'$'}raw_step"
+          if [ "${'$'}IS_ROOT" -eq 0 ]; then
+            resp=${'$'}(api_post "/swipe?x1=${'$'}bx1&y1=${'$'}by1&x2=${'$'}bx2&y2=${'$'}by2&ms=${'$'}bms" "") || die "batch swipe failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch swipe failed"
+          else
+            /system/bin/input ${'$'}BDFLAG swipe "${'$'}bx1" "${'$'}by1" "${'$'}bx2" "${'$'}by2" "${'$'}bms" || die "batch swipe failed"
+          fi
+          echo "SWIPE ${'$'}bx1,${'$'}by1 -> ${'$'}bx2,${'$'}by2"
+          ;;
+        scroll)
+          bdir="${'$'}{step_arg:-down}"
+          bcx=$(( BW / 2 )); bcy=$(( BH / 2 ))
+          case "${'$'}bdir" in
+            down)  bsx1=${'$'}bcx; bsy1=$(( BH * 72 / 100 )); bsx2=${'$'}bcx; bsy2=$(( BH * 28 / 100 )); bsms=320 ;;
+            up)    bsx1=${'$'}bcx; bsy1=$(( BH * 28 / 100 )); bsx2=${'$'}bcx; bsy2=$(( BH * 72 / 100 )); bsms=320 ;;
+            left)  bsx1=$(( BW * 82 / 100 )); bsy1=${'$'}bcy; bsx2=$(( BW * 18 / 100 )); bsy2=${'$'}bcy; bsms=300 ;;
+            right) bsx1=$(( BW * 18 / 100 )); bsy1=${'$'}bcy; bsx2=$(( BW * 82 / 100 )); bsy2=${'$'}bcy; bsms=300 ;;
+            *) die "batch scroll unknown dir: ${'$'}bdir" ;;
+          esac
+          if [ "${'$'}IS_ROOT" -eq 0 ]; then
+            resp=${'$'}(api_post "/swipe?x1=${'$'}bsx1&y1=${'$'}bsy1&x2=${'$'}bsx2&y2=${'$'}bsy2&ms=${'$'}bsms" "") || die "batch scroll failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch scroll failed"
+          else
+            /system/bin/input ${'$'}BDFLAG swipe "${'$'}bsx1" "${'$'}bsy1" "${'$'}bsx2" "${'$'}bsy2" "${'$'}bsms" || die "batch scroll failed"
+          fi
+          echo "SCROLL ${'$'}bdir"
+          ;;
+        type)
+          [ -n "${'$'}step_arg" ] || die "batch type missing text"
+          resp=${'$'}(api_post "/type?display=${'$'}BDID" "${'$'}step_arg") || die "batch type failed"
+          split_resp "${'$'}resp"
+          [ "${'$'}RESP_CODE" = "200" ] || die "batch type error (${'$'}RESP_CODE): ${'$'}RESP_BODY"
+          bmeth=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.method')
+          if [ "${'$'}bmeth" = "clipboard" ] && [ "${'$'}IS_ROOT" -eq 1 ]; then
+            sleep 0.12
+            /system/bin/input ${'$'}BDFLAG keyevent 279
+          fi
+          echo "TYPED method=${'$'}bmeth"
+          ;;
+        key)
+          case "${'$'}step_arg" in
+            back)    bcode=4 ;;
+            home)    bcode=3 ;;
+            enter)   bcode=66 ;;
+            recents) bcode=187 ;;
+            del)     bcode=67 ;;
+            wakeup)  bcode=224 ;;
+            *) die "batch key unknown: ${'$'}step_arg" ;;
+          esac
+          if [ "${'$'}IS_ROOT" -eq 0 ]; then
+            resp=${'$'}(api_post "/key?k=${'$'}step_arg" "") || die "batch key failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch key failed"
+          else
+            /system/bin/input ${'$'}BDFLAG keyevent "${'$'}bcode" || die "batch key failed"
+          fi
+          echo "KEY ${'$'}step_arg"
+          ;;
+        wait)
+          sleep_ms "${'$'}{step_arg:-200}"
+          echo "WAIT ${'$'}{step_arg:-200}ms"
+          ;;
+        open)
+          [ -n "${'$'}step_arg" ] || die "batch open missing target"
+          "${'$'}0" open "${'$'}step_arg" $([ "${'$'}USE_VD" -eq 1 ] && echo "--vd" || true) || die "batch open failed"
+          ;;
+        tree)
+          resp=${'$'}(api_get "/tree?display=${'$'}BDID&all=${'$'}USE_ALL") || die "batch tree failed"
+          split_resp "${'$'}resp"
+          [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch tree failed"
+          printf '%s\n' "${'$'}RESP_BODY"
+          ;;
+        shot)
+          bout="${'$'}{step_arg:-${'$'}default_shot_out}"
+          mkdir -p "${'$'}(dirname "${'$'}bout")"
+          if [ "${'$'}USE_VD" -eq 1 ]; then
+            resp=${'$'}(api_post "/vd/shot" "") || die "batch vd shot failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch vd shot failed"
+            cp -f "${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')" "${'$'}bout"
+            chmod 644 "${'$'}bout" 2>/dev/null || true
+            echo "OK path=${'$'}bout display=${'$'}BDID size=720x1560 (vd)"
+          elif [ "${'$'}IS_ROOT" -eq 0 ]; then
+            resp=${'$'}(api_post "/shot?maxW=600" "") || die "batch shot failed"
+            split_resp "${'$'}resp"
+            [ "${'$'}RESP_CODE" = "200" ] || die_resp "batch shot failed"
+            bcomp=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
+            [ "${'$'}bcomp" != "${'$'}bout" ] && cp -f "${'$'}bcomp" "${'$'}bout"
+            chmod 644 "${'$'}bout" 2>/dev/null || true
+            echo "OK path=${'$'}bout display=0"
+          else
+            [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=1&hide=1" "" >/dev/null 2>&1 || true
+            capture_root_main_shot "${'$'}bout" 600
+            brc=${'$'}?
+            [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
+            [ "${'$'}brc" -eq 0 ] || die "batch shot failed"
+          fi
+          ;;
+        *) die "Unknown batch step: ${'$'}raw_step" ;;
+      esac
+    done
+    if [ "${'$'}WITH_TREE" -eq 1 ]; then
+      bw="${'$'}BATCH_WAIT_MS"
+      [ "${'$'}bw" -lt 0 ] && bw=150
+      sleep_ms "${'$'}bw"
+      echo "=== TREE ==="
+      resp=${'$'}(api_get "/tree?display=${'$'}BDID&all=${'$'}USE_ALL") || die "tree failed"
+      split_resp "${'$'}resp"
+      [ "${'$'}RESP_CODE" = "200" ] || die_resp "tree failed"
+      printf '%s\n' "${'$'}RESP_BODY"
+    fi
+    if [ "${'$'}WITH_SHOT" -eq 1 ]; then
+      bw="${'$'}BATCH_WAIT_MS"
+      [ "${'$'}bw" -lt 0 ] && bw=200
+      sleep_ms "${'$'}bw"
+      mkdir -p "${'$'}(dirname "${'$'}default_shot_out")"
+      echo "=== SHOT ==="
+      if [ "${'$'}USE_VD" -eq 1 ]; then
+        resp=${'$'}(api_post "/vd/shot" "") || die "vd shot failed"
+        split_resp "${'$'}resp"
+        [ "${'$'}RESP_CODE" = "200" ] || die_resp "vd shot failed"
+        cp -f "${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')" "${'$'}default_shot_out"
+        chmod 644 "${'$'}default_shot_out" 2>/dev/null || true
+        echo "OK path=${'$'}default_shot_out display=${'$'}BDID size=720x1560 (vd)"
+      elif [ "${'$'}IS_ROOT" -eq 0 ]; then
+        resp=${'$'}(api_post "/shot?maxW=600" "") || die "shot failed"
+        split_resp "${'$'}resp"
+        [ "${'$'}RESP_CODE" = "200" ] || die_resp "shot failed"
+        bcomp=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.path')
+        [ "${'$'}bcomp" != "${'$'}default_shot_out" ] && cp -f "${'$'}bcomp" "${'$'}default_shot_out"
+        chmod 644 "${'$'}default_shot_out" 2>/dev/null || true
+        echo "OK path=${'$'}default_shot_out display=0"
+      else
+        [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=1&hide=1" "" >/dev/null 2>&1 || true
+        capture_root_main_shot "${'$'}default_shot_out" 600
+        brc=${'$'}?
+        [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
+        [ "${'$'}brc" -eq 0 ] || die "shot failed"
+      fi
+    fi
+    if [ "${'$'}IS_ROOT" -eq 1 ] && [ "${'$'}USE_VD" -ne 1 ]; then
+      overlay_root_finish
+      trap - EXIT
+    fi
+    ;;
   island)
     st="${'$'}{ARGS[1]:-执行中}"
     dt="${'$'}{ARGS[2]:-正在操控手机}"
@@ -786,6 +1071,7 @@ phone-ctl commands:
   key <back|home|enter|recents|del|wakeup> [--vd]
   vd <start|stop|to-front|status>
   sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>
+  batch [--with-tree | --with-shot] [--wait <ms>] [--vd] "<step1>" "<step2>" ...
   island <short_status> <detail> [progress]
 EOF
     ;;
@@ -819,6 +1105,11 @@ In Normal User Mode, `phone-ctl` operates the main screen via Antigravity's fore
 - `phone-ctl key <back|home|enter|recents|del|wakeup>` — global navigation (`back`, `home`, `recents`), IME enter / backspace edit.
 - `phone-ctl sys volume <0..max>` — adjust media volume (`0..150` on HyperOS, `0..15` on AOSP; brightness / WiFi / Bluetooth / background `--vd` / `--app` layer capture require ROOT mode).
 - `phone-ctl island "<short>" "<detail>" [progress]` — update the live HyperOS Super Island capsule text/progress during multi-step tasks.
+- `phone-ctl batch [--with-tree | --with-shot] [--wait <ms>] "<step1>" "<step2>" ...` — execute multiple actions (`click <id>`, `tap <x> <y>`, `tap-norm <nx> <ny>`, `type <text>`, `key <k>`, `scroll <dir>`, `swipe ...`, `wait <ms>`, `open <app>`) in a single call and optionally return the updated UI tree or screenshot right away (cuts LLM round trips in half!).
+
+### Speed Best Practices
+- **Prefer `tree` over `shot`**: `phone-ctl tree` takes ~80ms with no screenshot rate limit or image tokens. Only call `shot` when the UI lacks readable nodes or visual verification is needed.
+- **Chain known steps with `batch`**: e.g. `phone-ctl batch --with-tree "click 5" "type keyword" "key enter"` instead of 4 separate tool calls.
 
 ### Strict Safety Red Lines
 - **NEVER** tap Final Payment / Pay Now / Submit Order / Confirm Transfer / Send Message / Delete / Uninstall / Grant Sensitive Permissions without stopping right before that final action and asking the user to confirm!

@@ -45,6 +45,7 @@ class PhoneControlServer(
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val mcpHandler by lazy { PhoneMcpHandler(context, this) }
     private val authTokenBytes: ByteArray = ByteArray(32).also { SecureRandom().nextBytes(it) }
     private val authTokenHex: String = authTokenBytes.joinToString("") { "%02x".format(it) }
     private val tokenBytesUtf8: ByteArray = authTokenHex.toByteArray(StandardCharsets.UTF_8)
@@ -107,6 +108,7 @@ class PhoneControlServer(
         workerPool?.shutdownNow()
         workerPool = null
         stopVirtualDisplay()
+        synchronized(suLock) { closeSuLocked() }
         runCatching { endpointFile().delete() }
     }
 
@@ -114,7 +116,7 @@ class PhoneControlServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 10_000
+            sock.soTimeout = 25_000
             val input = BufferedInputStream(sock.getInputStream())
             val out = sock.getOutputStream()
 
@@ -213,6 +215,11 @@ class PhoneControlServer(
         out: java.io.OutputStream
     ) {
         when {
+            path == "/mcp" -> {
+                mcpHandler.handle(method, body) { status, contentType, respBody, extraHeaders ->
+                    writeResponse(out, status, contentType, respBody, extraHeaders)
+                }
+            }
             method == "GET" && path == "/health" -> {
                 val vdId = synchronized(vdLock) { virtualDisplay?.display?.displayId ?: -1 }
                 val acc = AgyAccessibilityService.instance
@@ -535,7 +542,8 @@ class PhoneControlServer(
             method == "POST" && path == "/compress" -> {
                 val src = query["src"]?.trim().orEmpty()
                 val maxW = (query["maxW"]?.toIntOrNull() ?: 600).coerceIn(240, 1200)
-                val res = compressMainScreenshot(src, maxW)
+                val quality = (query["q"]?.toIntOrNull() ?: 78).coerceIn(45, 95)
+                val res = compressMainScreenshot(src, maxW, quality)
                 res.onSuccess { info ->
                     val json = JSONObject().apply {
                         put("ok", true)
@@ -855,7 +863,7 @@ class PhoneControlServer(
         val origH: Int
     )
 
-    private fun compressMainScreenshot(srcPath: String, maxW: Int): Result<CompressedInfo> = runCatching {
+    private fun compressMainScreenshot(srcPath: String, maxW: Int, quality: Int = 78): Result<CompressedInfo> = runCatching {
         val cacheRoot = context.cacheDir.canonicalPath + File.separator
         val srcFile = File(srcPath)
         val canonicalSrc = srcFile.canonicalPath
@@ -863,20 +871,30 @@ class PhoneControlServer(
             "invalid source path"
         }
 
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(canonicalSrc, bounds)
-        val origW = bounds.outWidth
-        val origH = bounds.outHeight
-        require(origW > 0 && origH > 0) { "unreadable screenshot image" }
+        val origW: Int
+        val origH: Int
+        val decoded: Bitmap
+        if (canonicalSrc.endsWith(".raw", ignoreCase = true)) {
+            val raw = decodeRawScreencap(srcFile)
+            origW = raw.first
+            origH = raw.second
+            decoded = raw.third
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(canonicalSrc, bounds)
+            origW = bounds.outWidth
+            origH = bounds.outHeight
+            require(origW > 0 && origH > 0) { "unreadable screenshot image" }
 
-        var sample = 1
-        while ((origW / (sample * 2)) >= maxW) {
-            sample *= 2
+            var sample = 1
+            while ((origW / (sample * 2)) >= maxW) {
+                sample *= 2
+            }
+            decoded = BitmapFactory.decodeFile(
+                canonicalSrc,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: error("decode screenshot failed")
         }
-        val decoded = BitmapFactory.decodeFile(
-            canonicalSrc,
-            BitmapFactory.Options().apply { inSampleSize = sample }
-        ) ?: error("decode screenshot failed")
 
         val targetW = min(maxW, origW)
         val targetH = ((origH.toDouble() / origW.toDouble()) * targetW).toInt().coerceAtLeast(1)
@@ -891,7 +909,7 @@ class PhoneControlServer(
         val outFile = File(context.cacheDir, "main_shot.jpg")
         try {
             FileOutputStream(outFile).use { fos ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, fos)
             }
             outFile.setReadable(true, false)
         } finally {
@@ -900,25 +918,293 @@ class PhoneControlServer(
         CompressedInfo(outFile, targetW, targetH, origW, origH)
     }
 
+    private fun decodeRawScreencap(srcFile: File): Triple<Int, Int, Bitmap> {
+        val totalLen = srcFile.length()
+        require(totalLen > 16L) { "raw screencap too small" }
+        java.io.FileInputStream(srcFile).use { fis ->
+            val hdr = ByteArray(16)
+            var hRead = 0
+            while (hRead < 16) {
+                val n = fis.read(hdr, hRead, 16 - hRead)
+                if (n <= 0) break
+                hRead += n
+            }
+            require(hRead >= 12) { "truncated raw header" }
+            val hb = java.nio.ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val w = hb.int
+            val h = hb.int
+            val fmt = hb.int
+            require(w in 1..8192 && h in 1..8192 && fmt == 1) {
+                "unsupported raw screencap format: ${w}x${h} fmt=$fmt"
+            }
+            val expectedPixels = w.toLong() * h.toLong() * 4L
+            val headerLen = when {
+                totalLen - 16L == expectedPixels -> 16L
+                totalLen - 12L == expectedPixels -> 12L
+                else -> error("unexpected raw screencap size: len=$totalLen expected=${expectedPixels + 16L}")
+            }
+            val buf = java.nio.ByteBuffer.allocateDirect(expectedPixels.toInt())
+            // If header is 12 bytes, the last 4 bytes already read into hdr belong to the pixel payload
+            if (headerLen == 12L) {
+                buf.put(hdr, 12, 4)
+            }
+            val ch = fis.channel
+            while (buf.hasRemaining()) {
+                val n = ch.read(buf)
+                if (n <= 0) break
+            }
+            require(!buf.hasRemaining()) { "truncated raw pixel payload" }
+            buf.flip()
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(buf)
+            return Triple(w, h, bmp)
+        }
+    }
+
+    internal fun getMainDisplaySizeForMcp(): Pair<Int, Int> = getMainDisplaySize()
+
+    internal fun checkOverlayWarnCloseMsg(): String? {
+        val ov = LiveTaskStateHolder.overlayVisibility.value
+        if (!ov.visible) return null
+        val prefs = AppPrefs(context)
+        return if (prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.WARN_CLOSE) {
+            "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再继续。"
+        } else null
+    }
+
+    internal fun rectOverlapsOverlay(x1: Int, y1: Int, x2: Int, y2: Int): Boolean {
+        val ov = LiveTaskStateHolder.overlayVisibility.value
+        if (!ov.visible || !ov.isTrueOverlay) return false
+        if (ov.right <= ov.left || ov.bottom <= ov.top) return true
+        val pad = 36
+        val minX = min(x1, x2)
+        val maxX = maxOf(x1, x2)
+        val minY = min(y1, y2)
+        val maxY = maxOf(y1, y2)
+        return !(maxX < ov.left - pad || minX > ov.right + pad || maxY < ov.top - pad || minY > ov.bottom + pad)
+    }
+
+    internal fun dumpTreeForMcp(includeAll: Boolean): String {
+        val acc = AgyAccessibilityService.instance
+            ?: error("ACCESSIBILITY_DISABLED: 请先在系统设置开启「Antigravity 手机操控助手」无障碍服务")
+        val tree = runCatching { acc.dumpTree(0, includeOverlay = includeAll) }.getOrDefault("")
+        return tree.ifEmpty { "(empty tree)" }
+    }
+
+    internal fun updateIslandForMcp(status: String, detail: String, progress: Int) {
+        onIslandUpdate(status, detail, progress)
+    }
+
+    internal fun execTapForMcp(isRoot: Boolean, x: Float, y: Float) {
+        if (isRoot) {
+            val (rc, out) = runSuCmd("/system/bin/input tap ${x.toInt()} ${y.toInt()}")
+            if (rc != 0) error("input tap failed: $out")
+        } else {
+            val acc = AgyAccessibilityService.instance ?: error("Accessibility disabled")
+            if (!acc.tap(x, y)) error("tap gesture failed")
+        }
+    }
+
+    internal fun execSwipeForMcp(isRoot: Boolean, x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+        if (isRoot) {
+            val (rc, out) = runSuCmd("/system/bin/input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $ms")
+            if (rc != 0) error("input swipe failed: $out")
+        } else {
+            val acc = AgyAccessibilityService.instance ?: error("Accessibility disabled")
+            if (!acc.swipe(x1, y1, x2, y2, ms)) error("swipe gesture failed")
+        }
+    }
+
+    internal fun execKeyForMcp(isRoot: Boolean, keyName: String) {
+        if (isRoot && keyName != "wakeup") {
+            val code = when (keyName) {
+                "back" -> 4
+                "home" -> 3
+                "enter" -> 66
+                "recents" -> 187
+                "del" -> 67
+                else -> error("Unknown key: $keyName")
+            }
+            val (rc, out) = runSuCmd("/system/bin/input keyevent $code")
+            if (rc != 0) error("input keyevent failed: $out")
+        } else {
+            val acc = AgyAccessibilityService.instance ?: error("Accessibility disabled")
+            val (okKey, detailKey) = acc.performKey(keyName)
+            if (!okKey) error("key failed: $keyName ($detailKey)")
+        }
+    }
+
+    internal fun execTypeForMcp(isRoot: Boolean, text: String) {
+        val acc = AgyAccessibilityService.instance
+        if (acc != null && acc.inputText(displayId = 0, text = text)) {
+            return
+        }
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("agy", text))
+            }
+            latch.countDown()
+        }
+        latch.await(1500L, TimeUnit.MILLISECONDS)
+        if (isRoot) {
+            Thread.sleep(100L)
+            runSuCmd("/system/bin/input keyevent 279")
+        }
+    }
+
+    internal fun execOpenForMcp(target: String): Pair<Boolean, String> {
+        val apps = queryApps(target)
+        val lines = apps.lineSequence().filter { it.isNotBlank() }.toList()
+        val exact = lines.firstOrNull { it.substringBefore('\t') == target }
+            ?: lines.firstOrNull { it.split('\t').getOrNull(1) == target }
+            ?: lines.firstOrNull()
+        val comp = when {
+            target.contains('/') -> target
+            exact != null -> exact.split('\t').getOrNull(2).orEmpty()
+            else -> ""
+        }
+        val (ok, info, _) = launchTargetApp(target, comp)
+        return ok to info
+    }
+
+    internal fun captureMainJpegBytesForMcp(maxW: Int, appOnly: Boolean): Result<Pair<ByteArray, String>> = runCatching {
+        val prefs = AppPrefs(context)
+        val isRoot = prefs.executionMode == ExecutionMode.ROOT
+        val acc = AgyAccessibilityService.instance
+        val usePt = !appOnly && acc != null &&
+            LiveTaskStateHolder.overlayVisibility.value.let { it.visible && it.isTrueOverlay } &&
+            prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH
+
+        if (isRoot && appOnly) {
+            val outFile = File(context.cacheDir, "mcp_app_shot.jpg")
+            val apkPath = context.applicationInfo.sourceDir
+            val (rc, out) = runSuCmd("CLASSPATH='$apkPath' /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 '${outFile.absolutePath}' $maxW")
+            require(rc == 0 && outFile.isFile && outFile.length() > 0L) { "app layer shot failed: $out" }
+            val bytes = outFile.readBytes()
+            outFile.delete()
+            return@runCatching bytes to (out.lineSequence().firstOrNull().orEmpty().ifBlank { "OK appOnly=true" })
+        }
+
+        val ptOn = if (usePt) acc!!.setOverlayPassthrough(true, true) else false
+        try {
+            if (!isRoot) {
+                val service = acc ?: error("Accessibility disabled")
+                val info = service.takeScreenshotJpeg(File(context.cacheDir, "main_shot.jpg"), maxW).getOrThrow()
+                return@runCatching info.outFile.readBytes() to
+                    "size=${info.origW}x${info.origH} image=${info.imgW}x${info.imgH} (use tap-norm 0..1000 or display pixels)"
+            }
+            val rawFile = File(context.cacheDir, "mcp_raw_shot.raw")
+            val (rc, err) = runSuCmd("/system/bin/screencap '${rawFile.absolutePath}' && chmod 644 '${rawFile.absolutePath}'")
+            if (rc == 0 && rawFile.isFile && rawFile.length() > 16L) {
+                val info = compressMainScreenshot(rawFile.absolutePath, maxW, quality = 70).getOrThrow()
+                rawFile.delete()
+                val rawBytes = info.outFile.readBytes()
+                val finalBytes = if (rawBytes.size > 650_000) {
+                    // Re-encode at lower quality if unusually busy screen approaches MCP 1 MiB cap
+                    compressMainScreenshot(info.outFile.absolutePath, maxW.coerceAtMost(540), quality = 52)
+                        .getOrNull()?.outFile?.readBytes() ?: rawBytes
+                } else rawBytes
+                return@runCatching finalBytes to
+                    "size=${info.origW}x${info.origH} image=${info.imgW}x${info.imgH} (use tap-norm 0..1000 or display pixels)"
+            }
+            rawFile.delete()
+            val pngFile = File(context.cacheDir, "mcp_raw_shot.png")
+            val (rc2, err2) = runSuCmd("/system/bin/screencap -p '${pngFile.absolutePath}' && chmod 644 '${pngFile.absolutePath}'")
+            require(rc2 == 0 && pngFile.isFile) { "screencap failed: $err $err2" }
+            val info = compressMainScreenshot(pngFile.absolutePath, maxW, quality = 70).getOrThrow()
+            pngFile.delete()
+            info.outFile.readBytes() to
+                "size=${info.origW}x${info.origH} image=${info.imgW}x${info.imgH} (use tap-norm 0..1000 or display pixels)"
+        } finally {
+            if (ptOn && acc != null) acc.setOverlayPassthrough(false, false)
+        }
+    }
+
+    private val suLock = Any()
+    private var suProc: Process? = null
+    private var suWriter: java.io.BufferedWriter? = null
+    private var suReader: java.io.BufferedReader? = null
+    private var suSeq = 0L
+
+    private fun closeSuLocked() {
+        runCatching { suWriter?.close() }
+        runCatching { suReader?.close() }
+        runCatching { suProc?.destroyForcibly() }
+        suWriter = null
+        suReader = null
+        suProc = null
+    }
+
+    private fun runSuCmd(cmd: String): Pair<Int, String> = synchronized(suLock) {
+        val proc = suProc
+        if (proc == null || !proc.isAlive) {
+            closeSuLocked()
+            val p = runCatching {
+                ProcessBuilder("/system/bin/su").redirectErrorStream(true).start()
+            }.getOrElse { return@synchronized -1 to (it.message ?: "su launch failed") }
+            suProc = p
+            suWriter = java.io.BufferedWriter(java.io.OutputStreamWriter(p.outputStream, StandardCharsets.UTF_8))
+            suReader = java.io.BufferedReader(java.io.InputStreamReader(p.inputStream, StandardCharsets.UTF_8))
+        }
+        val w = suWriter ?: return@synchronized -1 to "su stdin closed"
+        val r = suReader ?: return@synchronized -1 to "su stdout closed"
+        val marker = "__AGY_DONE_${++suSeq}__:"
+        return@synchronized try {
+            w.write(cmd)
+            w.write("\nprintf '\\n%s%d\\n' '")
+            w.write(marker)
+            w.write("' \$?\n")
+            w.flush()
+            val out = StringBuilder()
+            var rc = 0
+            while (true) {
+                val line = r.readLine() ?: run {
+                    closeSuLocked()
+                    return@synchronized -1 to out.toString().trim()
+                }
+                val idx = line.indexOf(marker)
+                if (idx >= 0) {
+                    if (idx > 0) out.append(line.substring(0, idx))
+                    rc = line.substring(idx + marker.length).trim().toIntOrNull() ?: 0
+                    break
+                }
+                if (out.isNotEmpty()) out.append('\n')
+                out.append(line)
+            }
+            rc to out.toString().trim()
+        } catch (e: Exception) {
+            closeSuLocked()
+            -1 to (e.message ?: "su io error")
+        }
+    }
+
     private fun writeResponse(
         out: java.io.OutputStream,
         status: Int,
         contentType: String,
-        body: String
+        body: String,
+        extraHeaders: Map<String, String> = emptyMap()
     ) {
         val reason = when (status) {
             200 -> "OK"
+            202 -> "Accepted"
             400 -> "Bad Request"
             403 -> "Forbidden"
             404 -> "Not Found"
+            405 -> "Method Not Allowed"
             412 -> "Precondition Failed"
             423 -> "Locked"
             else -> "Error"
         }
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
-        val headers = "HTTP/1.1 $status $reason\r\nContent-Type: $contentType\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val extra = buildString {
+            extraHeaders.forEach { (k, v) -> append("$k: $v\r\n") }
+        }
+        val headers = "HTTP/1.1 $status $reason\r\nContent-Type: $contentType\r\n${extra}Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(headers.toByteArray(StandardCharsets.US_ASCII))
-        out.write(bytes)
+        if (bytes.isNotEmpty()) out.write(bytes)
         out.flush()
     }
 

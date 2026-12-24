@@ -14,6 +14,8 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.ConcurrentHashMap
@@ -53,6 +55,13 @@ class AcpClient(private val context: Context) {
     @Volatile
     var accountTierName: String = ""
         private set
+    @Volatile
+    var supportsEmbeddedContext: Boolean = false
+        private set
+    @Volatile
+    var learnedInlineLimitMb: Int = 0
+    var onInlineMediaLimitLearned: ((limitMb: Int, rawLimitBytes: Long, rawError: String) -> Unit)? = null
+    var onInlineMediaNotice: ((String) -> Unit)? = null
     var authMethods: List<Pair<String, String>> = emptyList()
         private set
 
@@ -276,6 +285,9 @@ class AcpClient(private val context: Context) {
             val res = request("initialize", initParams, timeoutMs = 15_000)
             val result = res.optJSONObject("result") ?: JSONObject()
             agentVersion = result.optJSONObject("agentInfo")?.optString("version") ?: ""
+            supportsEmbeddedContext = result.optJSONObject("agentCapabilities")
+                ?.optJSONObject("promptCapabilities")
+                ?.optBoolean("embeddedContext", false) == true
             val methods = mutableListOf<Pair<String, String>>()
             val authArr = result.optJSONArray("authMethods")
             if (authArr != null) {
@@ -307,6 +319,7 @@ class AcpClient(private val context: Context) {
         val proc = process
         process = null
         accountTierName = ""
+        supportsEmbeddedContext = false
         stdoutJob?.cancel()
         stderrJob?.cancel()
         runCatching { writer?.close() }
@@ -856,13 +869,35 @@ class AcpClient(private val context: Context) {
         }
     }
 
+    private fun buildPhoneMcpServersJson(): JSONArray {
+        val arr = JSONArray()
+        runCatching {
+            val epFile = File(context.cacheDir, "phone_ctl_endpoint.json")
+            if (!epFile.isFile) return arr
+            val ep = JSONObject(epFile.readText(Charsets.UTF_8))
+            val port = ep.optInt("port", 0)
+            val token = ep.optString("token", "")
+            if (port <= 0 || token.isBlank()) return arr
+            arr.put(JSONObject().apply {
+                put("type", "http")
+                put("name", "phone")
+                put("url", "http://127.0.0.1:$port/mcp")
+                put("headers", JSONArray().put(JSONObject().apply {
+                    put("name", "X-Agy-Token")
+                    put("value", token)
+                }))
+            })
+        }
+        return arr
+    }
+
     suspend fun newSession(
         cwd: String,
         additionalDirs: List<String> = emptyList()
     ): Result<Pair<String, List<ConfigOption>>> = runCatching {
         val params = JSONObject().apply {
             put("cwd", cwd)
-            put("mcpServers", JSONArray())
+            put("mcpServers", buildPhoneMcpServersJson())
             val dirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() }
             if (dirs.isNotEmpty()) put("additionalDirectories", JSONArray(dirs))
         }
@@ -888,7 +923,7 @@ class AcpClient(private val context: Context) {
         val params = JSONObject().apply {
             put("sessionId", sessionId)
             put("cwd", cwd)
-            put("mcpServers", JSONArray())
+            put("mcpServers", buildPhoneMcpServersJson())
             val dirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() }
             if (dirs.isNotEmpty()) put("additionalDirectories", JSONArray(dirs))
         }
@@ -937,6 +972,165 @@ class AcpClient(private val context: Context) {
         return 0L
     }
 
+    fun effectiveMaxInlineRawBytes(): Long {
+        val learnedMb = learnedInlineLimitMb
+        return if (learnedMb > 0) {
+            (learnedMb.toLong() * 3L / 4L).coerceAtLeast(4L) * 1024L * 1024L
+        } else {
+            DEFAULT_MAX_INLINE_VIDEO_BYTES
+        }
+    }
+
+    private sealed interface PromptBlock {
+        data class JsonBlock(val json: String) : PromptBlock
+        class VideoBlobBlock(
+            val uri: String,
+            val mimeType: String,
+            val file: File
+        ) : PromptBlock
+    }
+
+    private fun streamBase64(input: InputStream, out: BufferedWriter) {
+        val chunk = ByteArray(49_152) // 48 KiB (exact multiple of 3 -> zero mid-stream '=' padding)
+        while (true) {
+            var filled = 0
+            while (filled < chunk.size) {
+                val n = input.read(chunk, filled, chunk.size - filled)
+                if (n < 0) break
+                filled += n
+            }
+            if (filled <= 0) break
+            out.write(Base64.encodeToString(chunk, 0, filled, Base64.NO_WRAP))
+            if (filled < chunk.size) break
+        }
+    }
+
+    private fun buildPromptBlockSpecs(
+        text: String,
+        images: List<AttachedImage>,
+        files: List<AttachedFile>,
+        audios: List<AttachedAudio>,
+        allowInlineBlob: Boolean
+    ): Pair<List<PromptBlock>, Boolean> {
+        val specs = mutableListOf<PromptBlock>()
+        if (text.isNotBlank()) {
+            specs += PromptBlock.JsonBlock(JSONObject().apply {
+                put("type", "text")
+                put("text", text)
+            }.toString())
+        }
+        val maxRawBytes = effectiveMaxInlineRawBytes()
+        var inlineMediaBytes = images.sumOf { (it.base64.length.toLong() * 3L) / 4L } +
+            audios.sumOf { (it.base64.length.toLong() * 3L) / 4L }
+        var sentInlineVideo = false
+        files.forEach { f ->
+            val canInline = allowInlineBlob &&
+                supportsEmbeddedContext &&
+                f.inlineBlob &&
+                f.isVideo &&
+                f.localPath.isNotBlank()
+            if (canInline) {
+                val localFile = File(f.localPath)
+                val fileLen = if (localFile.isFile && localFile.canRead()) localFile.length() else -1L
+                if (fileLen in 1L..maxRawBytes && inlineMediaBytes + fileLen <= maxRawBytes) {
+                    specs += PromptBlock.VideoBlobBlock(
+                        uri = f.uri,
+                        mimeType = f.mimeType,
+                        file = localFile
+                    )
+                    specs += PromptBlock.JsonBlock(JSONObject().apply {
+                        put("type", "text")
+                        put("text", "[视频附件：${f.name}（本地路径：${f.localPath}）]")
+                    }.toString())
+                    inlineMediaBytes += fileLen
+                    sentInlineVideo = true
+                    return@forEach
+                }
+            }
+            specs += PromptBlock.JsonBlock(JSONObject().apply {
+                put("type", "resource")
+                put("resource", JSONObject().apply {
+                    put("uri", f.uri)
+                    put("mimeType", f.mimeType)
+                    put("text", f.text)
+                })
+            }.toString())
+        }
+        images.forEach { img ->
+            specs += PromptBlock.JsonBlock(JSONObject().apply {
+                put("type", "image")
+                put("data", img.base64)
+                put("mimeType", img.mimeType)
+            }.toString())
+        }
+        audios.forEach { aud ->
+            specs += PromptBlock.JsonBlock(JSONObject().apply {
+                put("type", "audio")
+                put("data", aud.base64)
+                put("mimeType", aud.mimeType)
+            }.toString())
+        }
+        return specs to sentInlineVideo
+    }
+
+    private suspend fun requestPromptStreaming(
+        sessionId: String,
+        specs: List<PromptBlock>,
+        timeoutMs: Long = 1_800_000L
+    ): JSONObject {
+        val openedStreams = IdentityHashMapOrMap(specs)
+        val id = nextId.getAndIncrement()
+        val deferred = CompletableDeferred<JSONObject>()
+        try {
+            pending[id] = deferred
+            withContext(Dispatchers.IO) {
+                synchronized(this@AcpClient) {
+                    val w = writer ?: throw IllegalStateException("ACP stream not connected")
+                    w.write("""{"jsonrpc":"2.0","id":$id,"method":"session/prompt","params":{"sessionId":${JSONObject.quote(sessionId)},"prompt":[""")
+                    specs.forEachIndexed { idx, block ->
+                        if (idx > 0) w.write(",")
+                        when (block) {
+                            is PromptBlock.JsonBlock -> w.write(block.json)
+                            is PromptBlock.VideoBlobBlock -> {
+                                w.write("{\"type\":\"resource\",\"resource\":{\"uri\":")
+                                w.write(JSONObject.quote(block.uri))
+                                w.write(",\"mimeType\":")
+                                w.write(JSONObject.quote(block.mimeType))
+                                w.write(",\"blob\":\"")
+                                streamBase64(openedStreams.getValue(block), w)
+                                w.write("\"}}")
+                            }
+                        }
+                    }
+                    w.write("]}}")
+                    w.newLine()
+                    w.flush()
+                }
+            }
+            return withTimeout(timeoutMs) { deferred.await() }
+        } catch (e: Exception) {
+            pending.remove(id)
+            throw e
+        } finally {
+            openedStreams.values.forEach { runCatching { it.close() } }
+        }
+    }
+
+    private fun IdentityHashMapOrMap(specs: List<PromptBlock>): java.util.IdentityHashMap<PromptBlock.VideoBlobBlock, FileInputStream> {
+        val map = java.util.IdentityHashMap<PromptBlock.VideoBlobBlock, FileInputStream>()
+        try {
+            specs.forEach { block ->
+                if (block is PromptBlock.VideoBlobBlock) {
+                    map[block] = FileInputStream(block.file)
+                }
+            }
+            return map
+        } catch (e: Exception) {
+            map.values.forEach { runCatching { it.close() } }
+            throw e
+        }
+    }
+
     suspend fun sendPrompt(
         sessionId: String,
         text: String,
@@ -944,44 +1138,47 @@ class AcpClient(private val context: Context) {
         files: List<AttachedFile> = emptyList(),
         audios: List<AttachedAudio> = emptyList()
     ): Result<PromptResult> = runCatching {
-        val blocks = JSONArray()
-        if (text.isNotBlank()) {
-            blocks.put(JSONObject().apply {
-                put("type", "text")
-                put("text", text)
-            })
+        val res = withContext(Dispatchers.IO) {
+            val (specs, sentInlineVideo) = buildPromptBlockSpecs(
+                text = text,
+                images = images,
+                files = files,
+                audios = audios,
+                allowInlineBlob = true
+            )
+            // Prompt turns can take minutes if the agent runs tools
+            try {
+                val r = requestPromptStreaming(sessionId = sessionId, specs = specs, timeoutMs = 1_800_000L)
+                checkError(r)
+                r
+            } catch (e: AcpRpcException) {
+                if (sentInlineVideo && e.code == -32602) {
+                    val errMsg = e.message.orEmpty()
+                    appendLog("[video] Inline video resource rejected (-32602: $errMsg); falling back to local path")
+                    val limitMatch = INLINE_LIMIT_MB_REGEX.find(errMsg)
+                    if (limitMatch != null) {
+                        val mb = limitMatch.groupValues[1].toIntOrNull() ?: 0
+                        if (mb > 0) {
+                            learnedInlineLimitMb = mb
+                            onInlineMediaLimitLearned?.invoke(mb, effectiveMaxInlineRawBytes(), errMsg)
+                        }
+                    }
+                    onInlineMediaNotice?.invoke("内联视频超出直传限制，已自动切换为本地路径由工具分析")
+                    val (fallbackSpecs, _) = buildPromptBlockSpecs(
+                        text = text,
+                        images = images,
+                        files = files,
+                        audios = audios,
+                        allowInlineBlob = false
+                    )
+                    val r2 = requestPromptStreaming(sessionId = sessionId, specs = fallbackSpecs, timeoutMs = 1_800_000L)
+                    checkError(r2)
+                    r2
+                } else {
+                    throw e
+                }
+            }
         }
-        files.forEach { f ->
-            blocks.put(JSONObject().apply {
-                put("type", "resource")
-                put("resource", JSONObject().apply {
-                    put("uri", f.uri)
-                    put("mimeType", f.mimeType)
-                    put("text", f.text)
-                })
-            })
-        }
-        images.forEach { img ->
-            blocks.put(JSONObject().apply {
-                put("type", "image")
-                put("data", img.base64)
-                put("mimeType", img.mimeType)
-            })
-        }
-        audios.forEach { aud ->
-            blocks.put(JSONObject().apply {
-                put("type", "audio")
-                put("data", aud.base64)
-                put("mimeType", aud.mimeType)
-            })
-        }
-        val params = JSONObject().apply {
-            put("sessionId", sessionId)
-            put("prompt", blocks)
-        }
-        // Prompt turns can take minutes if the agent runs tools
-        val res = request("session/prompt", params, timeoutMs = 1_800_000L)
-        checkError(res)
         val resultObj = res.optJSONObject("result")
         val usageObj = resultObj?.optJSONObject("usage")
         val stopReason = resultObj?.optString("stopReason")?.takeIf { it.isNotBlank() } ?: "end_turn"
@@ -1136,6 +1333,12 @@ class AcpClient(private val context: Context) {
             val msg = err.optString("message", "Unknown ACP error")
             throw AcpRpcException(code, msg)
         }
+    }
+
+    companion object {
+        // agy acp v1.6.4 rejects inline resources over 20 MB; 15 MiB raw stays safely within 20 MiB even with base64 overhead
+        const val DEFAULT_MAX_INLINE_VIDEO_BYTES = 15L * 1024L * 1024L
+        private val INLINE_LIMIT_MB_REGEX = Regex("""exceeds\s+(\d+)\s*MB""", RegexOption.IGNORE_CASE)
     }
 }
 

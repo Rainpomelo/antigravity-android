@@ -191,7 +191,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                         setKeyboardFocus(false)
                         return true
                     }
-                    return super.onTouchEvent(event)
+                    // Swallow non-outside touches inside the overlay window bounds so they never leak to the app underneath
+                    return if (event != null && event.action != MotionEvent.ACTION_OUTSIDE) true else super.onTouchEvent(event)
                 }
             }.apply {
                 clipChildren = false
@@ -600,6 +601,20 @@ private fun FloatingOverlayCardRoot(
     var collapsed by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = snap.messages.size)
+    var followBottom by remember { mutableStateOf(true) }
+    var lastUserMsgId by remember {
+        mutableStateOf(snap.messages.lastOrNull { it is ChatMessage.UserMessage }?.id)
+    }
+
+    // Track user-driven scroll: pause auto-follow immediately when scrolling up, resume when back at the bottom
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (scrolling, canScrollFwd) ->
+                if (scrolling) {
+                    followBottom = !canScrollFwd
+                }
+            }
+    }
 
     LaunchedEffect(keyboardFocused) {
         if (keyboardFocused) {
@@ -616,19 +631,26 @@ private fun FloatingOverlayCardRoot(
         if (clean.isEmpty() && snap.attachedImages.isEmpty() && snap.attachedFiles.isEmpty()) return
         draftText = ""
         showAttachMenu = false
+        followBottom = true
         onSendText(clean)
         voiceStatusTip = if (snap.isRunning) "已插入引导" else "已发送"
         onKeyboardFocusChange(false)
     }
 
     val lastMsg = snap.messages.lastOrNull()
+    val curLastUserMsgId = snap.messages.lastOrNull { it is ChatMessage.UserMessage }?.id
     val lastKey = when (lastMsg) {
         is ChatMessage.AssistantMessage -> "${lastMsg.id}:${lastMsg.blocks.size}:${lastMsg.blocks.lastOrNull().hashCode()}"
         is ChatMessage.UserMessage -> "${lastMsg.id}:${lastMsg.text.length}:${lastMsg.audioPreviews.size}"
         null -> "empty"
     }
-    LaunchedEffect(snap.messages.size, lastKey, collapsed) {
-        if (!collapsed && snap.messages.isNotEmpty()) {
+    LaunchedEffect(snap.messages.size, lastKey, collapsed, curLastUserMsgId) {
+        val userSentNew = curLastUserMsgId != null && curLastUserMsgId != lastUserMsgId
+        lastUserMsgId = curLastUserMsgId
+        if (userSentNew) {
+            followBottom = true
+        }
+        if (!collapsed && snap.messages.isNotEmpty() && followBottom && !listState.isScrollInProgress) {
             listState.scrollToItem(snap.messages.size)
         }
     }
@@ -845,6 +867,9 @@ private fun FloatingOverlayCardRoot(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 84.dp, max = 260.dp)
+                                .pointerInput(Unit) {
+                                    // Keep touch sequence attached inside the card body even on sparse gaps
+                                }
                         ) {
                             items(snap.messages, key = { it.id }) { msg ->
                                 when (msg) {

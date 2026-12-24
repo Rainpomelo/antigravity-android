@@ -25,6 +25,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -230,7 +232,27 @@ fun MainScreen(vm: MainViewModel) {
     }
 
     CompositionLocalProvider(LocalMediaPreviewState provides mediaPreviewController) {
-    Box(modifier = Modifier.fillMaxSize()) {
+    val curBanner = state.bannerMessage
+    val canDismissBanner = state.connectionState == ConnectionState.READY && state.authUrl == null && curBanner != null
+    val isProgressBanner = curBanner != null && curBanner.contains("正在")
+    LaunchedEffect(curBanner, state.connectionState, state.authUrl) {
+        if (canDismissBanner && !isProgressBanner) {
+            kotlinx.coroutines.delay(6_000L)
+            vm.dismissBanner()
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(canDismissBanner, isProgressBanner) {
+                if (canDismissBanner && !isProgressBanner) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        vm.dismissBanner()
+                    }
+                }
+            }
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -249,16 +271,34 @@ fun MainScreen(vm: MainViewModel) {
             is ChatMessage.AssistantMessage -> it.id + it.blocks.sumOf { b -> b.toString().length }
         }
     }
+    val curLastUserMsgId = state.messages.lastOrNull { it is ChatMessage.UserMessage }?.id
+    var followBottom by remember(state.currentSessionId, state.sessionLoadedVersion) { mutableStateOf(true) }
+    var lastSeenUserMsgId by remember(state.currentSessionId, state.sessionLoadedVersion) { mutableStateOf(curLastUserMsgId) }
     var settledLoadedKey by remember { mutableStateOf<Pair<String?, Int>?>(null) }
-    LaunchedEffect(state.currentSessionId, state.sessionLoadedVersion, state.messages.size, lastMsgKey) {
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (scrolling, canScrollFwd) ->
+                if (scrolling) {
+                    followBottom = !canScrollFwd
+                }
+            }
+    }
+
+    LaunchedEffect(state.currentSessionId, state.sessionLoadedVersion, state.messages.size, lastMsgKey, curLastUserMsgId) {
         if (state.isLoadingSession || state.messages.isEmpty()) return@LaunchedEffect
         val loadedKey = state.currentSessionId to state.sessionLoadedVersion
         if (settledLoadedKey != loadedKey) {
             settledLoadedKey = loadedKey
+            lastSeenUserMsgId = curLastUserMsgId
+            followBottom = true
             listState.scrollToItem(state.messages.size)
         } else {
-            val visibleLast = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            if ((state.isStreaming || visibleLast >= state.messages.size - 2) && !listState.isScrollInProgress) {
+            if (curLastUserMsgId != null && curLastUserMsgId != lastSeenUserMsgId) {
+                lastSeenUserMsgId = curLastUserMsgId
+                followBottom = true
+            }
+            if (followBottom && !listState.isScrollInProgress) {
                 listState.scrollToItem(state.messages.size)
             }
         }
@@ -1723,6 +1763,9 @@ fun MainScreen(vm: MainViewModel) {
                             .padding(horizontal = 14.dp, vertical = 4.dp)
                             .clip(RoundedCornerShape(20.dp))
                             .background(if (isAlert) c.redBg else c.surfaceElevated)
+                            .then(
+                                if (canDismissBanner) Modifier.clickable { vm.dismissBanner() } else Modifier
+                            )
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {

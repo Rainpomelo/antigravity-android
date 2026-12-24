@@ -127,7 +127,11 @@ class AgyAccessibilityService : AccessibilityService() {
 
         val lines = mutableListOf<String>()
         val capturedNodes = mutableListOf<AccessibilityNodeInfo>()
+        val seenEmpty = HashSet<String>()
         val rect = Rect()
+        val dm = resources.displayMetrics
+        val maxScreenW = dm.widthPixels.coerceAtLeast(1)
+        val maxScreenH = dm.heightPixels.coerceAtLeast(1)
 
         fun visit(node: AccessibilityNodeInfo?) {
             if (node == null || lines.size >= MAX_TREE_NODES) return
@@ -139,7 +143,7 @@ class AgyAccessibilityService : AccessibilityService() {
                 text.isNotEmpty() && desc.isNotEmpty() && text != desc -> "$text ($desc)"
                 text.isNotEmpty() -> text
                 else -> desc
-            }.replace('\n', ' ').replace('\r', ' ').take(60)
+            }.replace('\n', ' ').replace('\r', ' ').take(100)
 
             val clickable = node.isClickable
             val editable = node.isEditable
@@ -148,7 +152,10 @@ class AgyAccessibilityService : AccessibilityService() {
 
             if (label.isNotEmpty() || clickable || editable || scrollable) {
                 node.getBoundsInScreen(rect)
-                if (rect.width() > 0 && rect.height() > 0) {
+                if (rect.width() > 0 && rect.height() > 0 &&
+                    rect.right > 0 && rect.bottom > 0 &&
+                    rect.left < maxScreenW && rect.top < maxScreenH
+                ) {
                     val cx = rect.centerX()
                     val cy = rect.centerY()
                     val flags = buildList {
@@ -158,21 +165,26 @@ class AgyAccessibilityService : AccessibilityService() {
                         if (checkable) add(if (node.isChecked) "checked" else "check")
                     }.joinToString(",")
                     val shortId = node.viewIdResourceName?.substringAfterLast('/')?.take(32).orEmpty()
-                    val idx = lines.size
-                    val line = buildString {
-                        append('[').append(idx).append("] (").append(cx).append(',').append(cy).append(')')
-                        if (label.isNotEmpty()) {
-                            append(" \"").append(label.replace("\"", "'")).append('"')
+                    // Deduplicate empty nested clickable wrappers sharing the same center and flags
+                    val isEmptyDup = label.isEmpty() && shortId.isEmpty() && !editable && !scrollable &&
+                        !seenEmpty.add("$cx,$cy,$flags")
+                    if (!isEmptyDup) {
+                        val idx = lines.size
+                        val line = buildString {
+                            append('[').append(idx).append("] (").append(cx).append(',').append(cy).append(')')
+                            if (label.isNotEmpty()) {
+                                append(" \"").append(label.replace("\"", "'")).append('"')
+                            }
+                            if (flags.isNotEmpty()) {
+                                append(" [").append(flags).append(']')
+                            }
+                            if (shortId.isNotEmpty()) {
+                                append(" id=").append(shortId)
+                            }
                         }
-                        if (flags.isNotEmpty()) {
-                            append(" [").append(flags).append(']')
-                        }
-                        if (shortId.isNotEmpty()) {
-                            append(" id=").append(shortId)
-                        }
+                        lines.add(line)
+                        capturedNodes.add(node)
                     }
-                    lines.add(line)
-                    capturedNodes.add(node)
                 }
             }
 
@@ -249,6 +261,15 @@ class AgyAccessibilityService : AccessibilityService() {
             if (found != null) return found
         }
         return null
+    }
+
+    fun getNodeCenter(index: Int): Pair<Int, Int>? {
+        val node = lastTreeNodes.getOrNull(index) ?: return null
+        runCatching { node.refresh() }
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.width() <= 0 || r.height() <= 0) return null
+        return r.centerX() to r.centerY()
     }
 
     fun clickNode(index: Int): Pair<Boolean, String> {
@@ -495,7 +516,7 @@ class AgyAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_TREE_NODES = 120
+        private const val MAX_TREE_NODES = 220
 
         private val _connectedFlow = MutableStateFlow(false)
         val connectedFlow: StateFlow<Boolean> = _connectedFlow.asStateFlow()

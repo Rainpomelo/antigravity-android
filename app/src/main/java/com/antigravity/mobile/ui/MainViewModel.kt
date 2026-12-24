@@ -258,6 +258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 configOptions = bg.configOptions.ifEmpty { st.configOptions },
                 isLoadingSession = false,
                 isStreaming = true,
+                bannerMessage = null,
                 contextUsedTokens = bg.contextUsedTokens,
                 contextMaxTokens = bg.contextMaxTokens,
                 usageStats = bg.usageStats,
@@ -578,6 +579,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        client.learnedInlineLimitMb = prefs.learnedInlineMediaLimitMb
+        client.onInlineMediaLimitLearned = { limitMb, _, _ ->
+            prefs.learnedInlineMediaLimitMb = limitMb
+        }
+        client.onInlineMediaNotice = { notice ->
+            _uiState.update { it.copy(bannerMessage = notice) }
+        }
         AgyEngineService.onUserStopRequested = {
             viewModelScope.launch { stopEngine() }
         }
@@ -627,14 +635,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (visible) {
                         if (hasActiveSession && !lastNotifiedOverlayVisible) {
                             val policy = st.overlayConflictMode
-                            val note = if (policy == OverlayConflictMode.PASSTHROUGH) {
-                                "[系统状态] 悬浮窗已打开，当前已启用穿透避让，无需关闭浮窗；查看底层画面优先用 phone-ctl shot --app（普通 shot / tap / swipe 也会自动穿透避让）。"
-                            } else {
-                                "[系统状态] 悬浮窗已被打开，控制和查看会被遮挡，请立即提示用户关闭悬浮窗后再继续操作。"
-                            }
                             lastNotifiedOverlayVisible = true
                             lastNotifiedOverlayPolicy = policy
-                            sendSteeringMessage(note)
+                            if (policy == OverlayConflictMode.WARN_CLOSE) {
+                                sendSteeringMessage("[系统状态] 悬浮窗已被打开，控制和查看会被遮挡，请立即提示用户关闭悬浮窗后再继续操作。")
+                            }
+                            // Root PASSTHROUGH handles overlay transparently at the tool layer; never inject chat prompts or waste an extra turn
                         }
                     } else {
                         if (lastNotifiedOverlayVisible) {
@@ -1245,6 +1251,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return currentOpts
     }
 
+    fun dismissBanner() {
+        _uiState.update { if (it.bannerMessage != null) it.copy(bannerMessage = null) else it }
+    }
+
     fun newConversation() {
         openSessionJob?.cancel()
         val gen = ++replayGeneration
@@ -1270,7 +1280,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     contextUsedTokens = 0L,
                     contextMaxTokens = 0L,
                     usageStats = TurnUsageStats(),
-                    pendingElicitation = null
+                    pendingElicitation = null,
+                    bannerMessage = null
                 )
             }
             val res = client.newSession(_uiState.value.workspaceCwd, _uiState.value.additionalDirs)
@@ -1356,19 +1367,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.removeSessionConfig(sessionId)
         prefs.removeSessionUsageStats(sessionId)
 
+        val wasCurrent = _uiState.value.currentSessionId == sessionId
         rawSessions = rawSessions.filterNot { it.sessionId == sessionId }
         backgroundSessions.remove(sessionId)
         sessionTurnTokens.remove(sessionId)
         inFlightPrompts.remove(sessionId)
-        val wasCurrent = _uiState.value.currentSessionId == sessionId
-        _uiState.update { it.copy(sessions = applySessionMetadata(rawSessions)) }
-
-        viewModelScope.launch {
-            runCatching { client.closeSession(sessionId) }
-            client.deleteSessionFiles(_uiState.value.mode, sessionId)
-            if (wasCurrent) {
+        if (wasCurrent) {
+            openSessionJob?.cancel()
+            ++replayGeneration
+            replayingHistory = false
+            replayBuffer.clear()
+            activeAssistantId = null
+            pendingSteeringQueue.clear()
+            _uiState.update {
+                it.copy(
+                    sessions = applySessionMetadata(rawSessions),
+                    currentSessionId = null,
+                    currentSessionTitle = "新对话",
+                    messages = emptyList(),
+                    attachedImages = emptyList(),
+                    attachedFiles = emptyList(),
+                    isLoadingSession = false,
+                    isStreaming = false,
+                    contextUsedTokens = 0L,
+                    contextMaxTokens = 0L,
+                    usageStats = TurnUsageStats(),
+                    pendingElicitation = null,
+                    bannerMessage = null,
+                    statusText = "${it.mode.label} · 就绪"
+                )
+            }
+            if (_uiState.value.connectionState == ConnectionState.READY) {
                 newConversation()
             }
+        } else {
+            _uiState.update { it.copy(sessions = applySessionMetadata(rawSessions)) }
+        }
+
+        viewModelScope.launch {
+            runCatching { client.cancelPrompt(sessionId) }
+            runCatching { client.closeSession(sessionId) }
+            client.deleteSessionFiles(_uiState.value.mode, sessionId)
         }
     }
 
@@ -1415,6 +1454,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     contextMaxTokens = 0L,
                     usageStats = prefs.loadSessionUsageStats(session.sessionId),
                     pendingElicitation = null,
+                    bannerMessage = null,
                     statusText = "正在加载历史消息..."
                 )
             }
@@ -2149,11 +2189,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val sizeLabel = formatFileSizeLabel(copiedBytes)
                 val kindLabel = if (isVideo) "视频" else "文件"
+                val effectiveMime = if (isVideo && (mime.isBlank() || mime == "application/octet-stream")) {
+                    when (ext) {
+                        "mp4", "m4v" -> "video/mp4"
+                        "webm" -> "video/webm"
+                        "mov" -> "video/quicktime"
+                        "3gp" -> "video/3gpp"
+                        "mkv" -> "video/x-matroska"
+                        "avi" -> "video/x-msvideo"
+                        else -> "video/mp4"
+                    }
+                } else {
+                    mime
+                }
+                val maxRawVideoBytes = client.effectiveMaxInlineRawBytes()
+                val inlineVideoEligible = isVideo && copiedBytes in 1L..maxRawVideoBytes
                 val hintText = buildString {
-                    append("用户附加了本地$kindLabel：$displayName ($sizeLabel, $mime)\n")
+                    append("用户附加了本地$kindLabel：$displayName ($sizeLabel, $effectiveMime)\n")
                     append("本地路径：${targetFile.absolutePath}\n")
                     if (isVideo) {
-                        append("注：ACP 协议暂不支持内联视频流，请直接通过工具读取该路径文件进行分析（如抽帧截图或读取元信息）。")
+                        if (inlineVideoEligible) {
+                            append("注：该视频将优先通过 ACP 内联资源直传；若当前模型或通道拒绝内联视频，请直接通过工具读取该路径文件进行分析。")
+                        } else {
+                            val mb = (maxRawVideoBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                            append("注：视频超过当前单次直传上限（${mb} MB），请直接通过工具读取该路径文件进行分析（如抽帧或读取元信息）。")
+                        }
                     } else {
                         append("注：文件较大或为二进制格式，请直接通过工具按需读取该路径文件。")
                     }
@@ -2161,12 +2221,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val att = AttachedFile(
                     name = displayName,
                     uri = "file://${targetFile.absolutePath}",
-                    mimeType = mime,
+                    mimeType = effectiveMime,
                     text = hintText,
                     localPath = targetFile.absolutePath,
                     sizeBytes = copiedBytes,
                     isVideo = isVideo,
-                    thumbnailBytes = thumbBytes
+                    thumbnailBytes = thumbBytes,
+                    inlineBlob = inlineVideoEligible
                 )
                 _uiState.update { it.copy(attachedFiles = it.attachedFiles + att) }
             }.onFailure { e ->

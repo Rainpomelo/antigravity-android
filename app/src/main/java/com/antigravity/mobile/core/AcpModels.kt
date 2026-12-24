@@ -120,7 +120,8 @@ data class AttachedFile(
     val localPath: String = "",
     val sizeBytes: Long = 0L,
     val isVideo: Boolean = false,
-    val thumbnailBytes: ByteArray? = null
+    val thumbnailBytes: ByteArray? = null,
+    val inlineBlob: Boolean = false
 )
 
 data class AttachedAudio(
