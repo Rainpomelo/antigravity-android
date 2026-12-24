@@ -87,6 +87,7 @@ data class SettingsUiState(
     val globalRules: String = "",
     val hooksJson: String = "{}",
     val defaultAgent: String = "",
+    val installingPluginId: String? = null,
     val feedbackMessage: String? = null
 )
 
@@ -1740,6 +1741,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             fallbackLastModel = transcriptMeta.lastModel
                         )
                         val replayed = replayBuffer.toList()
+                        val replayedUserCount = replayed.count { it is ChatMessage.UserMessage }
+                        val userCountsAligned = replayedUserCount == turnMedia.size
                         val hasMedia = turnMedia.any {
                             it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
                         }
@@ -1759,9 +1762,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             }
                                             val needsImgOrVid = m.imagePreviews.isEmpty() || m.videoPreviews.isEmpty()
                                             if (needsImgOrVid || needsAudioRestore) {
-                                                val byIdx = turnMedia.getOrNull(curIdx)?.takeIf {
-                                                    it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
-                                                }
+                                                // Only match by positional index when agy acp did not drop pure-audio user turns
+                                                val byIdx = if (userCountsAligned) {
+                                                    turnMedia.getOrNull(curIdx)?.takeIf {
+                                                        it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
+                                                    }
+                                                } else null
                                                 val matched = byIdx ?: turnMedia.firstOrNull { tm ->
                                                     (tm.images.isNotEmpty() || tm.videos.isNotEmpty() || tm.audios.isNotEmpty()) &&
                                                         tm.userText.isNotBlank() &&
@@ -1798,7 +1804,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             replayed
                         }
                         // Recover pure-audio user turns that agy acp omitted (and split merged assistant replies)
-                        val nextMessages = if (turnMedia.any { it.audios.isNotEmpty() }) {
+                        val splitMessages = if (turnMedia.any { it.audios.isNotEmpty() }) {
                             val userCount = mappedMessages.count { it is ChatMessage.UserMessage }
                             if (userCount < turnMedia.size) {
                                 recoverMissingAudioTurns(mappedMessages, turnMedia, savedDurs)
@@ -1807,6 +1813,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         } else {
                             mappedMessages
+                        }
+                        // Hydrate invoke_subagent conversationId/logAbsoluteUri stripped by agy acp replay
+                        val nextMessages = if (transcriptMeta.subagents.isNotEmpty()) {
+                            val remainingRefs = transcriptMeta.subagents.toMutableList()
+                            splitMessages.map { msg ->
+                                if (msg !is ChatMessage.AssistantMessage || remainingRefs.isEmpty()) {
+                                    msg
+                                } else {
+                                    var changed = false
+                                    val updatedBlocks = msg.blocks.map { b ->
+                                        if (b is AssistantBlock.ToolCallBlock &&
+                                            SubagentInspector.isInvokeSubagentTool(b) &&
+                                            !b.output.contains("conversationId") &&
+                                            remainingRefs.isNotEmpty()
+                                        ) {
+                                            val matchedIdx = remainingRefs.indexOfFirst { ref ->
+                                                ref.role.isNotBlank() && ref.role != "子智能体" && b.input.contains(ref.role)
+                                            }.takeIf { it >= 0 } ?: 0
+                                            val ref = remainingRefs.removeAt(matchedIdx)
+                                            changed = true
+                                            val hydratedOut = buildString {
+                                                append("Created the following subagent:\n{\n")
+                                                append("  \"conversationId\": \"${ref.conversationId}\"")
+                                                if (ref.logPath.isNotBlank()) {
+                                                    append(",\n  \"logAbsoluteUri\": \"file://${ref.logPath}\"")
+                                                }
+                                                append("\n}")
+                                            }
+                                            b.copy(output = hydratedOut)
+                                        } else b
+                                    }
+                                    if (changed) msg.copy(blocks = updatedBlocks) else msg
+                                }
+                            }
+                        } else {
+                            splitMessages
                         }
                         if (replayGeneration == gen) {
                             replayingHistory = false
@@ -2773,10 +2815,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun installPlugin(target: String) {
         viewModelScope.launch {
             val st = _uiState.value
-            _settingsState.update { it.copy(isLoading = true) }
+            val pluginKey = target.trim().substringBefore('@')
+            _settingsState.update { it.copy(isLoading = true, installingPluginId = pluginKey) }
             val res = cliManager.installPlugin(st.mode, target, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(isLoading = false, feedbackMessage = res.getOrElse { e -> "安装失败: ${e.message}" }.ifBlank { "插件安装完成" })
+                it.copy(
+                    isLoading = false,
+                    installingPluginId = null,
+                    feedbackMessage = res.getOrElse { e -> "安装失败: ${e.message}" }.ifBlank { "插件安装完成" }
+                )
             }
             refreshPlugins()
         }

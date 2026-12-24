@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
@@ -36,12 +37,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -91,6 +94,8 @@ import com.antigravity.mobile.ui.theme.agyColors
 import com.antigravity.mobile.ui.theme.agySwitchColors
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
@@ -985,7 +990,10 @@ fun AssistantMessageCard(
     canRetry: Boolean,
     onRetry: () -> Unit,
     defaultExpandTimeline: Boolean = false,
-    showActionRow: Boolean = true
+    showActionRow: Boolean = true,
+    executionMode: ExecutionMode = ExecutionMode.NORMAL,
+    sessionId: String? = null,
+    onInspectSubagent: ((SubagentRef) -> Unit)? = null
 ) {
     val c = agyColors()
     val context = LocalContext.current
@@ -1012,6 +1020,33 @@ fun AssistantMessageCard(
         }
     }
     val lastTimelineSegIdx = timelineSegIndices.lastOrNull() ?: -1
+    val msgInvokeBlocks = remember(msg.blocks) {
+        msg.blocks.filterIsInstance<AssistantBlock.ToolCallBlock>()
+            .filter { SubagentInspector.isInvokeSubagentTool(it) }
+    }
+    val hasUnresolvedSubagent = remember(msgInvokeBlocks) {
+        msgInvokeBlocks.any { SubagentInspector.parseSubagentRef(it) == null }
+    }
+    var parentSubagents by remember(sessionId, executionMode, msgInvokeBlocks.size) {
+        mutableStateOf<List<SubagentRef>>(emptyList())
+    }
+    LaunchedEffect(sessionId, executionMode, hasUnresolvedSubagent, msgInvokeBlocks.size, msg.isStreaming) {
+        if (!hasUnresolvedSubagent || sessionId.isNullOrBlank()) return@LaunchedEffect
+        val maxAttempts = if (msg.isStreaming) 30 else 8
+        repeat(maxAttempts) {
+            val found = SubagentInspector.readParentSubagents(executionMode, sessionId)
+            parentSubagents = found
+            val resolvedCount = msgInvokeBlocks.count { tc ->
+                if (SubagentInspector.parseSubagentRef(tc) != null) true
+                else {
+                    val role = SubagentInspector.extractRoleFromInput(tc)
+                    role.isNotBlank() && found.any { it.role.equals(role, ignoreCase = true) }
+                }
+            }
+            if (resolvedCount >= msgInvokeBlocks.size) return@LaunchedEffect
+            delay(1800L)
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1066,6 +1101,42 @@ fun AssistantMessageCard(
                                     totalDurationMs = segDurationMs,
                                     defaultExpanded = defaultExpandTimeline
                                 )
+                                val segSubagents = remember(segment.blocks, parentSubagents) {
+                                    val claimedIds = mutableSetOf<String>()
+                                    val out = mutableListOf<SubagentRef>()
+                                    segment.blocks.filterIsInstance<AssistantBlock.ToolCallBlock>()
+                                        .filter { SubagentInspector.isInvokeSubagentTool(it) }
+                                        .forEach { tc ->
+                                            val direct = SubagentInspector.parseSubagentRef(tc)
+                                            if (direct != null) {
+                                                if (claimedIds.add(direct.conversationId)) out += direct
+                                            } else if (parentSubagents.isNotEmpty()) {
+                                                val tcRole = SubagentInspector.extractRoleFromInput(tc)
+                                                val tcPrompt = SubagentInspector.extractPromptPrefix(tc)
+                                                val matched = parentSubagents.firstOrNull { ref ->
+                                                    ref.conversationId !in claimedIds &&
+                                                        tcRole.isNotBlank() &&
+                                                        ref.role.equals(tcRole, ignoreCase = true)
+                                                } ?: parentSubagents.firstOrNull { ref ->
+                                                    ref.conversationId !in claimedIds &&
+                                                        tcPrompt.length >= 10 &&
+                                                        ref.prompt.startsWith(tcPrompt)
+                                                }
+                                                if (matched != null && claimedIds.add(matched.conversationId)) {
+                                                    out += matched
+                                                }
+                                            }
+                                        }
+                                    out
+                                }
+                                if (segSubagents.isNotEmpty()) {
+                                    SubagentGroupCard(
+                                        refs = segSubagents,
+                                        mode = executionMode,
+                                        onInspect = { ref -> onInspectSubagent?.invoke(ref) },
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1380,9 +1451,8 @@ private fun ActivityTimelineGroup(
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             when {
-                isActivelyStreaming -> CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
-                    strokeWidth = 1.6.dp,
+                isActivelyStreaming -> TriDotOrbitLoader(
+                    modifier = Modifier.size(14.dp),
                     color = c.accent
                 )
                 failCount > 0 -> Icon(
@@ -1483,6 +1553,470 @@ private fun ActivityTimelineGroup(
 }
 
 @Composable
+fun TriDotOrbitLoader(
+    modifier: Modifier = Modifier.size(14.dp),
+    color: Color = agyColors().accent
+) {
+    val transition = rememberInfiniteTransition(label = "triDotOrbit")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "triDotPhase"
+    )
+    Canvas(modifier = modifier) {
+        val minDim = minOf(size.width, size.height)
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        // Two gather-expand breathing cycles per full 360° orbit (matches reference animation rhythm)
+        val wave = ((cos(phase * 4.0 * PI) + 1.0) * 0.5).toFloat()
+        val eased = wave * wave
+        val orbitR = minDim * (0.09f + 0.25f * eased)
+        val dotR = minDim * (0.125f + 0.025f * eased)
+        val baseAngle = phase * 2.0 * PI - PI / 2.0
+        for (i in 0 until 3) {
+            val theta = baseAngle + i * (2.0 * PI / 3.0)
+            val dx = (cx + cos(theta) * orbitR).toFloat()
+            val dy = (cy + sin(theta) * orbitR).toFloat()
+            drawCircle(
+                color = color.copy(alpha = 0.72f + 0.28f * (1f - i * 0.16f)),
+                radius = dotR,
+                center = Offset(dx, dy)
+            )
+        }
+    }
+}
+
+private fun formatCompactDuration(durationMs: Long): String {
+    if (durationMs < 1000L) return ""
+    val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
+    if (totalSec < 60L) return "${totalSec}s"
+    val mins = totalSec / 60L
+    val remSec = totalSec % 60L
+    return String.format(java.util.Locale.US, "%d:%02d", mins, remSec)
+}
+
+@Composable
+private fun SubagentGroupCard(
+    refs: List<SubagentRef>,
+    mode: ExecutionMode,
+    onInspect: (SubagentRef) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = agyColors()
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(13.dp))
+            .background(c.surfaceElevated)
+            .border(0.6.dp, c.border.copy(alpha = 0.72f), RoundedCornerShape(13.dp))
+    ) {
+        refs.forEachIndexed { idx, ref ->
+            if (idx > 0) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = c.border.copy(alpha = 0.45f),
+                    modifier = Modifier.padding(horizontal = 10.dp)
+                )
+            }
+            SubagentCompactRow(
+                ref = ref,
+                mode = mode,
+                onClick = { onInspect(ref) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SubagentCompactRow(
+    ref: SubagentRef,
+    mode: ExecutionMode,
+    onClick: () -> Unit
+) {
+    val c = agyColors()
+    var snap by remember(ref.conversationId, mode) { mutableStateOf<SubagentSnapshot?>(null) }
+
+    LaunchedEffect(ref.conversationId, mode) {
+        while (true) {
+            val next = SubagentInspector.readSnapshot(mode, ref)
+            snap = next
+            if (next.isCompleted) break
+            delay(2500L)
+        }
+    }
+
+    val cur = snap
+    val isDone = cur?.isCompleted == true
+    val durCompact = formatCompactDuration(cur?.durationMs ?: 0L)
+    val statText = buildString {
+        if ((cur?.stepCount ?: 0) > 0) append("${cur?.stepCount}步")
+        if (durCompact.isNotEmpty()) {
+            if (isNotEmpty()) append("·")
+            append(durCompact)
+        }
+        if (isEmpty()) append(if (isDone) "完成" else "运行中")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.5.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (isDone) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircleOutline,
+                    contentDescription = null,
+                    tint = c.green.copy(alpha = 0.9f),
+                    modifier = Modifier.size(13.5.dp)
+                )
+            } else {
+                TriDotOrbitLoader(
+                    modifier = Modifier.size(13.5.dp),
+                    color = c.accent
+                )
+            }
+            Text(
+                text = ref.role,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = c.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = statText,
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = if (isDone) c.textMuted else c.accent,
+                maxLines = 1
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = "查看对话",
+                tint = c.textMuted.copy(alpha = 0.7f),
+                modifier = Modifier.size(14.dp)
+            )
+        }
+        if (!isDone && cur != null && cur.latestSummary.isNotBlank()) {
+            Text(
+                text = cur.latestSummary,
+                fontSize = 10.5.sp,
+                color = c.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 20.5.dp, end = 16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SubagentLiveCard(
+    ref: SubagentRef,
+    mode: ExecutionMode,
+    onClick: () -> Unit
+) {
+    SubagentGroupCard(
+        refs = listOf(ref),
+        mode = mode,
+        onInspect = { onClick() }
+    )
+}
+
+@Composable
+fun SubagentConversationSheet(
+    ref: SubagentRef,
+    executionMode: ExecutionMode,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    val maxHeightDp = (LocalConfiguration.current.screenHeightDp * 0.86f).dp
+    val refStack = remember(ref.conversationId) { mutableStateListOf(ref) }
+    val activeRef = refStack.last()
+    BackHandler(enabled = refStack.size > 1) {
+        refStack.removeAt(refStack.lastIndex)
+    }
+
+    var snap by remember(activeRef.conversationId, executionMode) { mutableStateOf<SubagentSnapshot?>(null) }
+    var manualTick by remember { mutableIntStateOf(0) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(activeRef.conversationId, executionMode, manualTick) {
+        while (true) {
+            val next = SubagentInspector.readSnapshot(executionMode, activeRef)
+            snap = next
+            if (next.isCompleted) break
+            delay(2000L)
+        }
+    }
+
+    val cur = snap
+    LaunchedEffect(cur?.steps?.size, activeRef.conversationId) {
+        val count = cur?.steps?.size ?: 0
+        if (count > 0 && cur?.isCompleted == false && !listState.isScrollInProgress) {
+            listState.scrollToItem(count - 1)
+        }
+    }
+
+    AppleBottomSheet(
+        onDismiss = onDismiss,
+        containerColor = c.surface,
+        handleColor = c.borderStrong
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeightDp)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (refStack.size > 1) {
+                        IconButton(
+                            onClick = { refStack.removeAt(refStack.lastIndex) },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "返回上一层",
+                                tint = c.textPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Text(
+                                text = activeRef.role,
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (activeRef.typeName.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.surfaceElevated)
+                                        .padding(horizontal = 7.dp, vertical = 1.5.dp)
+                                ) {
+                                    Text(
+                                        text = activeRef.typeName,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = c.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                        val depthPrefix = if (refStack.size > 1) "第 ${refStack.size} 层 · " else ""
+                        val statusLine = when {
+                            cur == null -> "${depthPrefix}读取中…"
+                            cur.isCompleted -> "${depthPrefix}已完成 · ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
+                            else -> "${depthPrefix}运行中（自动刷新）· ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
+                        }
+                        Text(
+                            text = statusLine,
+                            fontSize = 11.5.sp,
+                            color = if (cur?.isCompleted == true) c.green else c.accent
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { manualTick++ }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.6.dp, color = c.border)
+
+            when {
+                cur == null -> {
+                    Box(modifier = Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                        TriDotOrbitLoader(modifier = Modifier.size(26.dp), color = c.accent)
+                    }
+                }
+                cur.steps.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                        Text(cur.error ?: "子智能体正在初始化…", fontSize = 13.sp, color = c.textMuted)
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(vertical = 4.dp)
+                    ) {
+                        items(cur.steps, key = { it.id }) { step ->
+                            var expanded by remember(step.id) { mutableStateOf(false) }
+                            when (step.kind) {
+                                SubagentStepKind.TASK -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(c.surfaceElevated)
+                                            .clickable { expanded = !expanded }
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("任务指令", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
+                                        Text(
+                                            text = step.detail,
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 18.sp,
+                                            color = c.textPrimary,
+                                            maxLines = if (expanded) Int.MAX_VALUE else 4,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                SubagentStepKind.THINKING -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(c.surfaceElevated.copy(alpha = 0.65f))
+                                            .clickable { expanded = !expanded }
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(12.dp))
+                                            Text(
+                                                text = step.title,
+                                                fontSize = 11.5.sp,
+                                                fontStyle = FontStyle.Italic,
+                                                color = c.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (expanded && step.detail.isNotBlank()) {
+                                            Text(step.detail, fontSize = 11.5.sp, lineHeight = 17.sp, color = c.textMuted)
+                                        }
+                                    }
+                                }
+                                SubagentStepKind.TOOL -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(c.surfaceElevated)
+                                            .clickable(enabled = step.detail.isNotBlank()) { expanded = !expanded }
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Icon(Icons.Rounded.Build, contentDescription = null, tint = c.accent, modifier = Modifier.size(12.dp))
+                                            Text(step.title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                        }
+                                        if (step.detail.isNotBlank()) {
+                                            Text(
+                                                text = step.detail,
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = c.textMuted,
+                                                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                SubagentStepKind.RESULT -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { expanded = !expanded }
+                                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(
+                                            text = step.detail,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = c.textMuted.copy(alpha = 0.85f),
+                                            maxLines = if (expanded) Int.MAX_VALUE else 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                SubagentStepKind.REPLY -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(c.surfaceElevated)
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("子智能体汇报", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
+                                        MarkdownText(text = step.detail, modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+                                SubagentStepKind.STATUS -> {
+                                    val nested = step.nestedSubagent
+                                    if (nested != null) {
+                                        SubagentLiveCard(
+                                            ref = nested,
+                                            mode = executionMode,
+                                            onClick = { refStack.add(nested) }
+                                        )
+                                    } else {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.CheckCircleOutline, contentDescription = null, tint = c.green, modifier = Modifier.size(14.dp))
+                                            Text(step.title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.green)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MiniCopyChip(textToCopy: String, label: String = "复制") {
     val c = agyColors()
     val context = LocalContext.current
@@ -1555,9 +2089,8 @@ private fun ToolStepRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (pres.isRunning) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
-                    strokeWidth = 1.5.dp,
+                TriDotOrbitLoader(
+                    modifier = Modifier.size(13.5.dp),
                     color = c.accent
                 )
             } else {

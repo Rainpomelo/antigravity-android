@@ -358,6 +358,7 @@ fun SettingsScreen(
                     )
                     2 -> PluginsTab(
                         plugins = settingsState.plugins,
+                        installingPluginId = settingsState.installingPluginId,
                         onRefresh = onRefreshPlugins,
                         onToggle = onTogglePlugin,
                         onInstall = onInstallPlugin,
@@ -2884,6 +2885,7 @@ private fun DevicePermissionRow(
 @Composable
 private fun PluginsTab(
     plugins: List<PluginItem>,
+    installingPluginId: String?,
     onRefresh: () -> Unit,
     onToggle: (String, Boolean) -> Unit,
     onInstall: (String) -> Unit,
@@ -2892,51 +2894,294 @@ private fun PluginsTab(
     onValidate: (String, (String) -> Unit) -> Unit
 ) {
     val c = agyColors()
+    var subTab by remember { mutableIntStateOf(0) } // 0 = 插件市场, 1 = 已安装
+    var searchQuery by remember { mutableStateOf("") }
     var showInstall by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     var showValidate by remember { mutableStateOf(false) }
     var validateResult by remember { mutableStateOf<String?>(null) }
+    var confirmCompatPlugin by remember { mutableStateOf<OfficialPluginEntry?>(null) }
 
-    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GhostActionPill("+ 安装") { showInstall = true }
-            GhostActionPill("导入") { showImport = true }
-            GhostActionPill("校验") { showValidate = true }
+    val installedNames = remember(plugins) { plugins.map { it.name.lowercase() }.toSet() }
+    val filteredCatalog = remember(searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            OfficialPluginCatalog.entries
+        } else {
+            OfficialPluginCatalog.entries.filter { e ->
+                e.displayName.contains(q, ignoreCase = true) ||
+                    e.id.contains(q, ignoreCase = true) ||
+                    e.category.contains(q, ignoreCase = true) ||
+                    e.description.contains(q, ignoreCase = true)
+            }
+        }
+    }
+    val groupedCatalog = remember(filteredCatalog) {
+        filteredCatalog.groupBy { it.category }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Segmented switch matching official plugin marketplace layout
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.surfaceElevated)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                listOf("插件市场", "已安装 (${plugins.size})").forEachIndexed { idx, label ->
+                    val sel = subTab == idx
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) c.surface else Color.Transparent)
+                            .clickable { subTab = idx }
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) c.textPrimary else c.textSecondary
+                        )
+                    }
+                }
+            }
             GhostActionPill("刷新") { onRefresh() }
         }
 
-        if (plugins.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("当前未安装任何插件", fontSize = 13.5.sp, color = c.textMuted)
-            }
-        } else {
-            GroupedCard {
-                plugins.forEachIndexed { idx, p ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(p.name, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                                if (p.version.isNotBlank()) {
-                                    Text("v${p.version}", fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
-                                }
-                            }
-                            if (p.description.isNotBlank()) {
-                                Text(p.description, fontSize = 12.sp, color = c.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        Switch(checked = p.enabled, onCheckedChange = { onToggle(p.name, it) }, colors = agySwitchColors())
-                        IconButton(onClick = { onUninstall(p.name) }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "卸载", tint = c.red, modifier = Modifier.size(18.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            GhostActionPill("手动安装") { showInstall = true }
+            GhostActionPill("导入") { showImport = true }
+            GhostActionPill("校验") { showValidate = true }
+        }
+
+        if (subTab == 0) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("搜索官方插件...", fontSize = 13.sp, color = c.textMuted) },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp)) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = c.surfaceElevated,
+                    unfocusedContainerColor = c.surfaceElevated,
+                    focusedBorderColor = c.accent.copy(alpha = 0.6f),
+                    unfocusedBorderColor = c.border,
+                    focusedTextColor = c.textPrimary,
+                    unfocusedTextColor = c.textPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                item {
+                    Text(
+                        text = "直接通过手机端 agy-bin 从官方目录 antigravity-plugins-official 拉取安装。带桌面二进制/OAuth 的插件已单独标注。",
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.5.sp,
+                        color = c.textMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                }
+                if (groupedCatalog.isEmpty()) {
+                    item {
+                        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                            Text("没有匹配的插件", fontSize = 13.sp, color = c.textMuted)
                         }
                     }
-                    if (idx < plugins.lastIndex) Hairline()
+                } else {
+                    groupedCatalog.forEach { (category, list) ->
+                        item(key = "cat_$category") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                GroupHeader(category)
+                                GroupedCard {
+                                    list.forEachIndexed { idx, entry ->
+                                        val isInstalled = entry.id.lowercase() in installedNames
+                                        val isInstalling = installingPluginId.equals(entry.id, ignoreCase = true)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = entry.displayName,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = c.textPrimary
+                                                    )
+                                                    if (entry.compat == PluginCompat.NEEDS_DESKTOP_OR_OAUTH) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(999.dp))
+                                                                .background(c.amber.copy(alpha = 0.14f))
+                                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "需桌面/OAuth",
+                                                                fontSize = 9.5.sp,
+                                                                color = c.amber
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Text(
+                                                    text = entry.description,
+                                                    fontSize = 11.5.sp,
+                                                    lineHeight = 16.sp,
+                                                    color = c.textMuted,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            when {
+                                                isInstalling -> {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(c.surfaceSubtle)
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(12.dp),
+                                                            strokeWidth = 1.6.dp,
+                                                            color = c.accent
+                                                        )
+                                                        Text("安装中", fontSize = 11.5.sp, color = c.textSecondary)
+                                                    }
+                                                }
+                                                isInstalled -> {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(c.green.copy(alpha = 0.14f))
+                                                            .clickable { subTab = 1 }
+                                                            .padding(horizontal = 10.dp, vertical = 5.5.dp)
+                                                    ) {
+                                                        Text("已安装", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.green)
+                                                    }
+                                                }
+                                                else -> {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(c.accentContainer)
+                                                            .clickable(enabled = installingPluginId == null) {
+                                                                if (entry.compat == PluginCompat.NEEDS_DESKTOP_OR_OAUTH) {
+                                                                    confirmCompatPlugin = entry
+                                                                } else {
+                                                                    onInstall(entry.installTarget)
+                                                                }
+                                                            }
+                                                            .padding(horizontal = 11.dp, vertical = 5.5.dp)
+                                                    ) {
+                                                        Text("+ 添加", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccentContainer)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (idx < list.lastIndex) Hairline()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (plugins.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("当前未安装任何插件，切到「插件市场」即可一键添加", fontSize = 13.sp, color = c.textMuted)
+                }
+            } else {
+                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    GroupedCard {
+                        plugins.forEachIndexed { idx, p ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(p.name, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                        if (p.version.isNotBlank()) {
+                                            Text("v${p.version}", fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
+                                        }
+                                    }
+                                    if (p.description.isNotBlank()) {
+                                        Text(p.description, fontSize = 12.sp, color = c.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                Switch(checked = p.enabled, onCheckedChange = { onToggle(p.name, it) }, colors = agySwitchColors())
+                                IconButton(onClick = { onUninstall(p.name) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "卸载", tint = c.red, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            if (idx < plugins.lastIndex) Hairline()
+                        }
+                    }
                 }
             }
         }
+    }
+
+    confirmCompatPlugin?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { confirmCompatPlugin = null },
+            modifier = Modifier.appleDialogEntrance(),
+            containerColor = c.surfaceElevated,
+            titleContentColor = c.textPrimary,
+            title = { Text("安装「${entry.displayName}」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    text = entry.note.ifBlank { "该插件依赖桌面端二进制或独立 OAuth 授权，在手机 CLI 中可能无法完整运行，是否仍尝试安装？" },
+                    fontSize = 13.sp,
+                    color = c.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = entry.installTarget
+                    confirmCompatPlugin = null
+                    onInstall(target)
+                }) {
+                    Text("仍要安装", color = c.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCompatPlugin = null }) {
+                    Text("取消", color = c.textSecondary)
+                }
+            }
+        )
     }
 
     if (showInstall) {
@@ -2944,7 +3189,7 @@ private fun PluginsTab(
             title = "安装插件",
             initial = "",
             label = "插件目录或 plugin@marketplace",
-            placeholder = "/sdcard/my-plugin",
+            placeholder = "gemini-api@antigravity-plugins-official",
             onConfirm = { if (it.isNotBlank()) onInstall(it) },
             onDismiss = { showInstall = false }
         )

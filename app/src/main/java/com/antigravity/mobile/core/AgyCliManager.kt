@@ -981,7 +981,8 @@ class AgyCliManager(private val context: Context) {
 
     class SessionTranscriptMeta(
         val turns: List<SessionTurnMedia>,
-        val lastModel: String?
+        val lastModel: String?,
+        val subagents: List<SubagentRef> = emptyList()
     )
 
     suspend fun loadSessionTranscriptMeta(
@@ -1001,6 +1002,10 @@ class AgyCliManager(private val context: Context) {
         val home = homePath(mode)
         val allowedPrefix = "$home/.gemini/antigravity-cli/brain/$cleanId/"
         val turns = mutableListOf<SessionTurnMedia>()
+        val subagents = mutableListOf<SubagentRef>()
+        val pendingSubagentInputs = ArrayDeque<Triple<String, String, String>>()
+        val subConvIdRegex = Regex("""\"conversationId\"\s*:\s*\"([A-Za-z0-9_-]{8,80})\"""")
+        val subLogUriRegex = Regex("""\"logAbsoluteUri\"\s*:\s*\"(?:file://)?([^\"]+)\"""")
         var lastModel: String? = null
         var curTurnStartMs = 0L
         var curTurnEndMs = 0L
@@ -1034,6 +1039,18 @@ class AgyCliManager(private val context: Context) {
             if (entryType == "PLANNER_RESPONSE") {
                 val model = obj.optString("model", "").trim()
                 if (model.isNotEmpty()) lastModel = model
+                obj.optJSONArray("tool_calls")?.let { tcs ->
+                    for (ti in 0 until tcs.length()) {
+                        val tcObj = tcs.optJSONObject(ti) ?: continue
+                        if (tcObj.optString("name", "").trim() == "invoke_subagent") {
+                            val argsObj = tcObj.optJSONObject("args")
+                            val role = argsObj?.optString("Role", "")?.let(::unwrapJsonQuoted)?.trim().orEmpty()
+                            val typeName = argsObj?.optString("TypeName", "")?.let(::unwrapJsonQuoted)?.trim().orEmpty()
+                            val prompt = argsObj?.optString("Prompt", "")?.let(::unwrapJsonQuoted)?.trim().orEmpty()
+                            pendingSubagentInputs.addLast(Triple(role, typeName, prompt))
+                        }
+                    }
+                }
                 if (curTurnStartMs > 0L) {
                     curTurnHadReply = true
                     if (entryMs > curTurnEndMs) curTurnEndMs = entryMs
@@ -1069,10 +1086,25 @@ class AgyCliManager(private val context: Context) {
                 return@forEach
             }
             if (entryType == "GENERIC") {
+                val gContent = obj.optString("content", "")
+                if (gContent.contains("Created the following subagent")) {
+                    val cId = subConvIdRegex.find(gContent)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    if (cId.isNotEmpty()) {
+                        val lPath = subLogUriRegex.find(gContent)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                        val meta = if (pendingSubagentInputs.isNotEmpty()) pendingSubagentInputs.removeFirst() else Triple("", "", "")
+                        subagents += SubagentRef(
+                            conversationId = cId,
+                            role = meta.first.ifBlank { "子智能体" },
+                            typeName = meta.second,
+                            prompt = meta.third,
+                            logPath = lPath
+                        )
+                    }
+                }
                 if (curTurnStartMs > 0L) {
                     curTurnHadReply = true
                     if (entryMs > curTurnEndMs) curTurnEndMs = entryMs
-                    val completedStr = completedAtRegex.find(obj.optString("content", ""))?.groupValues?.getOrNull(1)
+                    val completedStr = completedAtRegex.find(gContent)?.groupValues?.getOrNull(1)
                     val completedMs = completedStr?.let { parseIsoTimestampMs(it) } ?: 0L
                     if (completedMs > curTurnEndMs) curTurnEndMs = completedMs
                 }
@@ -1182,6 +1214,6 @@ class AgyCliManager(private val context: Context) {
             turns.add(SessionTurnMedia(userText = reqText, images = imgs, videos = vids, audios = auds))
         }
         finalizeCurrentTurn()
-        SessionTranscriptMeta(turns = turns, lastModel = lastModel)
+        SessionTranscriptMeta(turns = turns, lastModel = lastModel, subagents = subagents)
     }
 }

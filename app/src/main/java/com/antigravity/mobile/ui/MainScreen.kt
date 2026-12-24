@@ -87,6 +87,7 @@ import com.antigravity.mobile.core.ExecutionMode
 import com.antigravity.mobile.core.ParticleScope
 import com.antigravity.mobile.core.QuickPermissionPreset
 import com.antigravity.mobile.core.SessionSummary
+import com.antigravity.mobile.core.SubagentRef
 import com.antigravity.mobile.core.ThemeMode
 import com.antigravity.mobile.ui.components.*
 import com.antigravity.mobile.ui.theme.AgyMotion
@@ -130,6 +131,7 @@ fun MainScreen(vm: MainViewModel) {
     var deleteTargetSession by remember { mutableStateOf<SessionSummary?>(null) }
     var showCliUpdateSheet by remember { mutableStateOf(false) }
     var showAccountQuotaSheet by remember { mutableStateOf(false) }
+    var inspectedSubagent by remember { mutableStateOf<SubagentRef?>(null) }
     val expandedWorkspaces = remember { mutableStateMapOf<String, Boolean>() }
 
     var newChatNonce by remember { mutableIntStateOf(0) }
@@ -1008,7 +1010,10 @@ fun MainScreen(vm: MainViewModel) {
                                                 is ChatMessage.AssistantMessage -> AssistantMessageCard(
                                                     msg = msg,
                                                     canRetry = canRetryNow,
-                                                    onRetry = { vm.retryAssistantMessage(msg.id) }
+                                                    onRetry = { vm.retryAssistantMessage(msg.id) },
+                                                    executionMode = state.mode,
+                                                    sessionId = state.currentSessionId,
+                                                    onInspectSubagent = { inspectedSubagent = it }
                                                 )
                                             }
                                         }
@@ -2144,6 +2149,14 @@ fun MainScreen(vm: MainViewModel) {
             onStartUpdate = { force -> vm.performCliUpdate(forceReinstall = force) },
             onResetToBundled = { vm.resetCliToBundled() },
             onDismiss = { showCliUpdateSheet = false }
+        )
+    }
+
+    inspectedSubagent?.let { ref ->
+        SubagentConversationSheet(
+            ref = ref,
+            executionMode = state.mode,
+            onDismiss = { inspectedSubagent = null }
         )
     }
 
