@@ -30,7 +30,8 @@ data class SubagentStep(
     val title: String,
     val detail: String,
     val timestampMs: Long = 0L,
-    val nestedSubagent: SubagentRef? = null
+    val nestedSubagent: SubagentRef? = null,
+    val isError: Boolean = false
 )
 
 data class SubagentSnapshot(
@@ -39,6 +40,7 @@ data class SubagentSnapshot(
     val typeName: String,
     val prompt: String,
     val isCompleted: Boolean = false,
+    val isKilled: Boolean = false,
     val stepCount: Int = 0,
     val durationMs: Long = 0L,
     val latestSummary: String = "",
@@ -258,6 +260,11 @@ object SubagentInspector {
             var completed = false
             var latestSummary = "运行中…"
             var lastPlannerContent = ""
+            var lastType = ""
+            var lastStatus = ""
+            var lastError = ""
+            var lastIdx = -1
+            var lastTs = 0L
 
             if (ref.prompt.isNotBlank()) {
                 steps += SubagentStep(
@@ -273,8 +280,15 @@ object SubagentInspector {
                 if (!trimmed.startsWith("{")) return@forEachIndexed
                 val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@forEachIndexed
                 val type = obj.optString("type")
+                val status = obj.optString("status").uppercase()
+                val errMsg = obj.optString("error", "").trim()
                 val idx = obj.optInt("step_index", lineIdx)
                 val ts = parseIsoMs(obj.optString("created_at", ""))
+                lastType = type
+                lastStatus = status
+                lastError = errMsg
+                lastIdx = idx
+                lastTs = ts
                 if (ts > 0L) {
                     minStartMs = minOf(minStartMs, ts)
                     maxEndMs = maxOf(maxEndMs, ts)
@@ -384,7 +398,25 @@ object SubagentInspector {
                 }
             }
 
-            if (completed && lastPlannerContent.isNotBlank()) {
+            val isCancel = lastError.contains("cancel", ignoreCase = true) ||
+                lastError.contains("kill", ignoreCase = true)
+            val isKilled = !completed && (
+                (lastType == "PLANNER_RESPONSE" && (lastStatus == "ERROR" || lastStatus == "CANCELED")) ||
+                    (lastStatus == "CANCELED") ||
+                    (lastStatus == "ERROR" && isCancel)
+                )
+            if (isKilled) {
+                val label = if (isCancel) "已 kill" else "运行出错"
+                steps += SubagentStep(
+                    id = "killed-$lastIdx",
+                    kind = SubagentStepKind.STATUS,
+                    title = label,
+                    detail = lastError.take(240),
+                    timestampMs = lastTs,
+                    isError = true
+                )
+                latestSummary = label
+            } else if (completed && lastPlannerContent.isNotBlank()) {
                 latestSummary = lastPlannerContent.lineSequence().firstOrNull { it.isNotBlank() }?.take(42).orEmpty()
             } else if (completed) {
                 latestSummary = "已完成并汇报给主对话"
@@ -400,6 +432,7 @@ object SubagentInspector {
                 typeName = ref.typeName,
                 prompt = ref.prompt,
                 isCompleted = completed,
+                isKilled = isKilled,
                 stepCount = steps.count { it.kind == SubagentStepKind.TOOL || it.kind == SubagentStepKind.REPLY },
                 durationMs = dur,
                 latestSummary = latestSummary.ifBlank { if (completed) "已完成" else "运行中…" },

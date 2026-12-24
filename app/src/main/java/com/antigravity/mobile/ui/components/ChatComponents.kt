@@ -1644,13 +1644,15 @@ private fun SubagentCompactRow(
         while (true) {
             val next = SubagentInspector.readSnapshot(mode, ref)
             snap = next
-            if (next.isCompleted) break
+            if (next.isCompleted || next.isKilled) break
             delay(2500L)
         }
     }
 
     val cur = snap
     val isDone = cur?.isCompleted == true
+    val isKilled = cur?.isKilled == true
+    val isStopped = isDone || isKilled
     val durCompact = formatCompactDuration(cur?.durationMs ?: 0L)
     val statText = buildString {
         if ((cur?.stepCount ?: 0) > 0) append("${cur?.stepCount}步")
@@ -1658,7 +1660,13 @@ private fun SubagentCompactRow(
             if (isNotEmpty()) append("·")
             append(durCompact)
         }
-        if (isEmpty()) append(if (isDone) "完成" else "运行中")
+        when {
+            isKilled -> {
+                if (isNotEmpty()) append(" · ")
+                append(cur?.latestSummary?.takeIf { it == "运行出错" } ?: "已 kill")
+            }
+            isEmpty() -> append(if (isDone) "完成" else "运行中")
+        }
     }
 
     Column(
@@ -1673,15 +1681,20 @@ private fun SubagentCompactRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            if (isDone) {
-                Icon(
+            when {
+                isDone -> Icon(
                     imageVector = Icons.Rounded.CheckCircleOutline,
                     contentDescription = null,
                     tint = c.green.copy(alpha = 0.9f),
                     modifier = Modifier.size(13.5.dp)
                 )
-            } else {
-                TriDotOrbitLoader(
+                isKilled -> Icon(
+                    imageVector = Icons.Rounded.HighlightOff,
+                    contentDescription = null,
+                    tint = c.red.copy(alpha = 0.88f),
+                    modifier = Modifier.size(13.5.dp)
+                )
+                else -> TriDotOrbitLoader(
                     modifier = Modifier.size(13.5.dp),
                     color = c.accent
                 )
@@ -1699,7 +1712,11 @@ private fun SubagentCompactRow(
                 text = statText,
                 fontSize = 10.5.sp,
                 fontFamily = FontFamily.Monospace,
-                color = if (isDone) c.textMuted else c.accent,
+                color = when {
+                    isKilled -> c.red.copy(alpha = 0.85f)
+                    isDone -> c.textMuted
+                    else -> c.accent
+                },
                 maxLines = 1
             )
             Icon(
@@ -1709,7 +1726,7 @@ private fun SubagentCompactRow(
                 modifier = Modifier.size(14.dp)
             )
         }
-        if (!isDone && cur != null && cur.latestSummary.isNotBlank()) {
+        if (!isStopped && cur != null && cur.latestSummary.isNotBlank()) {
             Text(
                 text = cur.latestSummary,
                 fontSize = 10.5.sp,
@@ -1757,7 +1774,7 @@ fun SubagentConversationSheet(
         while (true) {
             val next = SubagentInspector.readSnapshot(executionMode, activeRef)
             snap = next
-            if (next.isCompleted) break
+            if (next.isCompleted || next.isKilled) break
             delay(2000L)
         }
     }
@@ -1765,7 +1782,7 @@ fun SubagentConversationSheet(
     val cur = snap
     LaunchedEffect(cur?.steps?.size, activeRef.conversationId) {
         val count = cur?.steps?.size ?: 0
-        if (count > 0 && cur?.isCompleted == false && !listState.isScrollInProgress) {
+        if (count > 0 && cur?.isCompleted == false && !cur.isKilled && !listState.isScrollInProgress) {
             listState.scrollToItem(count - 1)
         }
     }
@@ -1840,13 +1857,18 @@ fun SubagentConversationSheet(
                         val depthPrefix = if (refStack.size > 1) "第 ${refStack.size} 层 · " else ""
                         val statusLine = when {
                             cur == null -> "${depthPrefix}读取中…"
+                            cur.isKilled -> "${depthPrefix}${cur.latestSummary.takeIf { it == "运行出错" } ?: "已 kill"} · ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
                             cur.isCompleted -> "${depthPrefix}已完成 · ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
                             else -> "${depthPrefix}运行中（自动刷新）· ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
                         }
                         Text(
                             text = statusLine,
                             fontSize = 11.5.sp,
-                            color = if (cur?.isCompleted == true) c.green else c.accent
+                            color = when {
+                                cur?.isKilled == true -> c.red
+                                cur?.isCompleted == true -> c.green
+                                else -> c.accent
+                            }
                         )
                     }
                 }
@@ -1997,13 +2019,30 @@ fun SubagentConversationSheet(
                                             onClick = { refStack.add(nested) }
                                         )
                                     } else {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                        val tint = if (step.isError) c.red else c.green
+                                        val icon = if (step.isError) Icons.Rounded.HighlightOff else Icons.Rounded.CheckCircleOutline
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Icon(Icons.Rounded.CheckCircleOutline, contentDescription = null, tint = c.green, modifier = Modifier.size(14.dp))
-                                            Text(step.title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.green)
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
+                                                Text(step.title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = tint)
+                                            }
+                                            if (step.isError && step.detail.isNotBlank()) {
+                                                Text(
+                                                    text = step.detail,
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = c.textMuted,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.padding(start = 20.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
