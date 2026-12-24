@@ -56,8 +56,8 @@ gradle assembleRelease
 - `app/src/main/java/com/antigravity/mobile/ui/`：主对话界面、设置中心、主题、动画及粒子/玻璃组件。
 - `app/src/main/jniLibs/arm64-v8a/`：随包携带的 ARM64 底层辅助工具二进制。
 
-## 开源协议
+## 许可协议
 
-- 本仓库客户端源码采用 [MIT License](LICENSE) 开源。
+- 本仓库客户端源码采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)（Source-Available，非 OSI 开源）。
 - `libagy.so`（Antigravity CLI）版权归其权利人（Google）所有，不随源码仓库分发，仅在使用时从官方源拉取。
 - 随包辅助工具二进制（`librg.so`、`libbash.so`、`libjq.so`、`libbusybox.so`、`libphonectl.so`）适用各自原有的开源协议。
