@@ -14,8 +14,8 @@ android {
         applicationId = "com.antigravity.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.2.8"
+        versionCode = 12
+        versionName = "1.2.9"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -44,9 +44,22 @@ android {
         }
     }
 
+    flavorDimensions += "bundle"
+    productFlavors {
+        create("full") {
+            dimension = "bundle"
+            buildConfigField("boolean", "INCLUDES_BUNDLED_CLI", "true")
+        }
+        create("lite") {
+            dimension = "bundle"
+            buildConfigField("boolean", "INCLUDES_BUNDLED_CLI", "false")
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             isDebuggable = false
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
@@ -84,6 +97,12 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withFlavor("bundle" to "lite")) { variant ->
+        variant.packaging.jniLibs.excludes.add("**/libagy.so")
     }
 }
 

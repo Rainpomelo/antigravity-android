@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -250,11 +251,12 @@ fun UserMessageBubble(
     }
 
     val previewController = LocalMediaPreviewState.current
+    val isEn = isAppEn()
     var localPreviewIndex by remember { mutableIntStateOf(-1) }
-    val allMediaItems = remember(msg.imagePreviews, msg.videoPreviews) {
+    val allMediaItems = remember(msg.imagePreviews, msg.videoPreviews, isEn) {
         buildList {
             msg.imagePreviews.forEachIndexed { idx, bytes ->
-                add(MediaPreviewItem.ImageBytes(bytes = bytes, title = "图片 ${idx + 1}"))
+                add(MediaPreviewItem.ImageBytes(bytes = bytes, title = if (isEn) "Image ${idx + 1}" else "图片 ${idx + 1}"))
             }
             msg.videoPreviews.forEach { vid ->
                 add(
@@ -295,7 +297,7 @@ fun UserMessageBubble(
                     if (bmp != null) {
                         Image(
                             bitmap = bmp,
-                            contentDescription = "点击预览图片",
+                            contentDescription = trUi("点击预览图片", "Tap to preview image"),
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .size(84.dp)
@@ -322,7 +324,7 @@ fun UserMessageBubble(
                         if (thumbBmp != null) {
                             Image(
                                 bitmap = thumbBmp,
-                                contentDescription = "点击播放视频",
+                                contentDescription = trUi("点击播放视频", "Tap to play video"),
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -341,7 +343,7 @@ fun UserMessageBubble(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "播放视频",
+                                contentDescription = trUi("播放视频", "Play video"),
                                 tint = Color.White,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -372,7 +374,7 @@ fun UserMessageBubble(
                 resolveFile = { path, _ ->
                     val f = java.io.File(path.removePrefix("file://").trim())
                     if (f.isFile && f.canRead()) Result.success(f)
-                    else Result.failure(IllegalStateException("无法读取文件：$path"))
+                    else Result.failure(IllegalStateException(AppI18n.tr("无法读取文件：$path", "Unable to read file: $path")))
                 },
                 onDismiss = { localPreviewIndex = -1 }
             )
@@ -387,7 +389,7 @@ fun UserMessageBubble(
                 msg.audioPreviews.forEach { aud ->
                     val isPlaying = playingPath == aud.localPath && aud.localPath.isNotBlank()
                     val canPlay = aud.localPath.isNotBlank() && java.io.File(aud.localPath).isFile
-                    val durLabel = if (aud.durationMs > 0L) AudioCaptureHelper.formatDuration(aud.durationMs) else "语音消息"
+                    val durLabel = if (aud.durationMs > 0L) AudioCaptureHelper.formatDuration(aud.durationMs) else trUi("语音消息", "Voice message")
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp))
@@ -406,12 +408,12 @@ fun UserMessageBubble(
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.GraphicEq,
-                            contentDescription = if (isPlaying) "停止播放" else "播放语音",
+                            contentDescription = if (isPlaying) trUi("停止播放", "Stop playback") else trUi("播放语音", "Play voice"),
                             tint = if (isPlaying) c.onAccentContainer else c.accent,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = if (isPlaying) "播放中 · $durLabel" else "语音 · $durLabel",
+                            text = if (isPlaying) trUi("播放中 · $durLabel", "Playing · $durLabel") else trUi("语音 · $durLabel", "Voice · $durLabel"),
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (isPlaying) c.onAccentContainer else c.textPrimary
@@ -467,7 +469,7 @@ fun UserMessageBubble(
             ) {
                 MessageMiniAction(
                     icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    label = if (copied) "已复制" else "复制",
+                    label = if (copied) trUi("已复制", "Copied") else trUi("复制", "Copy"),
                     tint = if (copied) c.green else c.textMuted,
                     onClick = {
                         copyTextToClipboard(context, msg.text)
@@ -539,10 +541,10 @@ private fun computeActivityTiming(
 private fun formatActivityDuration(durationMs: Long): String {
     if (durationMs < 1000L) return ""
     val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
-    if (totalSec < 60L) return "$totalSec 秒"
+    if (totalSec < 60L) return AppI18n.tr("$totalSec 秒", "${totalSec}s")
     val mins = totalSec / 60L
     val remSec = totalSec % 60L
-    return if (remSec == 0L) "$mins 分钟" else "$mins 分 $remSec 秒"
+    return if (remSec == 0L) AppI18n.tr("$mins 分钟", "${mins}m") else AppI18n.tr("$mins 分 $remSec 秒", "${mins}m ${remSec}s")
 }
 
 private enum class ToolCategory {
@@ -642,15 +644,19 @@ private fun formatLineRangeBadge(obj: JSONObject?, locationLine: Int): String {
     return if (locationLine > 0) "L$locationLine" else ""
 }
 
+private fun toolVerb(zh: String, en: String, enRunning: String, isRunning: Boolean): String =
+    if (isRunning) AppI18n.tr("正在$zh", enRunning) else AppI18n.tr(zh, en)
+
 private fun parseCommandPresentation(
     cmdRaw: String,
-    customSummary: String
+    customSummary: String,
+    isRunning: Boolean
 ): Triple<ToolCategory, String, Pair<String, String>> {
     val cmd = cmdRaw.replace('\n', ' ').trim()
     val lower = cmd.lowercase()
     if (lower.contains("phone-ctl")) {
         val label = LiveTaskStateHolder.formatFriendlyToolLabel(cmd, "execute", "")
-        return Triple(ToolCategory.PHONE, "操控", label to "")
+        return Triple(ToolCategory.PHONE, toolVerb("操控", "Control", "Controlling", isRunning), label to "")
     }
 
     val tokens = tokenizeShellArgs(cmd)
@@ -666,25 +672,25 @@ private fun parseCommandPresentation(
             "curl", "wget" -> ToolCategory.WEB
             else -> ToolCategory.COMMAND
         }
-        return Triple(cat, "", customSummary to "")
+        return Triple(cat, if (isRunning) AppI18n.tr("正在执行", "Running") else "", customSummary to "")
     }
 
     return when (head) {
         "ls", "dir", "tree" -> {
             val target = nonFlags.firstOrNull()?.let { shortenTailPath(it, 2) } ?: "."
-            Triple(ToolCategory.LIST, "列出", target to "")
+            Triple(ToolCategory.LIST, toolVerb("列出", "List", "Listing", isRunning), target to "")
         }
         "find" -> {
             val firstArg = nonFlags.firstOrNull().orEmpty()
             val dir = if (firstArg.isNotEmpty() && !firstArg.startsWith("*")) basenameOfPath(firstArg) else "."
             val nameIdx = tokens.indexOfFirst { it == "-name" || it == "-iname" }
             val pattern = if (nameIdx >= 0) tokens.getOrNull(nameIdx + 1).orEmpty() else ""
-            Triple(ToolCategory.SEARCH, "查找", dir to pattern)
+            Triple(ToolCategory.SEARCH, toolVerb("查找", "Find", "Finding", isRunning), dir to pattern)
         }
         "grep", "egrep", "fgrep", "rg", "ag" -> {
             val pattern = nonFlags.firstOrNull().orEmpty().take(24)
             val fileHint = nonFlags.getOrNull(1)?.let { basenameOfPath(it) }.orEmpty()
-            Triple(ToolCategory.SEARCH, "搜索", pattern.ifEmpty { cmd.take(28) } to fileHint)
+            Triple(ToolCategory.SEARCH, toolVerb("搜索", "Search", "Searching", isRunning), pattern.ifEmpty { cmd.take(28) } to fileHint)
         }
         "cat", "head", "tail", "wc", "stat", "file" -> {
             val fileArg = nonFlags.lastOrNull()?.let { basenameOfPath(it) } ?: cmd.take(28)
@@ -692,7 +698,7 @@ private fun parseCommandPresentation(
                 val p = shortenTailPath(it, 2)
                 if (p != fileArg && p != "…/$fileArg") p.substringBeforeLast('/') else ""
             }.orEmpty()
-            Triple(ToolCategory.READ, "查看", fileArg to hint)
+            Triple(ToolCategory.READ, toolVerb("查看", "Read", "Reading", isRunning), fileArg to hint)
         }
         "unzip", "tar", "7z" -> {
             val archiveArg = nonFlags.firstOrNull()?.let {
@@ -702,18 +708,18 @@ private fun parseCommandPresentation(
             val entryArg = nonFlags.getOrNull(1)?.let { basenameOfPath(it) }.orEmpty()
             val label = entryArg.ifEmpty { archiveArg.ifEmpty { cmd.take(28) } }
             val hint = if (entryArg.isNotEmpty() && archiveArg.isNotEmpty()) archiveArg else ""
-            Triple(ToolCategory.COMMAND, "解压", label to hint)
+            Triple(ToolCategory.COMMAND, toolVerb("解压", "Extract", "Extracting", isRunning), label to hint)
         }
         "rm", "rmdir" -> {
             val t = nonFlags.lastOrNull()?.let { basenameOfPath(it) } ?: cmd.take(24)
-            Triple(ToolCategory.DELETE, "删除", t to "")
+            Triple(ToolCategory.DELETE, toolVerb("删除", "Delete", "Deleting", isRunning), t to "")
         }
         "mv", "cp", "mkdir", "touch", "chmod", "chown" -> {
             val verb = when (head) {
-                "mv" -> "移动"
-                "cp" -> "复制"
-                "mkdir" -> "创建"
-                else -> "操作"
+                "mv" -> toolVerb("移动", "Move", "Moving", isRunning)
+                "cp" -> toolVerb("复制", "Copy", "Copying", isRunning)
+                "mkdir" -> toolVerb("创建", "Create", "Creating", isRunning)
+                else -> toolVerb("操作", "Update", "Updating", isRunning)
             }
             val t = nonFlags.lastOrNull()?.let { basenameOfPath(it) } ?: cmd.take(24)
             Triple(ToolCategory.EDIT, verb, t to "")
@@ -721,11 +727,11 @@ private fun parseCommandPresentation(
         "curl", "wget" -> {
             val url = tokens.firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
             val host = url?.substringAfter("://")?.substringBefore('/') ?: cmd.take(28)
-            Triple(ToolCategory.WEB, "请求", host to "")
+            Triple(ToolCategory.WEB, toolVerb("请求", "Fetch", "Fetching", isRunning), host to "")
         }
         else -> {
             val shortened = shortenPathsInCommand(cmd)
-            Triple(ToolCategory.COMMAND, "运行", shortened to "")
+            Triple(ToolCategory.COMMAND, toolVerb("运行", "Run", "Running", isRunning), shortened to "")
         }
     }
 }
@@ -776,17 +782,18 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
                 if (k in skipKeys) continue
                 val v = obj.opt(k)?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
                 if (v.isEmpty()) continue
+                val isPathKey = k in setOf("Path", "path", "TargetFile", "AbsolutePath", "file_path", "filePath")
                 val label = when (k) {
-                    "Path", "path", "TargetFile", "AbsolutePath", "file_path", "filePath" -> "路径"
-                    "StartLine", "startLine" -> "起始行"
-                    "EndLine", "endLine" -> "结束行"
-                    "query", "Query" -> "检索"
-                    "pattern", "Pattern" -> "匹配"
-                    "toolSummary", "Description" -> "摘要"
-                    "Url", "url" -> "地址"
+                    "Path", "path", "TargetFile", "AbsolutePath", "file_path", "filePath" -> AppI18n.tr("路径", "Path")
+                    "StartLine", "startLine" -> AppI18n.tr("起始行", "Start")
+                    "EndLine", "endLine" -> AppI18n.tr("结束行", "End")
+                    "query", "Query" -> AppI18n.tr("检索", "Query")
+                    "pattern", "Pattern" -> AppI18n.tr("匹配", "Pattern")
+                    "toolSummary", "Description" -> AppI18n.tr("摘要", "Summary")
+                    "Url", "url" -> AppI18n.tr("地址", "URL")
                     else -> k
                 }
-                val cleanVal = if (label == "路径") cleanAndDecodePath(v) else v.take(300)
+                val cleanVal = if (isPathKey) cleanAndDecodePath(v) else v.take(300)
                 add(label to cleanVal)
             }
         }
@@ -799,10 +806,15 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
     if (tc.diffPath.isNotBlank()) {
         val base = basenameOfPath(tc.diffPath)
         val lineBadge = formatLineRangeBadge(obj, tc.locationLine)
-        val verb = if (tc.diffOld.isBlank() && tc.diffNew.isNotBlank()) "新建" else "编辑"
+        val isNew = tc.diffOld.isBlank() && tc.diffNew.isNotBlank()
+        val verbText = if (isNew) {
+            toolVerb("新建", "Create", "Creating", isRunning)
+        } else {
+            toolVerb("编辑", "Edit", "Editing", isRunning)
+        }
         return ToolPresentation(
             category = ToolCategory.EDIT,
-            verb = if (isRunning) "正在$verb" else verb,
+            verb = verbText,
             target = base,
             secondary = lineBadge,
             addedLines = added,
@@ -819,12 +831,7 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
     ).containsMatchIn(titleTrimmed)
     if (cmdFromInput.isNotEmpty() || kindLower == "execute" || kindLower == "terminal" || looksLikeShellTitle) {
         val cmd = cmdFromInput.ifEmpty { titleTrimmed }
-        val (cat, baseVerb, targetPair) = parseCommandPresentation(cmd, customSummary)
-        val verbText = when {
-            isRunning && baseVerb.isNotEmpty() -> "正在$baseVerb"
-            isRunning -> "正在执行"
-            else -> baseVerb
-        }
+        val (cat, verbText, targetPair) = parseCommandPresentation(cmd, customSummary, isRunning)
         return ToolPresentation(
             category = cat,
             verb = verbText,
@@ -847,14 +854,14 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
     if (candidatePath.isNotEmpty() && (kindLower == "read" || kindLower == "edit" || kindLower == "delete" || filePrefixMatch != null || titleTrimmed.contains("/"))) {
         val base = basenameOfPath(candidatePath)
         val lineBadge = formatLineRangeBadge(obj, tc.locationLine)
-        val (cat, baseVerb) = when (kindLower) {
-            "edit" -> ToolCategory.EDIT to "编辑"
-            "delete" -> ToolCategory.DELETE to "删除"
-            else -> ToolCategory.READ to "读取"
+        val (cat, verbText) = when (kindLower) {
+            "edit" -> ToolCategory.EDIT to toolVerb("编辑", "Edit", "Editing", isRunning)
+            "delete" -> ToolCategory.DELETE to toolVerb("删除", "Delete", "Deleting", isRunning)
+            else -> ToolCategory.READ to toolVerb("读取", "Read", "Reading", isRunning)
         }
         return ToolPresentation(
             category = cat,
-            verb = if (isRunning) "正在$baseVerb" else baseVerb,
+            verb = verbText,
             target = base,
             secondary = lineBadge,
             isRunning = isRunning,
@@ -865,10 +872,9 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
 
     // 4. Search / Web / List / Generic fallback
     if (queryFromInput.isNotEmpty() || kindLower == "search") {
-        val verb = "搜索"
         return ToolPresentation(
             category = ToolCategory.SEARCH,
-            verb = if (isRunning) "正在$verb" else verb,
+            verb = toolVerb("搜索", "Search", "Searching", isRunning),
             target = queryFromInput.ifEmpty { titleTrimmed.take(36) },
             secondary = pathFromInput.takeIf { it.isNotEmpty() }?.let { basenameOfPath(it) }.orEmpty(),
             isRunning = isRunning,
@@ -882,7 +888,7 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
         val host = u.substringAfter("://", u).substringBefore('/')
         return ToolPresentation(
             category = ToolCategory.WEB,
-            verb = if (isRunning) "正在抓取" else "抓取",
+            verb = toolVerb("抓取", "Fetch", "Fetching", isRunning),
             target = host,
             isRunning = isRunning,
             isFailed = isFailed,
@@ -898,7 +904,7 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
                 .replace("/data/adb/agy-root/", "")
                 .trim()
         )
-    }.ifEmpty { tc.kind.ifEmpty { "执行工具" } }
+    }.ifEmpty { tc.kind.ifEmpty { AppI18n.tr("执行工具", "Tool call") } }
 
     val fallbackCat = when {
         kindLower.contains("edit") -> ToolCategory.EDIT
@@ -909,7 +915,7 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
     }
     return ToolPresentation(
         category = fallbackCat,
-        verb = if (isRunning) "正在执行" else "",
+        verb = if (isRunning) AppI18n.tr("正在执行", "Running") else "",
         target = cleanTitle,
         isRunning = isRunning,
         isFailed = isFailed,
@@ -951,11 +957,11 @@ private fun buildActivitySummary(
         return if (durText.isNotEmpty()) "${stepText.take(22)} · $durText" else "$stepText…"
     }
     if (isActivelyStreaming) {
-        return if (durText.isNotEmpty()) "已运行 $durText" else "正在执行…"
+        return if (durText.isNotEmpty()) AppI18n.tr("已运行 $durText", "Running · $durText") else AppI18n.tr("正在执行…", "Running…")
     }
     val total = presentations.size
     if (total == 0) {
-        return if (durText.isNotEmpty()) "已思考 $durText" else "思考过程"
+        return if (durText.isNotEmpty()) AppI18n.tr("已思考 $durText", "Thought for $durText") else AppI18n.tr("思考过程", "Thoughts")
     }
     val editCount = presentations.count { it.category == ToolCategory.EDIT || it.category == ToolCategory.DELETE }
     val readCount = presentations.count { it.category == ToolCategory.READ || it.category == ToolCategory.LIST }
@@ -963,16 +969,14 @@ private fun buildActivitySummary(
     val cmdCount = presentations.count { it.category == ToolCategory.COMMAND || it.category == ToolCategory.PHONE }
 
     val breakdown = buildList {
-        if (readCount > 0) add("$readCount 文件")
-        if (searchCount > 0) add("$searchCount 搜索")
-        if (editCount > 0) add("$editCount 修改")
-        if (cmdCount > 0) add("$cmdCount 命令")
+        if (readCount > 0) add(AppI18n.tr("$readCount 文件", if (readCount == 1) "1 file" else "$readCount files"))
+        if (searchCount > 0) add(AppI18n.tr("$searchCount 搜索", if (searchCount == 1) "1 search" else "$searchCount searches"))
+        if (editCount > 0) add(AppI18n.tr("$editCount 修改", if (editCount == 1) "1 edit" else "$editCount edits"))
+        if (cmdCount > 0) add(AppI18n.tr("$cmdCount 命令", if (cmdCount == 1) "1 cmd" else "$cmdCount cmds"))
     }.take(2).joinToString(" · ")
 
     return buildString {
-        append("已执行 ")
-        append(total)
-        append(" 项")
+        append(AppI18n.tr("已执行 $total 项", "$total ${if (total == 1) "action" else "actions"}"))
         if (breakdown.isNotEmpty()) {
             append(" · ")
             append(breakdown)
@@ -1059,7 +1063,7 @@ fun AssistantMessageCard(
             GeminiSparkleIcon(size = 18.dp)
             val isThinkingTitle = msg.isStreaming && msg.blocks.isEmpty()
             AnimatedEllipsisText(
-                text = if (isThinkingTitle) "正在思考..." else "Antigravity",
+                text = if (isThinkingTitle) trUi("正在思考...", "Thinking...") else "Antigravity",
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = c.textSecondary,
@@ -1067,14 +1071,136 @@ fun AssistantMessageCard(
             )
         }
 
-        SelectionContainer {
+    val subagentImageMap = remember(msg.id) { mutableStateMapOf<String, List<GeneratedImageEntry>>() }
+    val hiddenImagePathsFromSubagents = remember(subagentImageMap.values.toList()) {
+        subagentImageMap.values.flatten().mapNotNull { it.imagePath }.toSet()
+    }
+    val hiddenImagePathsFromDirectTools = remember(msg.blocks) {
+        val directTools = msg.blocks.filterIsInstance<AssistantBlock.ToolCallBlock>()
+            .filter { isImageGenerationTool(it) }
+        directTools.flatMap { tc ->
+            buildList {
+                if (tc.locationPath.isNotBlank() && classifyMediaPath(tc.locationPath).first) {
+                    add(tc.locationPath.removePrefix("file://").trim())
+                }
+                Regex("""(?:file://)?(/[A-Za-z0-9._/\-\s\u4E00-\u9FFF]+?\.(?:png|jpe?g|webp))""", RegexOption.IGNORE_CASE)
+                    .findAll(tc.output)
+                    .forEach { add(it.groupValues[1].trim()) }
+            }
+        }.toSet()
+    }
+    val allDeckImagePaths = remember(hiddenImagePathsFromSubagents, hiddenImagePathsFromDirectTools) {
+        hiddenImagePathsFromSubagents + hiddenImagePathsFromDirectTools
+    }
+    val allMergedSubagentEntries = remember(subagentImageMap.values.toList(), parentSubagents) {
+        val orderedIds = parentSubagents.map { it.conversationId }
+        val known = orderedIds.flatMap { subagentImageMap[it].orEmpty() }
+        val extras = subagentImageMap.filterKeys { it !in orderedIds }.values.flatten()
+        known + extras
+    }
+    val directImageGenBlocks = remember(msg.blocks) {
+        msg.blocks.filterIsInstance<AssistantBlock.ToolCallBlock>().filter { isImageGenerationTool(it) }
+    }
+    val firstImageGenSegIdx = remember(segments, subagentImageMap.keys.toList(), directImageGenBlocks) {
+        segments.indexOfFirst { seg ->
+            seg is AssistantSegment.ActivityRun && seg.blocks.any { b ->
+                b is AssistantBlock.ToolCallBlock && (
+                    isImageGenerationTool(b) ||
+                        (SubagentInspector.isInvokeSubagentTool(b) && (
+                            b.input.contains("image-generator", ignoreCase = true) ||
+                                SubagentInspector.parseSubagentRef(b)?.conversationId in subagentImageMap
+                            ))
+                    )
+            }
+        }
+    }
+    val lastTextSegIdx = remember(segments) {
+        segments.indexOfLast { it is AssistantSegment.TextRun }
+    }
+    val hasCompletedDeckToAnchor = !msg.isStreaming &&
+        firstImageGenSegIdx >= 0 &&
+        lastTextSegIdx > firstImageGenSegIdx &&
+        (allMergedSubagentEntries.any { it.imagePath != null || it.dataUri != null } || directImageGenBlocks.isNotEmpty())
+    val interimTextIndices = remember(segments, hasCompletedDeckToAnchor, firstImageGenSegIdx, lastTextSegIdx) {
+        if (!hasCompletedDeckToAnchor) emptyList()
+        else ((firstImageGenSegIdx + 1) until lastTextSegIdx).filter { segments[it] is AssistantSegment.TextRun }
+    }
+    var showInterimTexts by remember(msg.id) { mutableStateOf(false) }
+
+    SelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 segments.forEachIndexed { segIdx, segment ->
                     val isLastSegment = segIdx == segments.lastIndex
+                    if (hasCompletedDeckToAnchor && segIdx == lastTextSegIdx) {
+                        if (allMergedSubagentEntries.isNotEmpty()) {
+                            NanoBananaEntriesDeckCard(
+                                entries = allMergedSubagentEntries,
+                                modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                            )
+                        }
+                        if (directImageGenBlocks.isNotEmpty()) {
+                            NanoBananaImageDeckCard(
+                                blocks = directImageGenBlocks,
+                                modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                            )
+                        }
+                    }
+                    if (hasCompletedDeckToAnchor && segIdx in interimTextIndices) {
+                        if (segIdx == interimTextIndices.first()) {
+                            DisableSelection {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.surfaceElevated)
+                                            .border(0.6.dp, c.border.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                                            .clickable { showInterimTexts = !showInterimTexts }
+                                            .padding(horizontal = 10.dp, vertical = 4.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(
+                                            text = trUi("过程播报 · ${interimTextIndices.size} 条", "Updates · ${interimTextIndices.size}"),
+                                            fontSize = 11.5.sp,
+                                            color = c.textMuted
+                                        )
+                                        Icon(
+                                            imageVector = if (showInterimTexts) Icons.Rounded.KeyboardArrowDown else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = c.textMuted,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    if (showInterimTexts) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(c.surfaceElevated.copy(alpha = 0.65f))
+                                                .border(0.6.dp, c.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            interimTextIndices.forEach { iIdx ->
+                                                val itSeg = segments[iIdx] as AssistantSegment.TextRun
+                                                MarkdownText(
+                                                    text = itSeg.text,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    hiddenImagePaths = allDeckImagePaths
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return@forEachIndexed
+                    }
                     when (segment) {
                         is AssistantSegment.TextRun -> MarkdownText(
                             text = segment.text,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            hiddenImagePaths = allDeckImagePaths
                         )
                         is AssistantSegment.ActivityRun -> {
                             val singleBlock = segment.blocks.singleOrNull()
@@ -1134,8 +1260,33 @@ fun AssistantMessageCard(
                                         refs = segSubagents,
                                         mode = executionMode,
                                         onInspect = { ref -> onInspectSubagent?.invoke(ref) },
+                                        onImageGenEntriesChanged = { convId, items ->
+                                            if (items.isEmpty()) subagentImageMap.remove(convId)
+                                            else subagentImageMap[convId] = items
+                                        },
                                         modifier = Modifier.padding(top = 4.dp)
                                     )
+                                }
+                                if (!hasCompletedDeckToAnchor) {
+                                    val segSubagentImgEntries = remember(segSubagents, subagentImageMap.values.toList()) {
+                                        segSubagents.flatMap { subagentImageMap[it.conversationId].orEmpty() }
+                                    }
+                                    if (segSubagentImgEntries.isNotEmpty()) {
+                                        NanoBananaEntriesDeckCard(
+                                            entries = segSubagentImgEntries,
+                                            modifier = Modifier.padding(top = 6.dp)
+                                        )
+                                    }
+                                    val segImageGens = remember(segment.blocks) {
+                                        segment.blocks.filterIsInstance<AssistantBlock.ToolCallBlock>()
+                                            .filter { isImageGenerationTool(it) }
+                                    }
+                                    if (segImageGens.isNotEmpty()) {
+                                        NanoBananaImageDeckCard(
+                                            blocks = segImageGens,
+                                            modifier = Modifier.padding(top = 6.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1152,7 +1303,7 @@ fun AssistantMessageCard(
                 if (fullText.isNotEmpty()) {
                     MessageMiniAction(
                         icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        label = if (copied) "已复制" else "复制",
+                        label = if (copied) trUi("已复制", "Copied") else trUi("复制", "Copy"),
                         tint = if (copied) c.green else c.textMuted,
                         onClick = {
                             copyTextToClipboard(context, fullText)
@@ -1162,7 +1313,7 @@ fun AssistantMessageCard(
                 }
                 MessageMiniAction(
                     icon = Icons.Rounded.Refresh,
-                    label = "重试",
+                    label = trUi("重试", "Retry"),
                     enabled = canRetry,
                     onClick = onRetry
                 )
@@ -1198,10 +1349,13 @@ private fun StandaloneThoughtCard(
     val label = when {
         isActivelyStreaming -> {
             val dur = formatActivityDuration(liveElapsedMs)
-            if (dur.isNotEmpty()) "思考中 · $dur…" else "正在思考…"
+            if (dur.isNotEmpty()) trUi("思考中 · $dur…", "Thinking · $dur…") else trUi("正在思考…", "Thinking…")
         }
-        block.durationMs >= 1000L -> "已思考 ${formatActivityDuration(block.durationMs)}"
-        else -> "思考过程"
+        block.durationMs >= 1000L -> {
+            val dur = formatActivityDuration(block.durationMs)
+            trUi("已思考 $dur", "Thought for $dur")
+        }
+        else -> trUi("思考过程", "Thoughts")
     }
     val preview = remember(block.text) { thoughtPreviewLine(block.text) }
 
@@ -1293,9 +1447,9 @@ private fun InlineThoughtNoteRow(
     val dur = formatActivityDuration(block.durationMs)
     val headline = when {
         preview.isNotEmpty() -> preview
-        isActivelyStreaming -> "正在思考…"
-        dur.isNotEmpty() -> "思考了 $dur"
-        else -> "思考"
+        isActivelyStreaming -> trUi("正在思考…", "Thinking…")
+        dur.isNotEmpty() -> trUi("思考了 $dur", "Thought $dur")
+        else -> trUi("思考", "Thought")
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1406,11 +1560,12 @@ private fun ActivityTimelineGroup(
         }
     }
 
+    val isEn = isAppEn()
     val toolBlocks = remember(blocks) { blocks.filterIsInstance<AssistantBlock.ToolCallBlock>() }
-    val presentations = remember(toolBlocks) { toolBlocks.map { presentToolCall(it) } }
+    val presentations = remember(toolBlocks, isEn) { toolBlocks.map { presentToolCall(it) } }
     val failCount = remember(presentations) { presentations.count { it.isFailed } }
     val durText = formatActivityDuration(if (isActivelyStreaming) liveElapsedMs else totalDurationMs)
-    val summaryText = remember(presentations, isActivelyStreaming, durText) {
+    val summaryText = remember(presentations, isActivelyStreaming, durText, isEn) {
         buildActivitySummary(presentations, isActivelyStreaming, durText)
     }
 
@@ -1486,7 +1641,7 @@ private fun ActivityTimelineGroup(
                         .padding(horizontal = 6.dp, vertical = 1.dp)
                 ) {
                     Text(
-                        text = "$failCount 失败",
+                        text = trUi("$failCount 失败", "$failCount failed"),
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = c.red
@@ -1604,6 +1759,7 @@ private fun SubagentGroupCard(
     refs: List<SubagentRef>,
     mode: ExecutionMode,
     onInspect: (SubagentRef) -> Unit,
+    onImageGenEntriesChanged: ((String, List<GeneratedImageEntry>) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val c = agyColors()
@@ -1625,27 +1781,62 @@ private fun SubagentGroupCard(
             SubagentCompactRow(
                 ref = ref,
                 mode = mode,
+                onImageGenEntriesChanged = onImageGenEntriesChanged,
                 onClick = { onInspect(ref) }
             )
         }
     }
 }
 
+private fun subagentItemsToDeckEntries(items: List<com.antigravity.mobile.core.SubagentImageGenItem>): List<GeneratedImageEntry> {
+    val out = mutableListOf<GeneratedImageEntry>()
+    items.forEach { item ->
+        if (item.imagePaths.isEmpty()) {
+            out += GeneratedImageEntry(
+                key = item.key,
+                prompt = item.prompt,
+                isRunning = item.isRunning,
+                isError = item.isError,
+                imagePath = null,
+                dataUri = null
+            )
+        } else {
+            item.imagePaths.forEachIndexed { idx, p ->
+                out += GeneratedImageEntry(
+                    key = "${item.key}_p$idx:$p",
+                    prompt = item.prompt,
+                    isRunning = false,
+                    isError = false,
+                    imagePath = p,
+                    dataUri = null
+                )
+            }
+        }
+    }
+    return out
+}
+
 @Composable
 private fun SubagentCompactRow(
     ref: SubagentRef,
     mode: ExecutionMode,
+    onImageGenEntriesChanged: ((String, List<GeneratedImageEntry>) -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val c = agyColors()
     var snap by remember(ref.conversationId, mode) { mutableStateOf<SubagentSnapshot?>(null) }
+    val isImgGenType = ref.typeName.contains("image-generator", ignoreCase = true) ||
+        ref.typeName.contains("image_gen", ignoreCase = true)
 
     LaunchedEffect(ref.conversationId, mode) {
         while (true) {
             val next = SubagentInspector.readSnapshot(mode, ref)
             snap = next
+            if (onImageGenEntriesChanged != null) {
+                onImageGenEntriesChanged(ref.conversationId, subagentItemsToDeckEntries(next.imageGenItems))
+            }
             if (next.isCompleted || next.isKilled) break
-            delay(2500L)
+            delay(if (isImgGenType || next.imageGenItems.isNotEmpty()) 1200L else 2500L)
         }
     }
 
@@ -1654,8 +1845,10 @@ private fun SubagentCompactRow(
     val isKilled = cur?.isKilled == true
     val isStopped = isDone || isKilled
     val durCompact = formatCompactDuration(cur?.durationMs ?: 0L)
+    val isEn = isAppEn()
     val statText = buildString {
-        if ((cur?.stepCount ?: 0) > 0) append("${cur?.stepCount}步")
+        val sc = cur?.stepCount ?: 0
+        if (sc > 0) append(if (isEn) "$sc ${if (sc == 1) "step" else "steps"}" else "${sc}步")
         if (durCompact.isNotEmpty()) {
             if (isNotEmpty()) append("·")
             append(durCompact)
@@ -1663,9 +1856,10 @@ private fun SubagentCompactRow(
         when {
             isKilled -> {
                 if (isNotEmpty()) append(" · ")
-                append(cur?.latestSummary?.takeIf { it == "运行出错" } ?: "已 kill")
+                val isErr = cur?.latestSummary == "运行出错" || cur?.latestSummary == "Error"
+                append(if (isErr) (if (isEn) "Failed" else "运行出错") else (if (isEn) "Killed" else "已 kill"))
             }
-            isEmpty() -> append(if (isDone) "完成" else "运行中")
+            isEmpty() -> append(if (isDone) (if (isEn) "Done" else "完成") else (if (isEn) "Running" else "运行中"))
         }
     }
 
@@ -1721,7 +1915,7 @@ private fun SubagentCompactRow(
             )
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = "查看对话",
+                contentDescription = trUi("查看对话", "View conversation"),
                 tint = c.textMuted.copy(alpha = 0.7f),
                 modifier = Modifier.size(14.dp)
             )
@@ -1818,7 +2012,7 @@ fun SubagentConversationSheet(
                         ) {
                             Icon(
                                 Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回上一层",
+                                contentDescription = trUi("返回上一层", "Back"),
                                 tint = c.textPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1854,12 +2048,34 @@ fun SubagentConversationSheet(
                                 }
                             }
                         }
-                        val depthPrefix = if (refStack.size > 1) "第 ${refStack.size} 层 · " else ""
+                        val depthPrefix = if (refStack.size > 1) trUi("第 ${refStack.size} 层 · ", "Level ${refStack.size} · ") else ""
                         val statusLine = when {
-                            cur == null -> "${depthPrefix}读取中…"
-                            cur.isKilled -> "${depthPrefix}${cur.latestSummary.takeIf { it == "运行出错" } ?: "已 kill"} · ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
-                            cur.isCompleted -> "${depthPrefix}已完成 · ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
-                            else -> "${depthPrefix}运行中（自动刷新）· ${cur.stepCount} 步${formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()}"
+                            cur == null -> trUi("${depthPrefix}读取中…", "${depthPrefix}Loading…")
+                            cur.isKilled -> {
+                                val kLabel = if (cur.latestSummary == "运行出错" || cur.latestSummary == "Error") trUi("运行出错", "Failed") else trUi("已 kill", "Killed")
+                                val durPart = formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                                val stepsEn = "${cur.stepCount} ${if (cur.stepCount == 1) "step" else "steps"}"
+                                trUi(
+                                    "${depthPrefix}$kLabel · ${cur.stepCount} 步$durPart",
+                                    "${depthPrefix}$kLabel · $stepsEn$durPart"
+                                )
+                            }
+                            cur.isCompleted -> {
+                                val durPart = formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                                val stepsEn = "${cur.stepCount} ${if (cur.stepCount == 1) "step" else "steps"}"
+                                trUi(
+                                    "${depthPrefix}已完成 · ${cur.stepCount} 步$durPart",
+                                    "${depthPrefix}Completed · $stepsEn$durPart"
+                                )
+                            }
+                            else -> {
+                                val durPart = formatActivityDuration(cur.durationMs).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                                val stepsEn = "${cur.stepCount} ${if (cur.stepCount == 1) "step" else "steps"}"
+                                trUi(
+                                    "${depthPrefix}运行中（自动刷新）· ${cur.stepCount} 步$durPart",
+                                    "${depthPrefix}Running (auto-refresh) · $stepsEn$durPart"
+                                )
+                            }
                         }
                         Text(
                             text = statusLine,
@@ -1874,10 +2090,10 @@ fun SubagentConversationSheet(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     IconButton(onClick = { manualTick++ }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Refresh, contentDescription = trUi("刷新", "Refresh"), tint = c.textSecondary, modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Close, contentDescription = trUi("关闭", "Close"), tint = c.textSecondary, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -1892,7 +2108,7 @@ fun SubagentConversationSheet(
                 }
                 cur.steps.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-                        Text(cur.error ?: "子智能体正在初始化…", fontSize = 13.sp, color = c.textMuted)
+                        Text(cur.error ?: trUi("子智能体正在初始化…", "Initializing subagent…"), fontSize = 13.sp, color = c.textMuted)
                     }
                 }
                 else -> {
@@ -1902,6 +2118,15 @@ fun SubagentConversationSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(vertical = 4.dp)
                     ) {
+                        val sheetDeckEntries = subagentItemsToDeckEntries(cur.imageGenItems)
+                        if (sheetDeckEntries.isNotEmpty()) {
+                            item(key = "__subagent_image_deck__") {
+                                NanoBananaEntriesDeckCard(
+                                    entries = sheetDeckEntries,
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)
+                                )
+                            }
+                        }
                         items(cur.steps, key = { it.id }) { step ->
                             var expanded by remember(step.id) { mutableStateOf(false) }
                             when (step.kind) {
@@ -1915,7 +2140,7 @@ fun SubagentConversationSheet(
                                             .padding(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Text("任务指令", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
+                                        Text(trUi("任务指令", "Task prompt"), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
                                         Text(
                                             text = step.detail,
                                             fontSize = 12.5.sp,
@@ -2006,7 +2231,7 @@ fun SubagentConversationSheet(
                                             .padding(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Text("子智能体汇报", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
+                                        Text(trUi("子智能体汇报", "Subagent report"), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
                                         MarkdownText(text = step.detail, modifier = Modifier.fillMaxWidth())
                                     }
                                 }
@@ -2029,8 +2254,14 @@ fun SubagentConversationSheet(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
+                                                val localizedStatusTitle = when (step.title) {
+                                                    "已 kill" -> trUi("已 kill", "Killed")
+                                                    "运行出错" -> trUi("运行出错", "Failed")
+                                                    "已完成" -> trUi("已完成", "Completed")
+                                                    else -> step.title
+                                                }
                                                 Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
-                                                Text(step.title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = tint)
+                                                Text(localizedStatusTitle, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = tint)
                                             }
                                             if (step.isError && step.detail.isNotBlank()) {
                                                 Text(
@@ -2056,7 +2287,7 @@ fun SubagentConversationSheet(
 }
 
 @Composable
-private fun MiniCopyChip(textToCopy: String, label: String = "复制") {
+private fun MiniCopyChip(textToCopy: String, label: String = trUi("复制", "Copy")) {
     val c = agyColors()
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
@@ -2087,7 +2318,7 @@ private fun MiniCopyChip(textToCopy: String, label: String = "复制") {
             modifier = Modifier.size(11.dp)
         )
         Text(
-            text = if (copied) "已复制" else label,
+            text = if (copied) trUi("已复制", "Copied") else label,
             fontSize = 10.sp,
             color = if (copied) c.green else c.textMuted
         )
@@ -2248,7 +2479,7 @@ private fun ToolStepRow(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("命令", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
+                        Text(trUi("命令", "Command"), fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
                         MiniCopyChip(textToCopy = pres.commandText)
                     }
                     Text(
@@ -2328,7 +2559,7 @@ private fun ToolStepRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f).padding(end = 6.dp)
                         )
-                        MiniCopyChip(textToCopy = decodedDiffPath, label = "路径")
+                        MiniCopyChip(textToCopy = decodedDiffPath, label = trUi("路径", "Path"))
                     }
                     val oldLines = tc.diffOld.lines().filter { it.isNotEmpty() }
                     val newLines = tc.diffNew.lines().filter { it.isNotEmpty() }
@@ -2353,7 +2584,10 @@ private fun ToolStepRow(
                         }
                         if (oldLines.size > 40) {
                             Text(
-                                text = "… 已省略 ${oldLines.size - 40} 行旧内容",
+                                text = trUi(
+                                    "… 已省略 ${oldLines.size - 40} 行旧内容",
+                                    "… ${oldLines.size - 40} removed lines omitted"
+                                ),
                                 fontSize = 10.5.sp,
                                 color = c.textMuted,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
@@ -2374,7 +2608,10 @@ private fun ToolStepRow(
                         }
                         if (newLines.size > 60) {
                             Text(
-                                text = "… 已省略 ${newLines.size - 60} 行新内容",
+                                text = trUi(
+                                    "… 已省略 ${newLines.size - 60} 行新内容",
+                                    "… ${newLines.size - 60} added lines omitted"
+                                ),
                                 fontSize = 10.5.sp,
                                 color = c.textMuted,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
@@ -2393,7 +2630,7 @@ private fun ToolStepRow(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("输出", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
+                        Text(trUi("输出", "Output"), fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
                         MiniCopyChip(textToCopy = tc.output)
                     }
                     Text(
@@ -2430,7 +2667,7 @@ private fun PlanCard(items: List<PlanItem>) {
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "执行计划",
+                text = trUi("执行计划", "Plan"),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = c.accent
@@ -2484,7 +2721,7 @@ fun PermissionApprovalDialog(
         containerColor = c.surfaceElevated,
         titleContentColor = c.textPrimary,
         textContentColor = c.textSecondary,
-        title = { Text("需要确认操作", fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        title = { Text(trUi("需要确认操作", "Permission required"), fontSize = 18.sp, fontWeight = FontWeight.Medium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(req.title, fontSize = 14.sp, color = c.textPrimary)
@@ -2520,7 +2757,7 @@ fun PermissionApprovalDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = { onSelect(null) }) { Text("取消", color = c.textSecondary) }
+            TextButton(onClick = { onSelect(null) }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
         }
     )
 }
@@ -2529,7 +2766,7 @@ fun PermissionApprovalDialog(
 private fun EffortParticleSlider(
     choices: List<ConfigChoice>,
     currentValue: String,
-    title: String = "推理强度",
+    title: String = trUi("推理强度", "Reasoning effort"),
     onSelect: (String) -> Unit
 ) {
     val c = agyColors()
@@ -3043,7 +3280,7 @@ fun ModelDropdownPopup(
                     ) {
                         if (modelOpt == null || modelOpt.choices.isEmpty()) {
                             Text(
-                                text = "引擎就绪后可切换模型与推理强度",
+                                text = trUi("引擎就绪后可切换模型与推理强度", "Models and reasoning effort available when ready"),
                                 fontSize = 12.sp,
                                 color = c.textMuted,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
@@ -3120,14 +3357,14 @@ fun ModelDropdownPopup(
                     val sliderOnSelect: (String) -> Unit
                     when {
                         thoughtOpt != null && thoughtOpt.choices.isNotEmpty() -> {
-                            sliderTitle = "推理强度"
+                            sliderTitle = trUi("推理强度", "Reasoning effort")
                             sliderChoices = thoughtOpt.choices
                             sliderCurrent = thoughtOpt.currentValue
                             sliderOnSelect = { valId -> onSelectOption(thoughtOpt.id, valId) }
                         }
                         isOrchestratorSelected && onSelectOrchestratorEffort != null -> {
                             val plannerBase = OrchestratorModelCatalog.resolvePlannerBase(activeModelVal, orchestratorPlanner)
-                            sliderTitle = "编排推理强度"
+                            sliderTitle = trUi("编排推理强度", "Orchestrator effort")
                             sliderChoices = remember(plannerBase, availableModels) {
                                 OrchestratorModelCatalog.effortChoicesForBase(plannerBase, availableModels)
                             }
@@ -3137,7 +3374,7 @@ fun ModelDropdownPopup(
                             sliderOnSelect = onSelectOrchestratorEffort
                         }
                         activeModelVal.isNotBlank() && !isOrchestratorSelected -> {
-                            sliderTitle = "推理强度"
+                            sliderTitle = trUi("推理强度", "Reasoning effort")
                             sliderChoices = remember(activeModelVal, availableModels) {
                                 OrchestratorModelCatalog.effortChoicesForBase(activeModelVal, availableModels)
                             }
@@ -3147,7 +3384,7 @@ fun ModelDropdownPopup(
                             sliderOnSelect = { valId -> onSelectOption("thought_level", valId) }
                         }
                         else -> {
-                            sliderTitle = "推理强度"
+                            sliderTitle = trUi("推理强度", "Reasoning effort")
                             sliderChoices = emptyList()
                             sliderCurrent = ""
                             sliderOnSelect = {}
@@ -3256,7 +3493,7 @@ fun ElicitationFormDialog(
         containerColor = c.surfaceElevated,
         titleContentColor = c.textPrimary,
         textContentColor = c.textSecondary,
-        title = { Text("请补充信息", fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        title = { Text(trUi("请补充信息", "Additional input needed"), fontSize = 18.sp, fontWeight = FontWeight.Medium) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -3357,7 +3594,7 @@ fun ElicitationFormDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(if (checked) "是" else "否", fontSize = 13.5.sp, color = c.textPrimary)
+                                    Text(if (checked) trUi("是", "Yes") else trUi("否", "No"), fontSize = 13.5.sp, color = c.textPrimary)
                                     Switch(
                                         checked = checked,
                                         onCheckedChange = { boolValues[field.key] = it },
@@ -3395,10 +3632,10 @@ fun ElicitationFormDialog(
                 },
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-            ) { Text("提交") }
+            ) { Text(trUi("提交", "Submit")) }
         },
         dismissButton = {
-            TextButton(onClick = onCancel) { Text("取消", color = c.textSecondary) }
+            TextButton(onClick = onCancel) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
         }
     )
 }
@@ -3445,7 +3682,7 @@ fun ContextUsageSheet(
                 .padding(bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("上下文与用量统计", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+            Text(trUi("上下文与用量统计", "Context & Usage"), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
 
             // 1. Context window occupancy
             Column(
@@ -3465,7 +3702,7 @@ fun ContextUsageSheet(
                         text = if (maxTokens > 0L) {
                             "${formatCompactTokens(usedTokens)} / ${formatCompactTokens(maxTokens)} Tokens"
                         } else {
-                            "等待首轮对话上报窗口容量"
+                            trUi("等待首轮对话上报窗口容量", "Waiting for first turn to report window")
                         },
                         fontSize = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
@@ -3494,13 +3731,17 @@ fun ContextUsageSheet(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "已用 ${formatExactTokens(usedTokens)}",
+                        text = trUi("已用 ${formatExactTokens(usedTokens)}", "Used ${formatExactTokens(usedTokens)}"),
                         fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         color = c.textMuted
                     )
                     Text(
-                        text = if (maxTokens > 0L) "剩余 ${formatExactTokens(remainingTokens)}" else "剩余 --",
+                        text = if (maxTokens > 0L) {
+                            trUi("剩余 ${formatExactTokens(remainingTokens)}", "Left ${formatExactTokens(remainingTokens)}")
+                        } else {
+                            trUi("剩余 --", "Left --")
+                        },
                         fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         color = c.textMuted
@@ -3524,19 +3765,27 @@ fun ContextUsageSheet(
                     String.format(java.util.Locale.US, "%.1fs", usageStats.lastDurationMs / 1000.0)
                 } else "--"
 
-                val avgSpeedSub = if (usageStats.speedCount > 0) {
-                    "均值 ${String.format(java.util.Locale.US, "%.1f", usageStats.avgTokensPerSec)}"
-                } else "均值 --"
+                val avgSpeedSub = if (usageStats.weightedSpeedMs > 0L && usageStats.speedCount > 0) {
+                    trUi(
+                        "均值 ${String.format(java.util.Locale.US, "%.1f", usageStats.avgTokensPerSec)}",
+                        "Avg ${String.format(java.util.Locale.US, "%.1f", usageStats.avgTokensPerSec)}"
+                    )
+                } else trUi("均值 --", "Avg --")
                 val avgTtftSub = if (usageStats.ttftCount > 0) {
-                    "均值 ${String.format(java.util.Locale.US, "%.2fs", usageStats.avgTtftMs / 1000.0)}"
-                } else "均值 --"
+                    trUi(
+                        "均值 ${String.format(java.util.Locale.US, "%.2fs", usageStats.avgTtftMs / 1000.0)}",
+                        "Avg ${String.format(java.util.Locale.US, "%.2fs", usageStats.avgTtftMs / 1000.0)}"
+                    )
+                } else trUi("均值 --", "Avg --")
                 val sampleRounds = maxOf(usageStats.speedCount, usageStats.ttftCount)
-                val roundsSub = if (sampleRounds > 0) "共 $sampleRounds 轮" else ""
+                val roundsSub = if (sampleRounds > 0) {
+                    trUi("共 $sampleRounds 轮", if (sampleRounds == 1) "1 turn" else "$sampleRounds turns")
+                } else ""
 
                 listOf(
-                    Triple("生成速度", speedText, avgSpeedSub),
-                    Triple("首字延迟", ttftText, avgTtftSub),
-                    Triple("本轮耗时", durText, roundsSub)
+                    Triple(trUi("生成速度", "Speed"), speedText, avgSpeedSub),
+                    Triple(trUi("首字延迟", "TTFT"), ttftText, avgTtftSub),
+                    Triple(trUi("本轮耗时", "Duration"), durText, roundsSub)
                 ).forEach { (title, value, sub) ->
                     Column(
                         modifier = Modifier
@@ -3577,7 +3826,7 @@ fun ContextUsageSheet(
                     .padding(horizontal = 12.dp, vertical = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Text("Token 明细", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.accent)
+                Text(trUi("Token 明细", "Token breakdown"), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.accent)
                 @Composable
                 fun tokenRow(label: String, value: String) {
                     Row(
@@ -3597,16 +3846,16 @@ fun ContextUsageSheet(
                 }
 
                 tokenRow(
-                    "本轮输入",
+                    trUi("本轮输入", "Turn input"),
                     if (usageStats.lastInputTokens > 0L) formatExactTokens(usageStats.lastInputTokens) else "--"
                 )
                 tokenRow(
-                    if (usageStats.speedIsEstimated) "本轮输出 (估算)" else "本轮输出",
+                    if (usageStats.speedIsEstimated) trUi("本轮输出 (估算)", "Turn output (est.)") else trUi("本轮输出", "Turn output"),
                     if (usageStats.lastOutputTokens > 0L) formatExactTokens(usageStats.lastOutputTokens) else "--"
                 )
                 if (usageStats.lastThoughtTokens > 0L) {
                     tokenRow(
-                        if (usageStats.speedIsEstimated) "思考推理 (估算)" else "思考推理",
+                        if (usageStats.speedIsEstimated) trUi("思考推理 (估算)", "Reasoning (est.)") else trUi("思考推理", "Reasoning"),
                         formatExactTokens(usageStats.lastThoughtTokens)
                     )
                 }
@@ -3616,14 +3865,14 @@ fun ContextUsageSheet(
                         (usageStats.lastCachedReadTokens.toDouble() / promptTotal.toDouble() * 100.0).coerceIn(0.0, 100.0)
                     } else 0.0
                     tokenRow(
-                        "缓存命中",
+                        trUi("缓存命中", "Cache hit"),
                         String.format(java.util.Locale.US, "%.1f%%", hitRatePct)
                     )
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.6f))
                 val cumulative = if (usageStats.sessionTotalTokens > 0L) usageStats.sessionTotalTokens else usedTokens
                 tokenRow(
-                    "会话累计",
+                    trUi("会话累计", "Session total"),
                     if (cumulative > 0L) "${formatCompactTokens(cumulative)} (${formatExactTokens(cumulative)})" else "--"
                 )
             }
@@ -3643,7 +3892,7 @@ fun ContextUsageSheet(
                         .appleSpringPress(pressedScale = 0.96f) { dismiss() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("关闭", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                    Text(trUi("关闭", "Close"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                 }
 
                 Box(
@@ -3659,7 +3908,7 @@ fun ContextUsageSheet(
                         ) { dismiss { onCompact() } },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("压缩上下文 (/compact)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent, maxLines = 1)
+                    Text(trUi("压缩上下文 (/compact)", "Compact (/compact)"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent, maxLines = 1)
                 }
             }
         }
@@ -3698,7 +3947,7 @@ fun SessionActionSheet(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = session.cwd.ifBlank { "默认工作区" },
+                    text = session.cwd.ifBlank { trUi("默认工作区", "Default workspace") },
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = c.textMuted,
@@ -3723,7 +3972,7 @@ fun SessionActionSheet(
                 ) {
                     Icon(Icons.Rounded.PushPin, contentDescription = null, tint = c.accent, modifier = Modifier.size(19.dp))
                     Text(
-                        text = if (session.isPinned) "取消置顶" else "置顶对话",
+                        text = if (session.isPinned) trUi("取消置顶", "Unpin") else trUi("置顶对话", "Pin chat"),
                         fontSize = 14.5.sp,
                         color = c.textPrimary
                     )
@@ -3738,7 +3987,7 @@ fun SessionActionSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(19.dp))
-                    Text("重命名", fontSize = 14.5.sp, color = c.textPrimary)
+                    Text(trUi("重命名", "Rename"), fontSize = 14.5.sp, color = c.textPrimary)
                 }
                 HorizontalDivider(thickness = 0.6.dp, color = c.border, modifier = Modifier.padding(horizontal = 16.dp))
                 Row(
@@ -3750,7 +3999,7 @@ fun SessionActionSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = c.red, modifier = Modifier.size(19.dp))
-                    Text("删除对话", fontSize = 14.5.sp, color = c.red)
+                    Text(trUi("删除对话", "Delete chat"), fontSize = 14.5.sp, color = c.red)
                 }
             }
         }
@@ -3771,13 +4020,13 @@ fun RenameSessionDialog(
         shape = RoundedCornerShape(28.dp),
         containerColor = c.surfaceElevated,
         titleContentColor = c.textPrimary,
-        title = { Text("重命名对话", fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        title = { Text(trUi("重命名对话", "Rename conversation"), fontSize = 18.sp, fontWeight = FontWeight.Medium) },
         text = {
             OutlinedTextField(
                 value = titleInput,
                 onValueChange = { titleInput = it },
                 singleLine = true,
-                label = { Text("对话标题") },
+                label = { Text(trUi("对话标题", "Title")) },
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             )
@@ -3787,10 +4036,10 @@ fun RenameSessionDialog(
                 onClick = { onConfirm(titleInput) },
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-            ) { Text("保存") }
+            ) { Text(trUi("保存", "Save")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) }
+            TextButton(onClick = onDismiss) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
         }
     )
 }
@@ -3809,10 +4058,13 @@ fun DeleteSessionConfirmDialog(
         containerColor = c.surfaceElevated,
         titleContentColor = c.textPrimary,
         textContentColor = c.textSecondary,
-        title = { Text("删除对话", fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        title = { Text(trUi("删除对话", "Delete conversation"), fontSize = 18.sp, fontWeight = FontWeight.Medium) },
         text = {
             Text(
-                text = "确定要删除「${session.title}」吗？该对话的本地记录也会一并清除。",
+                text = trUi(
+                    "确定要删除「${session.title}」吗？该对话的本地记录也会一并清除。",
+                    "Delete \"${session.title}\"? Local history for this conversation will also be removed."
+                ),
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 color = c.textSecondary
@@ -3823,10 +4075,10 @@ fun DeleteSessionConfirmDialog(
                 onClick = onConfirm,
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = c.redBg, contentColor = c.red)
-            ) { Text("删除") }
+            ) { Text(trUi("删除", "Delete")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) }
+            TextButton(onClick = onDismiss) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
         }
     )
 }
@@ -3864,7 +4116,7 @@ fun CliUpdateSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("版本", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+            Text(trUi("版本", "Versions"), fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
 
             // Option 1: App Version (GitHub Releases)
             val appChevronRot by animateFloatAsState(
@@ -3911,7 +4163,7 @@ fun CliUpdateSheet(
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("应用版本", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                            Text(trUi("应用版本", "App version"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                             Text(
                                 text = "v${appUpdate.currentVersion}",
                                 fontSize = 12.sp,
@@ -3932,7 +4184,7 @@ fun CliUpdateSheet(
                                     .padding(horizontal = 8.dp, vertical = 2.5.dp)
                             ) {
                                 Text(
-                                    text = "新版本 v${appUpdate.latestVersion}",
+                                    text = trUi("新版本 v${appUpdate.latestVersion}", "Update v${appUpdate.latestVersion}"),
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = c.onAccentContainer
@@ -3940,7 +4192,7 @@ fun CliUpdateSheet(
                             }
                         } else if (appUpdate.isChecking) {
                             AnimatedEllipsisText(
-                                text = "检查中…",
+                                text = trUi("检查中…", "Checking…"),
                                 fontSize = 11.5.sp,
                                 color = c.textMuted
                             )
@@ -3976,7 +4228,7 @@ fun CliUpdateSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("当前安装", fontSize = 13.sp, color = c.textSecondary)
+                            Text(trUi("当前安装", "Installed"), fontSize = 13.sp, color = c.textSecondary)
                             Text(
                                 text = "v${appUpdate.currentVersion}",
                                 fontSize = 13.5.sp,
@@ -3990,10 +4242,10 @@ fun CliUpdateSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("GitHub 最新", fontSize = 13.sp, color = c.textSecondary)
+                            Text(trUi("GitHub 最新", "Latest on GitHub"), fontSize = 13.sp, color = c.textSecondary)
                             AnimatedEllipsisText(
                                 text = appUpdate.latestVersion?.let { "v$it" }
-                                    ?: if (appUpdate.isChecking) "检查中..." else "未检查",
+                                    ?: if (appUpdate.isChecking) trUi("检查中...", "Checking...") else trUi("未检查", "Not checked"),
                                 fontSize = 13.5.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Medium,
@@ -4044,14 +4296,14 @@ fun CliUpdateSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "更新详情",
+                                    text = trUi("更新详情", "Release notes"),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = c.textPrimary
                                 )
                                 if (appUpdate.releases.size > 1) {
                                     Text(
-                                        text = if (showAllAppReleases) "收起更早" else "更早版本",
+                                        text = if (showAllAppReleases) trUi("收起更早", "Hide older") else trUi("更早版本", "Older"),
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = c.accent,
@@ -4076,7 +4328,7 @@ fun CliUpdateSheet(
                                             color = c.accent
                                         )
                                         AnimatedEllipsisText(
-                                            text = "正在读取应用更新详情…",
+                                            text = trUi("正在读取应用更新详情…", "Loading release notes…"),
                                             fontSize = 12.sp,
                                             color = c.textMuted
                                         )
@@ -4123,7 +4375,7 @@ fun CliUpdateSheet(
                                                 }
                                                 if (visibleItems.isEmpty()) {
                                                     Text(
-                                                        text = "暂无更新说明",
+                                                        text = trUi("暂无更新说明", "No release notes"),
                                                         fontSize = 12.sp,
                                                         color = c.textMuted
                                                     )
@@ -4158,7 +4410,7 @@ fun CliUpdateSheet(
                                                                 )
                                                                 if (canToggle) {
                                                                     Text(
-                                                                        text = if (itemExpanded) "收起" else "展开",
+                                                                        text = if (itemExpanded) trUi("收起", "Less") else trUi("展开", "More"),
                                                                         fontSize = 11.5.sp,
                                                                         fontWeight = FontWeight.Medium,
                                                                         color = c.accent,
@@ -4171,7 +4423,7 @@ fun CliUpdateSheet(
                                                 }
                                                 if (limitItems) {
                                                     Text(
-                                                        text = "展开其余 ${rel.items.size - 6} 条",
+                                                        text = trUi("展开其余 ${rel.items.size - 6} 条", "Show ${rel.items.size - 6} more"),
                                                         fontSize = 11.5.sp,
                                                         fontWeight = FontWeight.Medium,
                                                         color = c.accent,
@@ -4186,7 +4438,11 @@ fun CliUpdateSheet(
                                 }
                                 else -> {
                                     Text(
-                                        text = if (!appUpdate.errorMessage.isNullOrBlank()) "读取失败，请点下方重试" else "暂无发布记录",
+                                        text = if (!appUpdate.errorMessage.isNullOrBlank()) {
+                                            trUi("读取失败，请点下方重试", "Failed to load. Tap below to retry.")
+                                        } else {
+                                            trUi("暂无发布记录", "No releases found")
+                                        },
                                         fontSize = 12.sp,
                                         color = c.textMuted
                                     )
@@ -4214,7 +4470,7 @@ fun CliUpdateSheet(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     AnimatedEllipsisText(
-                                        text = "正在下载 $pct%",
+                                        text = trUi("正在下载 $pct%", "Downloading $pct%"),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = c.onAccent,
@@ -4233,7 +4489,7 @@ fun CliUpdateSheet(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "安装新版本 v${appUpdate.latestVersion}",
+                                        text = trUi("安装新版本 v${appUpdate.latestVersion}", "Install v${appUpdate.latestVersion}"),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = c.onAccent
@@ -4252,7 +4508,7 @@ fun CliUpdateSheet(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "下载并安装 v${appUpdate.latestVersion}$sizeLabel",
+                                        text = trUi("下载并安装 v${appUpdate.latestVersion}$sizeLabel", "Download & install v${appUpdate.latestVersion}$sizeLabel"),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = c.onAccent
@@ -4271,7 +4527,7 @@ fun CliUpdateSheet(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     AnimatedEllipsisText(
-                                        text = if (appUpdate.isChecking) "正在检查..." else "检查更新",
+                                        text = if (appUpdate.isChecking) trUi("正在检查...", "Checking...") else trUi("检查更新", "Check for updates"),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = c.onAccent,
@@ -4301,7 +4557,7 @@ fun CliUpdateSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "在 GitHub 查看发布页",
+                                    text = trUi("在 GitHub 查看发布页", "View releases on GitHub"),
                                     fontSize = 12.sp,
                                     color = c.textSecondary
                                 )
@@ -4356,7 +4612,7 @@ fun CliUpdateSheet(
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("内核版本", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                            Text(trUi("内核版本", "CLI kernel version"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -4374,7 +4630,7 @@ fun CliUpdateSheet(
                                         .padding(horizontal = 6.dp, vertical = 1.dp)
                                 ) {
                                     Text(
-                                        text = if (state.isHotUpdated) "热更新版" else "内置版",
+                                        text = if (state.isHotUpdated) trUi("热更新版", "Hot-updated") else trUi("内置版", "Bundled"),
                                         fontSize = 9.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = if (state.isHotUpdated) c.onAccentContainer else c.textSecondary
@@ -4387,7 +4643,30 @@ fun CliUpdateSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (state.hasUpdate && state.latestVersion != null) {
+                        if (state.isKernelMissing) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (state.isUpdating) 0.5f else 1f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable(enabled = !state.isUpdating) { onStartUpdate(true) }
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedEllipsisText(
+                                    text = when {
+                                        state.isUpdating -> trUi("正在下载内核...", "Downloading kernel...")
+                                        state.latestVersion != null -> trUi("下载官方内核 v${state.latestVersion}", "Download kernel v${state.latestVersion}")
+                                        else -> trUi("下载官方 CLI 内核", "Download official CLI kernel")
+                                    },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent,
+                                    animate = state.isUpdating
+                                )
+                            }
+                        } else if (state.hasUpdate && state.latestVersion != null) {
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
@@ -4395,7 +4674,7 @@ fun CliUpdateSheet(
                                     .padding(horizontal = 8.dp, vertical = 2.5.dp)
                             ) {
                                 Text(
-                                    text = "新版本 v${state.latestVersion}",
+                                    text = trUi("新版本 v${state.latestVersion}", "Update v${state.latestVersion}"),
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = c.onAccentContainer
@@ -4403,7 +4682,7 @@ fun CliUpdateSheet(
                             }
                         } else if (state.isChecking) {
                             AnimatedEllipsisText(
-                                text = "检查中…",
+                                text = trUi("检查中…", "Checking…"),
                                 fontSize = 11.5.sp,
                                 color = c.textMuted
                             )
@@ -4437,7 +4716,7 @@ fun CliUpdateSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("当前内核", fontSize = 13.sp, color = c.textSecondary)
+                            Text(trUi("当前内核", "Current kernel"), fontSize = 13.sp, color = c.textSecondary)
                             Text(
                                 text = "v${state.currentVersion}",
                                 fontSize = 13.5.sp,
@@ -4452,9 +4731,10 @@ fun CliUpdateSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("官方最新", fontSize = 13.sp, color = c.textSecondary)
+                            Text(trUi("官方最新", "Official latest"), fontSize = 13.sp, color = c.textSecondary)
                             AnimatedEllipsisText(
-                                text = state.latestVersion?.let { "v$it" } ?: if (state.isChecking) "检查中..." else "未检查",
+                                text = state.latestVersion?.let { "v$it" }
+                                    ?: if (state.isChecking) trUi("检查中...", "Checking...") else trUi("未检查", "Not checked"),
                                 fontSize = 13.5.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Medium,
@@ -4492,7 +4772,10 @@ fun CliUpdateSheet(
                         }
 
                         Text(
-                            text = "直接从 Google 官方更新源拉取 Android ARM64 原生内核并校验 SHA-512，无需重新安装 APK 即可热切换。",
+                            text = trUi(
+                                "直接从 Google 官方更新源拉取 Android ARM64 原生内核并校验 SHA-512，无需重新安装 APK 即可热切换。",
+                                "Downloads the native Android ARM64 kernel directly from Google's official feed with SHA-512 verification. Hot-swaps without reinstalling the APK."
+                            ),
                             fontSize = 11.5.sp,
                             lineHeight = 17.sp,
                             color = c.textMuted
@@ -4502,8 +4785,9 @@ fun CliUpdateSheet(
                         var showAllVersions by remember { mutableStateOf(false) }
                         var showRawEnglish by remember { mutableStateOf(false) }
                         var expandLatestItems by remember { mutableStateOf(false) }
-                        val hasAnyZh = remember(state.changelogSections) {
-                            state.changelogSections.any { it.zhItems.isNotEmpty() }
+                        val isEn = isAppEn()
+                        val hasAnyZh = remember(state.changelogSections, isEn) {
+                            !isEn && state.changelogSections.any { it.zhItems.isNotEmpty() }
                         }
                         Column(
                             modifier = Modifier
@@ -4523,12 +4807,12 @@ fun CliUpdateSheet(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "更新详情",
+                                        text = trUi("更新详情", "Release notes"),
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = c.textPrimary
                                     )
-                                    if (state.isLoadingChangelog && state.changelogSections.isNotEmpty() && !hasAnyZh) {
+                                    if (!isEn && state.isLoadingChangelog && state.changelogSections.isNotEmpty() && !hasAnyZh) {
                                         AnimatedEllipsisText(
                                             text = "生成中文摘要中…",
                                             fontSize = 11.sp,
@@ -4555,7 +4839,7 @@ fun CliUpdateSheet(
                                     }
                                     if (state.changelogSections.size > 1) {
                                         Text(
-                                            text = if (showAllVersions) "收起更早" else "更早版本",
+                                            text = if (showAllVersions) trUi("收起更早", "Hide older") else trUi("更早版本", "Older"),
                                             fontSize = 11.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = c.accent,
@@ -4581,7 +4865,7 @@ fun CliUpdateSheet(
                                             color = c.accent
                                         )
                                         AnimatedEllipsisText(
-                                            text = "正在读取内核更新日志…",
+                                            text = trUi("正在读取内核更新日志…", "Loading kernel changelog…"),
                                             fontSize = 12.sp,
                                             color = c.textMuted
                                         )
@@ -4598,7 +4882,10 @@ fun CliUpdateSheet(
                                     val topSec = state.changelogSections.first()
                                     if (AgyBinaryResolver.compareSemVer(state.currentVersion, topSec.version) > 0) {
                                         Text(
-                                            text = "v${state.currentVersion} 暂无单独条目，以下为最近记录的 v${topSec.version} 变更",
+                                            text = trUi(
+                                                "v${state.currentVersion} 暂无单独条目，以下为最近记录的 v${topSec.version} 变更",
+                                                "No separate entry for v${state.currentVersion}; showing latest notes for v${topSec.version}."
+                                            ),
                                             fontSize = 11.5.sp,
                                             color = c.textMuted
                                         )
@@ -4616,7 +4903,7 @@ fun CliUpdateSheet(
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         displayedSections.forEachIndexed { secIdx, sec ->
-                                            val sourceItems = if (!showRawEnglish && sec.zhItems.isNotEmpty()) {
+                                            val sourceItems = if (!isEn && !showRawEnglish && sec.zhItems.isNotEmpty()) {
                                                 sec.zhItems
                                             } else {
                                                 sec.items
@@ -4669,7 +4956,7 @@ fun CliUpdateSheet(
                                                             )
                                                             if (canToggle) {
                                                                 Text(
-                                                                    text = if (itemExpanded) "收起" else "展开",
+                                                                    text = if (itemExpanded) trUi("收起", "Less") else trUi("展开", "More"),
                                                                     fontSize = 11.5.sp,
                                                                     fontWeight = FontWeight.Medium,
                                                                     color = c.accent,
@@ -4681,7 +4968,7 @@ fun CliUpdateSheet(
                                                 }
                                                 if (limitItems) {
                                                     Text(
-                                                        text = "展开其余 ${sourceItems.size - 5} 条",
+                                                        text = trUi("展开其余 ${sourceItems.size - 5} 条", "Show ${sourceItems.size - 5} more"),
                                                         fontSize = 11.5.sp,
                                                         fontWeight = FontWeight.Medium,
                                                         color = c.accent,
@@ -4696,7 +4983,7 @@ fun CliUpdateSheet(
                                 }
                                 else -> {
                                     Text(
-                                        text = "暂无更新记录",
+                                        text = trUi("暂无更新记录", "No changelog entries"),
                                         fontSize = 12.sp,
                                         color = c.textMuted
                                     )
@@ -4704,7 +4991,30 @@ fun CliUpdateSheet(
                             }
                         }
 
-                        if (state.hasUpdate && state.latestVersion != null) {
+                        if (state.isKernelMissing) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (state.isUpdating) 0.5f else 1f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable(enabled = !state.isUpdating) { onStartUpdate(true) }
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedEllipsisText(
+                                    text = when {
+                                        state.isUpdating -> trUi("正在下载内核...", "Downloading kernel...")
+                                        state.latestVersion != null -> trUi("下载官方内核 v${state.latestVersion}", "Download kernel v${state.latestVersion}")
+                                        else -> trUi("下载官方 CLI 内核", "Download official CLI kernel")
+                                    },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent,
+                                    animate = state.isUpdating
+                                )
+                            }
+                        } else if (state.hasUpdate && state.latestVersion != null) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -4716,7 +5026,7 @@ fun CliUpdateSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 AnimatedEllipsisText(
-                                    text = if (state.isUpdating) "正在更新..." else "一键更新至 v${state.latestVersion}",
+                                    text = if (state.isUpdating) trUi("正在更新...", "Updating...") else trUi("一键更新至 v${state.latestVersion}", "Update to v${state.latestVersion}"),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = c.onAccent,
@@ -4735,7 +5045,7 @@ fun CliUpdateSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 AnimatedEllipsisText(
-                                    text = if (state.isChecking) "正在检查..." else "检查更新",
+                                    text = if (state.isChecking) trUi("正在检查...", "Checking...") else trUi("检查更新", "Check for updates"),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = c.onAccent,
@@ -4744,7 +5054,7 @@ fun CliUpdateSheet(
                             }
                         }
 
-                        if (state.isHotUpdated && !state.isUpdating) {
+                        if (state.isHotUpdated && !state.isUpdating && (state.previousVersion != null || com.antigravity.mobile.BuildConfig.INCLUDES_BUNDLED_CLI)) {
                             val targetVer = state.previousVersion ?: BUNDLED_CLI_VERSION
                             Box(
                                 modifier = Modifier
@@ -4756,7 +5066,7 @@ fun CliUpdateSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "回退上一个安装的版本 v$targetVer",
+                                    text = trUi("回退上一个安装的版本 v$targetVer", "Rollback to previous version v$targetVer"),
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = c.red
@@ -4833,7 +5143,7 @@ internal fun shortTierBadge(tierName: String): String {
 internal fun formatQuotaResetTime(resetIso: String, remainingPercent: Int): String {
     val raw = resetIso.trim()
     if (raw.isEmpty() || raw.startsWith("1970-01-01")) {
-        return if (remainingPercent >= 100) "满额" else "重置时间待定"
+        return if (remainingPercent >= 100) AppI18n.tr("满额", "Full") else AppI18n.tr("重置时间待定", "Reset pending")
     }
     val epochMs = runCatching {
         val clean = raw.substringBefore('.').removeSuffix("Z")
@@ -4843,10 +5153,10 @@ internal fun formatQuotaResetTime(resetIso: String, remainingPercent: Int): Stri
         sdf.parse(clean)?.time ?: 0L
     }.getOrDefault(0L)
     if (epochMs <= 86_400_000L) {
-        return if (remainingPercent >= 100) "满额" else "重置时间待定"
+        return if (remainingPercent >= 100) AppI18n.tr("满额", "Full") else AppI18n.tr("重置时间待定", "Reset pending")
     }
     val diffMs = epochMs - System.currentTimeMillis()
-    if (diffMs <= 0L) return "即将重置"
+    if (diffMs <= 0L) return AppI18n.tr("即将重置", "Resetting soon")
     val totalMins = diffMs / 60_000L
     val days = totalMins / (24 * 60)
     val hours = (totalMins % (24 * 60)) / 60
@@ -4857,11 +5167,11 @@ internal fun formatQuotaResetTime(resetIso: String, remainingPercent: Int): Stri
         java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(epochMs))
     }
     val rel = when {
-        days > 0 -> "${days}天${hours}小时后"
-        hours > 0 -> "${hours}小时${mins}分后"
-        else -> "${mins.coerceAtLeast(1)}分钟后"
+        days > 0 -> AppI18n.tr("${days}天${hours}小时后", "in ${days}d ${hours}h")
+        hours > 0 -> AppI18n.tr("${hours}小时${mins}分后", "in ${hours}h ${mins}m")
+        else -> AppI18n.tr("${mins.coerceAtLeast(1)}分钟后", "in ${mins.coerceAtLeast(1)}m")
     }
-    return "$rel 重置 ($localClock)"
+    return AppI18n.tr("$rel 重置 ($localClock)", "Resets $rel ($localClock)")
 }
 
 @Composable
@@ -4943,7 +5253,7 @@ fun AccountQuotaSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("账号与模型额度", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                Text(trUi("账号与模型额度", "Account & Quota"), fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -4952,7 +5262,7 @@ fun AccountQuotaSheet(
                         if (quota.isLoading) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = c.accent)
                         } else {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(19.dp))
+                            Icon(Icons.Rounded.Refresh, contentDescription = trUi("刷新", "Refresh"), tint = c.textSecondary, modifier = Modifier.size(19.dp))
                         }
                     }
                     Box(
@@ -4962,7 +5272,7 @@ fun AccountQuotaSheet(
                             .appleSpringPress(pressedScale = 0.94f) { dismiss() }
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
-                        Text("关闭", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                        Text(trUi("关闭", "Close"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                     }
                 }
             }
@@ -4992,7 +5302,7 @@ fun AccountQuotaSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = profile.displayName.ifBlank { profile.email.ifBlank { "尚未获取账号信息" } },
+                                text = profile.displayName.ifBlank { profile.email.ifBlank { trUi("尚未获取账号信息", "No account info yet") } },
                                 fontSize = 15.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.textPrimary,
@@ -5032,7 +5342,7 @@ fun AccountQuotaSheet(
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = if (mode == ExecutionMode.ROOT) "ROOT" else "普通",
+                            text = if (mode == ExecutionMode.ROOT) "ROOT" else trUi("普通", "Normal"),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (mode == ExecutionMode.ROOT) c.onAccentContainer else c.textSecondary
@@ -5042,7 +5352,7 @@ fun AccountQuotaSheet(
 
                 if (!quota.error.isNullOrBlank()) {
                     Text(
-                        text = "额度拉取提示：${quota.error}",
+                        text = trUi("额度拉取提示：${quota.error}", "Quota notice: ${quota.error}"),
                         fontSize = 12.sp,
                         color = c.amber,
                         modifier = Modifier.padding(horizontal = 4.dp)
@@ -5060,7 +5370,11 @@ fun AccountQuotaSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         AnimatedEllipsisText(
-                            text = if (quota.isLoading) "正在拉取各模型实时额度..." else "暂无额度数据，请点击右上角刷新",
+                            text = if (quota.isLoading) {
+                                trUi("正在拉取各模型实时额度...", "Loading live model quotas...")
+                            } else {
+                                trUi("暂无额度数据，请点击右上角刷新", "No quota data yet. Tap refresh above.")
+                            },
                             fontSize = 13.5.sp,
                             color = c.textMuted,
                             animate = quota.isLoading
@@ -5099,7 +5413,7 @@ fun AccountQuotaSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("AI Credits 剩余额度", fontSize = 13.sp, color = c.textSecondary)
+                        Text(trUi("AI Credits 剩余额度", "AI Credits remaining"), fontSize = 13.sp, color = c.textSecondary)
                         Text(
                             text = formatExactTokens(quota.remainingCredits),
                             fontSize = 13.5.sp,
@@ -5116,7 +5430,7 @@ fun AccountQuotaSheet(
                             .format(java.util.Date(quota.updatedAtMs))
                     }
                     Text(
-                        text = "数据更新于 $timeLabel",
+                        text = trUi("数据更新于 $timeLabel", "Updated at $timeLabel"),
                         fontSize = 11.5.sp,
                         color = c.textMuted,
                         modifier = Modifier.padding(horizontal = 4.dp)

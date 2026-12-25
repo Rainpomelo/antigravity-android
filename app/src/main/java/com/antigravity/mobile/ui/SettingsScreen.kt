@@ -100,6 +100,7 @@ fun SettingsScreen(
         defaultAgent: String
     ) -> Unit,
     onThemeChangeImmediate: (ThemeMode) -> Unit,
+    onAppLanguageChange: (AppLanguage) -> Unit = { AppI18n.apply(it) },
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
     onToggleShowContextIndicator: (Boolean) -> Unit,
@@ -141,7 +142,16 @@ fun SettingsScreen(
     onClearToast: () -> Unit
 ) {
     val c = agyColors()
-    val tabs = listOf("常规", "权限", "插件", "MCP", "技能与规则", "账号与日志")
+    val isEn = isAppEn()
+    val appLanguage = LocalAppLanguage.current
+    val tabs = listOf(
+        trUi("常规", "General"),
+        trUi("权限", "Permissions"),
+        trUi("插件", "Plugins"),
+        "MCP",
+        trUi("技能与规则", "Skills & Rules"),
+        trUi("账号与日志", "Account & Logs")
+    )
     var selectedTab by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -213,9 +223,9 @@ fun SettingsScreen(
                                 .size(34.dp)
                                 .applePressScale(backInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = c.textPrimary, modifier = Modifier.size(19.dp))
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trUi("返回", "Back"), tint = c.textPrimary, modifier = Modifier.size(19.dp))
                         }
-                        Text("设置", fontSize = 17.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                        Text(trUi("设置", "Settings"), fontSize = 17.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                         val isRoot = uiState.mode == ExecutionMode.ROOT
                         Box(
                             modifier = Modifier
@@ -224,7 +234,7 @@ fun SettingsScreen(
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = if (isRoot) "ROOT" else "普通",
+                                text = if (isRoot) "ROOT" else trUi("普通", "Standard"),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = c.onAccentContainer
@@ -244,7 +254,7 @@ fun SettingsScreen(
                                 .size(32.dp)
                                 .applePressScale(refreshInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Refresh, contentDescription = trUi("刷新", "Refresh"), tint = c.textSecondary, modifier = Modifier.size(18.dp))
                         }
                         val saveEnabled = hasUnsavedEngineChanges && !isSaveBusy
                         Row(
@@ -278,13 +288,13 @@ fun SettingsScreen(
                                         strokeWidth = 1.6.dp,
                                         color = c.onAccent
                                     )
-                                    Text("重启中", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                                    Text(trUi("重启中", "Restarting"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
                                 }
                                 hasUnsavedEngineChanges -> {
-                                    Text("保存并重启", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
+                                    Text(trUi("保存并重启", "Save & Restart"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
                                 }
                                 else -> {
-                                    Text("已同步", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
+                                    Text(trUi("已同步", "Synced"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
                                 }
                             }
                         }
@@ -345,7 +355,7 @@ fun SettingsScreen(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "有待生效的引擎配置，点右上角「保存并重启」后生效",
+                            text = trUi("有待生效的引擎配置，点右上角「保存并重启」后生效", "Pending engine changes — tap Save & Restart to apply"),
                             fontSize = 11.5.sp,
                             color = c.onAccentContainer
                         )
@@ -400,6 +410,8 @@ fun SettingsScreen(
                             draftTheme = it
                             onThemeChangeImmediate(it)
                         },
+                        currentLanguage = appLanguage,
+                        onAppLanguageChange = onAppLanguageChange,
                         useDynamicColor = uiState.useDynamicColor,
                         onToggleDynamicColor = onToggleDynamicColor,
                         alwaysShowSuperIsland = uiState.alwaysShowSuperIsland,
@@ -498,7 +510,7 @@ fun SettingsScreen(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text(if (isConfig) "编辑 config.json" else "编辑 settings.json", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(if (isConfig) trUi("编辑 config.json", "Edit config.json") else trUi("编辑 settings.json", "Edit settings.json"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = text,
@@ -514,10 +526,10 @@ fun SettingsScreen(
                         showRawJsonDialog = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("保存") }
+                ) { Text(trUi("保存", "Save")) }
             },
             dismissButton = {
-                TextButton(onClick = { showRawJsonDialog = null }) { Text("取消", color = c.textSecondary) }
+                TextButton(onClick = { showRawJsonDialog = null }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
             }
         )
     }
@@ -528,10 +540,13 @@ fun SettingsScreen(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("有未生效的引擎配置", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("有未生效的引擎配置", "Unsaved Engine Changes"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Text(
-                    "刚修改的模型、编排器、权限或代理设置需要重启引擎才能生效，直接返回会放弃这些改动。",
+                    trUi(
+                        "刚修改的模型、编排器、权限或代理设置需要重启引擎才能生效，直接返回会放弃这些改动。",
+                        "Changes to model, orchestrator, permissions, or proxy require an engine restart. Going back discards them."
+                    ),
                     fontSize = 13.5.sp,
                     color = c.textSecondary
                 )
@@ -543,7 +558,7 @@ fun SettingsScreen(
                         onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("保存并重启") }
+                ) { Text(trUi("保存并重启", "Save & Restart")) }
             },
             dismissButton = {
                 TextButton(
@@ -551,7 +566,7 @@ fun SettingsScreen(
                         showUnsavedDialog = false
                         onBack()
                     }
-                ) { Text("放弃并返回", color = c.textSecondary) }
+                ) { Text(trUi("放弃并返回", "Discard & Back"), color = c.textSecondary) }
             }
         )
     }
@@ -712,15 +727,21 @@ private fun OverlayFocusNoteRow() {
             .padding(horizontal = 12.dp, vertical = 9.5.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Text("浮窗焦点说明", fontSize = 13.5.sp, color = c.textPrimary)
+        Text(trUi("浮窗焦点说明", "Overlay Focus Notes"), fontSize = 13.5.sp, color = c.textPrimary)
         Text(
-            text = "不会丢：开关、拖动、折叠浮窗，展开 +，语音直发，只切到输入栏，停止任务，Root 穿透操作。",
+            text = trUi(
+                "不会丢：开关、拖动、折叠浮窗，展开 +，语音直发，只切到输入栏，停止任务，Root 穿透操作。",
+                "Keeps focus: toggling, dragging, collapsing overlay, opening +, direct voice send, switching to input bar, stopping tasks, Root pass-through."
+            ),
             fontSize = 11.sp,
             lineHeight = 15.sp,
             color = c.textMuted
         )
         Text(
-            text = "会丢：点进输入框打字（发送、点外侧、返回或切回语音后恢复）；从 + 选图片、视频或文件；首次申请录音权限；点右上角回主界面。",
+            text = trUi(
+                "会丢：点进输入框打字（发送、点外侧、返回或切回语音后恢复）；从 + 选图片、视频或文件；首次申请录音权限；点右上角回主界面。",
+                "Takes focus: typing in the input box (restores after send, outside tap, back, or returning to voice); picking media/files via +; first mic permission prompt; returning to the main app."
+            ),
             fontSize = 11.sp,
             lineHeight = 15.sp,
             color = c.textMuted
@@ -777,7 +798,7 @@ private fun OptionPickerDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭", color = c.textSecondary) } }
+        confirmButton = { TextButton(onClick = onDismiss) { Text(trUi("关闭", "Close"), color = c.textSecondary) } }
     )
 }
 
@@ -819,9 +840,9 @@ private fun TextInputDialog(
                     onDismiss()
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-            ) { Text("确定") }
+            ) { Text(trUi("确定", "OK")) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
     )
 }
 
@@ -851,6 +872,8 @@ private fun GeneralTab(
     onApiKeyChange: (String) -> Unit,
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit,
+    currentLanguage: AppLanguage,
+    onAppLanguageChange: (AppLanguage) -> Unit,
     useDynamicColor: Boolean,
     onToggleDynamicColor: (Boolean) -> Unit,
     alwaysShowSuperIsland: Boolean,
@@ -873,6 +896,7 @@ private fun GeneralTab(
     onFetchModels: () -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     val isDarkEffective = when (themeMode) {
         ThemeMode.DARK -> true
         ThemeMode.LIGHT -> false
@@ -886,12 +910,22 @@ private fun GeneralTab(
     var showCustomModelsModal by remember { mutableStateOf(false) }
     var showAddCustomModel by remember { mutableStateOf(false) }
 
-    val modeLabels = mapOf("auto" to "默认询问", "accept-edits" to "自动改文件", "" to "默认询问", "default" to "默认询问", "plan" to "仅规划")
-    val reviewLabels = mapOf("asks-for-review" to "总是确认", "agent-decides" to "智能判断", "always-proceed" to "自动放行")
-    val modelDisplayText = remember(draft.model, models, sessionModelChoices) {
+    val modeLabels = mapOf(
+        "auto" to trUi("默认询问", "Ask by Default"),
+        "accept-edits" to trUi("自动改文件", "Auto-Edit Files"),
+        "" to trUi("默认询问", "Ask by Default"),
+        "default" to trUi("默认询问", "Ask by Default"),
+        "plan" to trUi("仅规划", "Plan Only")
+    )
+    val reviewLabels = mapOf(
+        "asks-for-review" to trUi("总是确认", "Always Ask"),
+        "agent-decides" to trUi("智能判断", "Agent Decides"),
+        "always-proceed" to trUi("自动放行", "Always Proceed")
+    )
+    val modelDisplayText = remember(draft.model, models, sessionModelChoices, isEn) {
         val raw = draft.model.trim()
         if (raw.isEmpty()) {
-            "账号默认"
+            AppI18n.tr("账号默认", "Account Default")
         } else {
             models.firstOrNull { it.id.equals(raw, ignoreCase = true) }?.label
                 ?: sessionModelChoices.firstOrNull { it.value.equals(raw, ignoreCase = true) }?.name
@@ -907,105 +941,108 @@ private fun GeneralTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
-            GroupHeader("模型与接口")
+            GroupHeader(trUi("模型与接口", "Models & API"))
             GroupedCard {
                 SettingValueRow(
-                    title = "默认模型",
+                    title = trUi("默认模型", "Default Model"),
                     valueText = modelDisplayText,
                     onClick = { showModelModal = true }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "模型提供方",
-                    valueText = if (draft.modelProvider == "gemini") "直连 Gemini API" else "Google 账号",
+                    title = trUi("模型提供方", "Model Provider"),
+                    valueText = if (draft.modelProvider == "gemini") trUi("直连 Gemini API", "Direct Gemini API") else trUi("Google 账号", "Google Account"),
                     onClick = { activePicker = "provider" }
                 )
                 Hairline()
                 SettingValueRow(
                     title = "Gemini API Key",
-                    valueText = if (apiKey.isBlank()) "未设置" else "已配置",
+                    valueText = if (apiKey.isBlank()) trUi("未设置", "Not Set") else trUi("已配置", "Configured"),
                     onClick = { activePicker = "apiKey" }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "自定义模型",
-                    valueText = "${draft.customModels.size} 个",
+                    title = trUi("自定义模型", "Custom Models"),
+                    valueText = trUi("${draft.customModels.size} 个", "${draft.customModels.size}"),
                     onClick = { showCustomModelsModal = true }
                 )
             }
         }
 
         Column {
-            GroupHeader("编排器设置")
+            GroupHeader(trUi("编排器设置", "Orchestrator"))
             Text(
-                text = "搭配更强的编排模型与更快的执行模型；留空则使用官方默认",
+                text = trUi("搭配更强的编排模型与更快的执行模型；留空则使用官方默认", "Pair a stronger planner model with a faster executor; leave blank for defaults"),
                 fontSize = 11.5.sp,
                 color = c.textMuted,
                 modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 6.dp)
             )
             GroupedCard {
                 SettingValueRow(
-                    title = "编排模型",
-                    subtitle = "负责规划工作、作出设计决策并审查结果",
-                    valueText = OrchestratorModelCatalog.formatModelWithEffort(draft.orchestratorPlanner, "默认 · Neon High", availableModels = models),
+                    title = trUi("编排模型", "Planner Model"),
+                    subtitle = trUi("负责规划工作、作出设计决策并审查结果", "Plans work, makes design decisions, and reviews results"),
+                    valueText = OrchestratorModelCatalog.formatModelWithEffort(draft.orchestratorPlanner, trUi("默认 · Neon High", "Default · Neon High"), availableModels = models),
                     onClick = { editingOrchRole = "planner" }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "执行模型",
-                    subtitle = "按计划执行搜索、编辑、构建和测试",
-                    valueText = OrchestratorModelCatalog.formatModelWithEffort(draft.orchestratorExecutor, "默认 · Helium Medium", availableModels = models),
+                    title = trUi("执行模型", "Executor Model"),
+                    subtitle = trUi("按计划执行搜索、编辑、构建和测试", "Executes search, edits, builds, and tests per plan"),
+                    valueText = OrchestratorModelCatalog.formatModelWithEffort(draft.orchestratorExecutor, trUi("默认 · Helium Medium", "Default · Helium Medium"), availableModels = models),
                     onClick = { editingOrchRole = "executor" }
                 )
             }
         }
 
         Column {
-            GroupHeader("交互与执行策略")
+            GroupHeader(trUi("交互与执行策略", "Interaction & Execution"))
             GroupedCard {
                 SettingValueRow(
-                    title = "默认执行模式",
-                    valueText = modeLabels[draft.agentMode] ?: "默认询问",
+                    title = trUi("默认执行模式", "Default Mode"),
+                    valueText = modeLabels[draft.agentMode] ?: trUi("默认询问", "Ask by Default"),
                     onClick = { activePicker = "agentMode" }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "产物审查策略",
+                    title = trUi("产物审查策略", "Artifact Review"),
                     valueText = reviewLabels[draft.artifactReviewPolicy] ?: draft.artifactReviewPolicy,
                     onClick = { activePicker = "review" }
                 )
                 Hairline()
                 SettingToggleRow(
-                    title = "配额耗尽后使用 AI Credits",
+                    title = trUi("配额耗尽后使用 AI Credits", "Use AI Credits After Quota"),
                     checked = draft.useG1Credits,
                     onCheckedChange = { onDraftChange(draft.copy(useG1Credits = it)) }
                 )
                 Hairline()
                 SettingToggleRow(
-                    title = "常驻超级岛",
-                    subtitle = "切出本应用后始终显示超级岛，方便随时点击呼出浮窗",
+                    title = trUi("常驻超级岛", "Always Show Super Island"),
+                    subtitle = trUi("切出本应用后始终显示超级岛，方便随时点击呼出浮窗", "Keep Super Island visible outside the app to reopen the overlay anytime"),
                     checked = alwaysShowSuperIsland,
                     onCheckedChange = onToggleAlwaysShowSuperIsland
                 )
                 Hairline()
                 SettingToggleRow(
-                    title = "显示上下文占用",
-                    subtitle = "在输入栏显示上下文百分比圆环，关闭后仍可用 /context 查看",
+                    title = trUi("显示上下文占用", "Show Context Meter"),
+                    subtitle = trUi("在输入栏显示上下文百分比圆环，关闭后仍可用 /context 查看", "Show context usage ring in the input bar (/context still works when off)"),
                     checked = showContextIndicator,
                     onCheckedChange = onToggleShowContextIndicator
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "浮窗冲突处理",
-                    subtitle = "当前${if (isRootMode) "ROOT" else "普通"}模式 · ${overlayConflictMode.shortHint}",
-                    valueText = overlayConflictMode.label,
+                    title = trUi("浮窗冲突处理", "Overlay Conflict Handling"),
+                    subtitle = trUi(
+                        "当前${if (isRootMode) "ROOT" else "普通"}模式 · ${overlayConflictMode.shortHint(false)}",
+                        "${if (isRootMode) "ROOT" else "Standard"} mode · ${overlayConflictMode.shortHint(true)}"
+                    ),
+                    valueText = overlayConflictMode.label(isEn),
                     onClick = { activePicker = "overlayConflict" }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "浮窗语音触发方式",
-                    subtitle = voiceTriggerMode.shortHint,
-                    valueText = voiceTriggerMode.label,
+                    title = trUi("浮窗语音触发方式", "Overlay Voice Trigger"),
+                    subtitle = voiceTriggerMode.shortHint(isEn),
+                    valueText = voiceTriggerMode.label(isEn),
                     onClick = { activePicker = "voiceTrigger" }
                 )
                 Hairline()
@@ -1014,33 +1051,39 @@ private fun GeneralTab(
         }
 
         Column {
-            GroupHeader("外观与网络")
+            GroupHeader(trUi("外观与网络", "Appearance & Network"))
             GroupedCard {
                 SettingValueRow(
-                    title = "界面主题",
-                    valueText = themeMode.label,
+                    title = trUi("界面主题", "Theme"),
+                    valueText = themeMode.label(isEn),
                     onClick = { activePicker = "theme" }
+                )
+                Hairline()
+                SettingValueRow(
+                    title = "语言 / Language",
+                    valueText = currentLanguage.label(isEn),
+                    onClick = { activePicker = "language" }
                 )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     Hairline()
                     SettingToggleRow(
-                        title = "壁纸动态取色 (Material You)",
-                        subtitle = "开启后跟随系统壁纸配色，关闭则使用自定义或默认配色",
+                        title = trUi("壁纸动态取色 (Material You)", "Dynamic Color (Material You)"),
+                        subtitle = trUi("开启后跟随系统壁纸配色，关闭则使用自定义或默认配色", "Follow wallpaper colors; turn off to use custom or default palettes"),
                         checked = useDynamicColor,
                         onCheckedChange = onToggleDynamicColor
                     )
                 }
                 Hairline()
                 ThemePaletteRow(
-                    title = "浅色模式配色",
-                    label = resolvePresetLabel(false, lightPalette),
+                    title = trUi("浅色模式配色", "Light Palette"),
+                    label = themePaletteSummaryLabel(false, lightPalette, isEn),
                     paletteColors = resolveCustomAgyColors(false, lightPalette),
                     onClick = { editingPaletteDark = false }
                 )
                 Hairline()
                 ThemePaletteRow(
-                    title = "深色模式配色",
-                    label = resolvePresetLabel(true, darkPalette),
+                    title = trUi("深色模式配色", "Dark Palette"),
+                    label = themePaletteSummaryLabel(true, darkPalette, isEn),
                     paletteColors = resolveCustomAgyColors(true, darkPalette),
                     onClick = { editingPaletteDark = true }
                 )
@@ -1052,14 +1095,14 @@ private fun GeneralTab(
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "固定设备名称",
+                    title = trUi("固定设备名称", "Remote Hostname"),
                     valueText = draft.remoteHostname,
                     onClick = { activePicker = "hostname" }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "HTTP / HTTPS 代理",
-                    valueText = proxyUrl.ifBlank { "未设置" },
+                    title = trUi("HTTP / HTTPS 代理", "HTTP / HTTPS Proxy"),
+                    valueText = proxyUrl.ifBlank { trUi("未设置", "Not Set") },
                     onClick = { activePicker = "proxy" }
                 )
             }
@@ -1069,48 +1112,81 @@ private fun GeneralTab(
 
     when (activePicker) {
         "provider" -> OptionPickerDialog(
-            title = "模型提供方",
-            options = listOf("" to "Google 账号（默认）", "gemini" to "直连 Gemini API"),
+            title = trUi("模型提供方", "Model Provider"),
+            options = listOf(
+                "" to trUi("Google 账号（默认）", "Google Account (Default)"),
+                "gemini" to trUi("直连 Gemini API", "Direct Gemini API")
+            ),
             selected = draft.modelProvider,
             onSelect = { onDraftChange(draft.copy(modelProvider = it)) },
             onDismiss = { activePicker = null }
         )
         "agentMode" -> OptionPickerDialog(
-            title = "默认执行模式",
-            options = listOf("" to "默认询问", "accept-edits" to "自动改文件", "plan" to "仅规划"),
+            title = trUi("默认执行模式", "Default Mode"),
+            options = listOf(
+                "" to trUi("默认询问", "Ask by Default"),
+                "accept-edits" to trUi("自动改文件", "Auto-Edit Files"),
+                "plan" to trUi("仅规划", "Plan Only")
+            ),
             selected = if (draft.agentMode == "auto") "" else draft.agentMode,
             onSelect = { onDraftChange(draft.copy(agentMode = it)) },
             onDismiss = { activePicker = null }
         )
         "review" -> OptionPickerDialog(
-            title = "产物审查策略",
-            options = listOf("asks-for-review" to "总是确认", "agent-decides" to "智能判断", "always-proceed" to "自动放行"),
+            title = trUi("产物审查策略", "Artifact Review"),
+            options = listOf(
+                "asks-for-review" to trUi("总是确认", "Always Ask"),
+                "agent-decides" to trUi("智能判断", "Agent Decides"),
+                "always-proceed" to trUi("自动放行", "Always Proceed")
+            ),
             selected = draft.artifactReviewPolicy,
             onSelect = { onDraftChange(draft.copy(artifactReviewPolicy = it)) },
             onDismiss = { activePicker = null }
         )
         "theme" -> OptionPickerDialog(
-            title = "界面主题",
-            options = ThemeMode.entries.map { it.name to it.label },
+            title = trUi("界面主题", "Theme"),
+            options = ThemeMode.entries.map { it.name to it.label(isEn) },
             selected = themeMode.name,
             onSelect = { onThemeChange(ThemeMode.valueOf(it)) },
             onDismiss = { activePicker = null }
         )
+        "language" -> OptionPickerDialog(
+            title = "语言 / Language",
+            options = AppLanguage.entries.map { it.name to it.label(isEn) },
+            selected = currentLanguage.name,
+            onSelect = { onAppLanguageChange(AppLanguage.valueOf(it)) },
+            onDismiss = { activePicker = null }
+        )
         "overlayConflict" -> OptionPickerDialog(
-            title = "浮窗冲突处理（${if (isRootMode) "ROOT" else "普通"}模式）",
+            title = trUi(
+                "浮窗冲突处理（${if (isRootMode) "ROOT" else "普通"}模式）",
+                "Overlay Conflict (${if (isRootMode) "ROOT" else "Standard"} Mode)"
+            ),
             options = listOf(
-                OverlayConflictMode.WARN_CLOSE.name to "提示关闭 · 拦住误点并等关窗",
-                OverlayConflictMode.PASSTHROUGH.name to "穿透避让 · 无需关浮窗自动穿透"
+                OverlayConflictMode.WARN_CLOSE.name to trUi(
+                    "提示关闭 · 拦住误点并等关窗",
+                    "Ask to Close · Block taps & wait to close"
+                ),
+                OverlayConflictMode.PASSTHROUGH.name to trUi(
+                    "穿透避让 · 无需关浮窗自动穿透",
+                    "Pass-through · Tap through without closing"
+                )
             ),
             selected = overlayConflictMode.name,
             onSelect = { onOverlayConflictModeChange(OverlayConflictMode.valueOf(it)) },
             onDismiss = { activePicker = null }
         )
         "voiceTrigger" -> OptionPickerDialog(
-            title = "浮窗语音触发方式",
+            title = trUi("浮窗语音触发方式", "Overlay Voice Trigger"),
             options = listOf(
-                VoiceTriggerMode.HOLD_TO_TALK.name to "按住说话 · 松开发送，上滑取消",
-                VoiceTriggerMode.TAP_TO_TOGGLE.name to "点击开始/发送 · 再点即发"
+                VoiceTriggerMode.HOLD_TO_TALK.name to trUi(
+                    "按住说话 · 松开发送，上滑取消",
+                    "Hold to Talk · Release to send, slide up to cancel"
+                ),
+                VoiceTriggerMode.TAP_TO_TOGGLE.name to trUi(
+                    "点击开始/发送 · 再点即发",
+                    "Tap to Record · Tap again to send"
+                )
             ),
             selected = voiceTriggerMode.name,
             onSelect = { onVoiceTriggerModeChange(VoiceTriggerMode.valueOf(it)) },
@@ -1125,16 +1201,16 @@ private fun GeneralTab(
             onDismiss = { activePicker = null }
         )
         "hostname" -> TextInputDialog(
-            title = "固定设备名称",
+            title = trUi("固定设备名称", "Remote Hostname"),
             initial = draft.remoteHostname,
             label = "cliRemoteControlHostname",
             onConfirm = { v -> if (v.isNotBlank()) onDraftChange(draft.copy(remoteHostname = v.trim())) },
             onDismiss = { activePicker = null }
         )
         "proxy" -> TextInputDialog(
-            title = "HTTP / HTTPS 代理",
+            title = trUi("HTTP / HTTPS 代理", "HTTP / HTTPS Proxy"),
             initial = proxyUrl,
-            label = "代理地址",
+            label = trUi("代理地址", "Proxy URL"),
             placeholder = "http://127.0.0.1:7890",
             onConfirm = onProxyChange,
             onDismiss = { activePicker = null }
@@ -1155,17 +1231,17 @@ private fun GeneralTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("默认模型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("默认模型", "Default Model"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = manualModel,
                         onValueChange = { manualModel = it },
-                        label = { Text("模型 ID（留空则用账号默认）") },
+                        label = { Text(trUi("模型 ID（留空则用账号默认）", "Model ID (blank = account default)")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    GhostActionPill("拉取账号可用模型") { onFetchModels() }
+                    GhostActionPill(trUi("拉取账号可用模型", "Fetch Available Models")) { onFetchModels() }
                     if (displayModels.isNotEmpty()) {
                         LazyColumn(
                             modifier = Modifier
@@ -1198,9 +1274,9 @@ private fun GeneralTab(
                         showModelModal = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("确定") }
+                ) { Text(trUi("确定", "OK")) }
             },
-            dismissButton = { TextButton(onClick = { showModelModal = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { showModelModal = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
@@ -1229,14 +1305,14 @@ private fun GeneralTab(
             titleContentColor = c.textPrimary,
             title = {
                 Text(
-                    if (isPlanner) "编排模型 (Planner)" else "执行模型 (Executor)",
+                    if (isPlanner) trUi("编排模型 (Planner)", "Planner Model") else trUi("执行模型 (Executor)", "Executor Model"),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GhostActionPill("拉取账号可用模型") { onFetchModels() }
+                    GhostActionPill(trUi("拉取账号可用模型", "Fetch Available Models")) { onFetchModels() }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1257,9 +1333,9 @@ private fun GeneralTab(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("使用默认（留空）", fontSize = 13.5.sp, color = c.textPrimary)
+                                Text(trUi("使用默认（留空）", "Use Default (blank)"), fontSize = 13.5.sp, color = c.textPrimary)
                                 Text(
-                                    if (isPlanner) "默认：Gemini Neon High" else "默认：Gemini Helium Medium",
+                                    if (isPlanner) trUi("默认：Gemini Neon High", "Default: Gemini Neon High") else trUi("默认：Gemini Helium Medium", "Default: Gemini Helium Medium"),
                                     fontSize = 11.sp,
                                     color = c.textMuted
                                 )
@@ -1298,7 +1374,7 @@ private fun GeneralTab(
 
                     if (selectedFamily != null && selectedFamily.efforts.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("推理强度", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                            Text(trUi("推理强度", "Reasoning Effort"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1349,9 +1425,9 @@ private fun GeneralTab(
                         editingOrchRole = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("确定") }
+                ) { Text(trUi("确定", "OK")) }
             },
-            dismissButton = { TextButton(onClick = { editingOrchRole = null }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { editingOrchRole = null }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
@@ -1361,11 +1437,11 @@ private fun GeneralTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("自定义模型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("自定义模型", "Custom Models"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (draft.customModels.isEmpty()) {
-                        Text("暂无自定义模型，可搭配直连 API Key 添加。", fontSize = 13.sp, color = c.textMuted)
+                        Text(trUi("暂无自定义模型，可搭配直连 API Key 添加。", "No custom models yet. Add one to use with a direct API key."), fontSize = 13.sp, color = c.textMuted)
                     } else {
                         draft.customModels.forEachIndexed { idx, cm ->
                             Row(
@@ -1385,15 +1461,15 @@ private fun GeneralTab(
                                 IconButton(onClick = {
                                     onDraftChange(draft.copy(customModels = draft.customModels.filterIndexed { i, _ -> i != idx }))
                                 }, modifier = Modifier.size(26.dp)) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Rounded.Close, contentDescription = trUi("移除", "Remove"), tint = c.textMuted, modifier = Modifier.size(15.dp))
                                 }
                             }
                         }
                     }
-                    GhostActionPill("+ 添加自定义模型") { showAddCustomModel = true }
+                    GhostActionPill(trUi("+ 添加自定义模型", "+ Add Custom Model")) { showAddCustomModel = true }
                 }
             },
-            confirmButton = { TextButton(onClick = { showCustomModelsModal = false }) { Text("完成", color = c.textPrimary) } }
+            confirmButton = { TextButton(onClick = { showCustomModelsModal = false }) { Text(trUi("完成", "Done"), color = c.textPrimary) } }
         )
     }
 
@@ -1407,13 +1483,13 @@ private fun GeneralTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("添加自定义模型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("添加自定义模型", "Add Custom Model"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("唯一键名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("显示名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = modelName, onValueChange = { modelName = it }, label = { Text("模型地址") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = maxTok, onValueChange = { maxTok = it }, label = { Text("Token 上限") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text(trUi("唯一键名", "Key")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text(trUi("显示名称", "Display Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = modelName, onValueChange = { modelName = it }, label = { Text(trUi("模型地址", "Model Endpoint")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = maxTok, onValueChange = { maxTok = it }, label = { Text(trUi("Token 上限", "Max Tokens")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {
@@ -1425,9 +1501,9 @@ private fun GeneralTab(
                         showAddCustomModel = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("添加") }
+                ) { Text(trUi("添加", "Add")) }
             },
-            dismissButton = { TextButton(onClick = { showAddCustomModel = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { showAddCustomModel = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
@@ -1460,13 +1536,14 @@ private fun ParticleConfigRow(
     onClick: () -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     val (col1, col2, col3) = remember(isDark, config) { resolveParticleColors(isDark, config) }
-    val presetText = resolveParticlePresetLabel(config)
+    val presetText = particlePresetLabel(config.presetId, resolveParticlePresetLabel(config), isEn)
     val scopeSummary = when {
-        config.scope == ParticleScope.OFF && !config.showInOverlay -> "已关闭"
-        config.scope == ParticleScope.OFF && config.showInOverlay -> "仅快捷浮窗"
-        config.showInOverlay -> "${config.scope.label} + 浮窗"
-        else -> config.scope.label
+        config.scope == ParticleScope.OFF && !config.showInOverlay -> trUi("已关闭", "Off")
+        config.scope == ParticleScope.OFF && config.showInOverlay -> trUi("仅快捷浮窗", "Overlay Only")
+        config.showInOverlay -> trUi("${config.scope.label(isEn)} + 浮窗", "${config.scope.label(isEn)} + Overlay")
+        else -> config.scope.label(isEn)
     }
     Row(
         modifier = Modifier
@@ -1477,9 +1554,9 @@ private fun ParticleConfigRow(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text("动态粒子背景", fontSize = 14.5.sp, color = c.textPrimary)
+            Text(trUi("动态粒子背景", "Particle Background"), fontSize = 14.5.sp, color = c.textPrimary)
             Text(
-                text = if (config.scope == ParticleScope.OFF && !config.showInOverlay) "已关闭" else "$scopeSummary · $presetText",
+                text = if (config.scope == ParticleScope.OFF && !config.showInOverlay) trUi("已关闭", "Off") else "$scopeSummary · $presetText",
                 fontSize = 12.sp,
                 color = c.textMuted
             )
@@ -1517,6 +1594,7 @@ private fun ParticleConfigEditorDialog(
     onDismiss: () -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     val (c1Int, c2Int, c3Int) = remember(isDark, config) { resolveParticleColors(isDark, config) }
     var selectedChannel by remember { mutableIntStateOf(0) } // 0=c1, 1=c2, 2=c3
     val activeColorInt = when (selectedChannel) {
@@ -1581,13 +1659,13 @@ private fun ParticleConfigEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "动态粒子背景",
+                    text = trUi("动态粒子背景", "Particle Background"),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.textPrimary
                 )
 
-                Text("显示范围", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Text(trUi("显示范围", "Display Scope"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1609,7 +1687,7 @@ private fun ParticleConfigEditorDialog(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = scopeOption.label,
+                                text = scopeOption.label(isEn),
                                 fontSize = 11.5.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (active) c.onAccentContainer else c.textSecondary,
@@ -1626,8 +1704,8 @@ private fun ParticleConfigEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("快捷浮窗同时生效", fontSize = 13.sp, color = c.textPrimary)
-                        Text("超级岛快捷浮窗卡片背景", fontSize = 11.5.sp, color = c.textMuted)
+                        Text(trUi("快捷浮窗同时生效", "Apply to Quick Overlay"), fontSize = 13.sp, color = c.textPrimary)
+                        Text(trUi("超级岛快捷浮窗卡片背景", "Super Island overlay card background"), fontSize = 11.5.sp, color = c.textMuted)
                     }
                     Switch(
                         checked = config.showInOverlay,
@@ -1641,10 +1719,10 @@ private fun ParticleConfigEditorDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "背景亮度 ${(config.chatAlpha * 100f).roundToInt()}%",
+                            text = trUi("背景亮度 ${(config.chatAlpha * 100f).roundToInt()}%", "Brightness ${(config.chatAlpha * 100f).roundToInt()}%"),
                             fontSize = 12.sp,
                             color = c.textSecondary,
-                            modifier = Modifier.width(86.dp)
+                            modifier = Modifier.width(96.dp)
                         )
                         Slider(
                             value = config.chatAlpha,
@@ -1655,7 +1733,7 @@ private fun ParticleConfigEditorDialog(
                     }
                 }
 
-                Text("预设配色", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Text(trUi("预设配色", "Presets"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1704,7 +1782,7 @@ private fun ParticleConfigEditorDialog(
                                 }
                             }
                             Text(
-                                text = preset.label,
+                                text = particlePresetLabel(preset.id, preset.label, isEn),
                                 fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (selected) c.onAccentContainer else c.textPrimary
@@ -1713,15 +1791,15 @@ private fun ParticleConfigEditorDialog(
                     }
                 }
 
-                Text("自定义三通道渐变色", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Text(trUi("自定义三通道渐变色", "Custom 3-Channel Gradient"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(
-                        "主色 1" to c1Int,
-                        "过渡色 2" to c2Int,
-                        "尾色 3" to c3Int
+                        trUi("主色 1", "Primary 1") to c1Int,
+                        trUi("过渡色 2", "Mid 2") to c2Int,
+                        trUi("尾色 3", "Tail 3") to c3Int
                     ).forEachIndexed { idx, (label, colInt) ->
                         val active = selectedChannel == idx
                         Row(
@@ -1780,7 +1858,7 @@ private fun ParticleConfigEditorDialog(
 
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("色相", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Text(trUi("色相", "Hue"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
                         Slider(
                             value = localHsv[0],
                             onValueChange = { h ->
@@ -1795,7 +1873,7 @@ private fun ParticleConfigEditorDialog(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("饱和", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Text(trUi("饱和", "Sat"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
                         Slider(
                             value = localHsv[1],
                             onValueChange = { s ->
@@ -1810,7 +1888,7 @@ private fun ParticleConfigEditorDialog(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("明度", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Text(trUi("明度", "Val"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
                         Slider(
                             value = localHsv[2],
                             onValueChange = { v ->
@@ -1840,7 +1918,7 @@ private fun ParticleConfigEditorDialog(
                         }
                     },
                     prefix = { Text("#", fontFamily = FontFamily.Monospace) },
-                    label = { Text("十六进制颜色 (Hex)") },
+                    label = { Text(trUi("十六进制颜色 (Hex)", "Hex Color")) },
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp),
                     modifier = Modifier.fillMaxWidth()
@@ -1867,13 +1945,13 @@ private fun ParticleConfigEditorDialog(
                         localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(target, it) }
                         hexInput = String.format("%06X", target and 0xFFFFFF)
                     }) {
-                        Text("恢复官方原版", color = c.textSecondary)
+                        Text(trUi("恢复官方原版", "Reset Default"), color = c.textSecondary)
                     }
                     Button(
                         onClick = onDismiss,
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
                     ) {
-                        Text("完成")
+                        Text(trUi("完成", "Done"))
                     }
                 }
             }
@@ -1940,6 +2018,7 @@ private fun ThemePaletteEditorDialog(
     onDismiss: () -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     val presets: List<ThemeColorPreset> = if (isDark) DarkThemePresets else LightThemePresets
     val previewColors = remember(isDark, palette) { resolveCustomAgyColors(isDark, palette) }
 
@@ -2019,7 +2098,7 @@ private fun ThemePaletteEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
-                    text = if (isDark) "深色模式配色" else "浅色模式配色",
+                    text = if (isDark) trUi("深色模式配色", "Dark Palette") else trUi("浅色模式配色", "Light Palette"),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.textPrimary
@@ -2044,7 +2123,7 @@ private fun ThemePaletteEditorDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("设置", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = previewColors.textPrimary)
+                            Text(trUi("设置", "Settings"), fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = previewColors.textPrimary)
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
@@ -2060,7 +2139,7 @@ private fun ThemePaletteEditorDialog(
                                 .background(previewColors.accent)
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text("保存", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = previewColors.onAccent)
+                            Text(trUi("保存", "Save"), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = previewColors.onAccent)
                         }
                     }
                     Row(
@@ -2073,20 +2152,20 @@ private fun ThemePaletteEditorDialog(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("界面卡片与正文预览", fontSize = 12.sp, color = previewColors.textSecondary)
+                        Text(trUi("界面卡片与正文预览", "Card & body text preview"), fontSize = 12.sp, color = previewColors.textSecondary)
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(previewColors.accentContainer)
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
-                            Text("气泡", fontSize = 11.sp, color = previewColors.onAccentContainer)
+                            Text(trUi("气泡", "Bubble"), fontSize = 11.sp, color = previewColors.onAccentContainer)
                         }
                     }
                 }
 
                 // Preset Chips (2 columns)
-                Text("预设方案", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Text(trUi("预设方案", "Presets"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     presets.chunked(2).forEach { pair ->
                         Row(
@@ -2141,7 +2220,7 @@ private fun ThemePaletteEditorDialog(
                                             .border(1.5.dp, Color(preset.bg), CircleShape)
                                     )
                                     Text(
-                                        text = preset.name,
+                                        text = themePresetLabel(preset.id, isDark, preset.name, isEn),
                                         fontSize = 12.5.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (selected) c.onAccentContainer else c.textPrimary,
@@ -2158,12 +2237,12 @@ private fun ThemePaletteEditorDialog(
                 }
 
                 // Custom Role Editor
-                Text("精细微调", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                Text(trUi("精细微调", "Fine-Tune"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("强调色", "背景色", "卡片色").forEachIndexed { idx, title ->
+                    listOf(trUi("强调色", "Accent"), trUi("背景色", "Background"), trUi("卡片色", "Surface")).forEachIndexed { idx, title ->
                         val active = selectedRole == idx
                         Box(
                             modifier = Modifier
@@ -2214,7 +2293,7 @@ private fun ThemePaletteEditorDialog(
                 // HSV Sliders
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("色相", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Text(trUi("色相", "Hue"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
                         Slider(
                             value = localHsv[0],
                             onValueChange = { h ->
@@ -2231,7 +2310,7 @@ private fun ThemePaletteEditorDialog(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("饱和", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Text(trUi("饱和", "Sat"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
                         Slider(
                             value = localHsv[1],
                             onValueChange = { s ->
@@ -2246,7 +2325,7 @@ private fun ThemePaletteEditorDialog(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("明度", fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
+                        Text(trUi("明度", "Val"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
                         Slider(
                             value = localHsv[2],
                             onValueChange = { v ->
@@ -2277,7 +2356,7 @@ private fun ThemePaletteEditorDialog(
                         }
                     },
                     prefix = { Text("#", fontFamily = FontFamily.Monospace) },
-                    label = { Text("十六进制颜色 (Hex)") },
+                    label = { Text(trUi("十六进制颜色 (Hex)", "Hex Color")) },
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp),
                     modifier = Modifier.fillMaxWidth()
@@ -2300,13 +2379,13 @@ private fun ThemePaletteEditorDialog(
                         localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(target.toInt(), it) }
                         hexInput = String.format("%06X", target.toInt() and 0xFFFFFF)
                     }) {
-                        Text("恢复默认", color = c.textSecondary)
+                        Text(trUi("恢复默认", "Reset Default"), color = c.textSecondary)
                     }
                     Button(
                         onClick = onDismiss,
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
                     ) {
-                        Text("完成")
+                        Text(trUi("完成", "Done"))
                     }
                 }
             }
@@ -2399,10 +2478,10 @@ private fun PermissionsTab(
     var showAddWorkspace by remember { mutableStateOf(false) }
 
     val permLabels = mapOf(
-        "always-proceed" to "总是自动放行",
-        "request-review" to "写/命令需确认",
-        "proceed-in-sandbox" to "仅沙箱内放行",
-        "strict" to "严格（读写全问）"
+        "always-proceed" to trUi("总是自动放行", "Always Proceed"),
+        "request-review" to trUi("写/命令需确认", "Ask for Writes/Commands"),
+        "proceed-in-sandbox" to trUi("仅沙箱内放行", "Sandbox Only"),
+        "strict" to trUi("严格（读写全问）", "Strict (Ask Everything)")
     )
 
     Column(
@@ -2418,9 +2497,9 @@ private fun PermissionsTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                GroupHeader("设备权限")
+                GroupHeader(trUi("设备权限", "Device Permissions"))
                 Text(
-                    text = "已授权 $grantedCount/$knownTotal",
+                    text = trUi("已授权 $grantedCount/$knownTotal", "Granted $grantedCount/$knownTotal"),
                     fontSize = 12.sp,
                     color = c.textMuted,
                     modifier = Modifier.padding(end = 6.dp, bottom = 8.dp)
@@ -2430,8 +2509,8 @@ private fun PermissionsTab(
                 GroupedCard {
                     CollapsiblePermissionCardHeader(
                         icon = Icons.Rounded.VerifiedUser,
-                        title = "普通授权",
-                        subtitle = "通知、麦克风、文件访问、应用安装、无障碍与保活权限",
+                        title = trUi("普通授权", "Standard Permissions"),
+                        subtitle = trUi("通知、麦克风、文件访问、应用安装、无障碍与保活权限", "Notifications, mic, storage, app install, accessibility & keep-alive"),
                         grantedCount = normalGranted,
                         totalCount = normalTotal,
                         isChecking = false,
@@ -2475,8 +2554,8 @@ private fun PermissionsTab(
                 GroupedCard {
                     CollapsiblePermissionCardHeader(
                         icon = Icons.Rounded.AdminPanelSettings,
-                        title = "ROOT 权限授权",
-                        subtitle = "后台虚拟屏、单图层透视截图与系统级终端控制",
+                        title = trUi("ROOT 权限授权", "ROOT Permissions"),
+                        subtitle = trUi("后台虚拟屏、单图层透视截图与系统级终端控制", "Virtual display, layer screenshot & system shell control"),
                         grantedCount = rootGrantedCount,
                         totalCount = 1,
                         isChecking = rootItem.granted == null,
@@ -2507,30 +2586,30 @@ private fun PermissionsTab(
         }
 
         Column {
-            GroupHeader("核心控制")
+            GroupHeader(trUi("核心控制", "Core Controls"))
             GroupedCard {
                 SettingToggleRow(
-                    title = "本地对话免审批直通",
-                    subtitle = "开启 --dangerously-skip-permissions",
+                    title = trUi("本地对话免审批直通", "Auto-Approve Local Actions"),
+                    subtitle = trUi("开启 --dangerously-skip-permissions", "Pass --dangerously-skip-permissions"),
                     checked = autoApprove,
                     onCheckedChange = onAutoApproveChange
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "工具权限预设",
+                    title = trUi("工具权限预设", "Tool Permission Preset"),
                     valueText = permLabels[draft.toolPermission] ?: draft.toolPermission,
                     onClick = { showPermPicker = true }
                 )
                 Hairline()
                 SettingToggleRow(
-                    title = "允许访问工作区外文件",
+                    title = trUi("允许访问工作区外文件", "Allow Outside Workspace"),
                     checked = draft.allowNonWorkspaceAccess,
                     onCheckedChange = { onDraftChange(draft.copy(allowNonWorkspaceAccess = it)) }
                 )
                 Hairline()
                 SettingToggleRow(
-                    title = "启用终端沙箱",
-                    subtitle = "安卓端建议保持关闭",
+                    title = trUi("启用终端沙箱", "Enable Terminal Sandbox"),
+                    subtitle = trUi("安卓端建议保持关闭", "Recommended off on Android"),
                     checked = draft.enableTerminalSandbox,
                     onCheckedChange = { onDraftChange(draft.copy(enableTerminalSandbox = it)) }
                 )
@@ -2538,12 +2617,12 @@ private fun PermissionsTab(
         }
 
         Column {
-            GroupHeader("细粒度权限规则")
+            GroupHeader(trUi("细粒度权限规则", "Fine-Grained Rules"))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 8.dp)) {
                 listOf(
-                    Triple("allow", "允许 (${draft.allowRules.size})", c.green),
-                    Triple("ask", "询问 (${draft.askRules.size})", c.amber),
-                    Triple("deny", "禁止 (${draft.denyRules.size})", c.red)
+                    Triple("allow", trUi("允许 (${draft.allowRules.size})", "Allow (${draft.allowRules.size})"), c.green),
+                    Triple("ask", trUi("询问 (${draft.askRules.size})", "Ask (${draft.askRules.size})"), c.amber),
+                    Triple("deny", trUi("禁止 (${draft.denyRules.size})", "Deny (${draft.denyRules.size})"), c.red)
                 ).forEach { (id, label, dot) ->
                     val active = ruleBucket == id
                     Row(
@@ -2569,7 +2648,7 @@ private fun PermissionsTab(
             }
             GroupedCard {
                 if (currentRules.isEmpty()) {
-                    Text("暂无规则", fontSize = 13.sp, color = c.textMuted, modifier = Modifier.padding(14.dp))
+                    Text(trUi("暂无规则", "No rules yet"), fontSize = 13.sp, color = c.textMuted, modifier = Modifier.padding(14.dp))
                 } else {
                     currentRules.forEachIndexed { idx, r ->
                         Row(
@@ -2590,7 +2669,7 @@ private fun PermissionsTab(
                                 },
                                 modifier = Modifier.size(26.dp)
                             ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                                Icon(Icons.Rounded.Close, contentDescription = trUi("移除", "Remove"), tint = c.textMuted, modifier = Modifier.size(15.dp))
                             }
                         }
                         Hairline()
@@ -2605,13 +2684,13 @@ private fun PermissionsTab(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                    Text("添加规则", fontSize = 13.5.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                    Text(trUi("添加规则", "Add Rule"), fontSize = 13.5.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
                 }
             }
         }
 
         Column {
-            GroupHeader("受信任工作区")
+            GroupHeader(trUi("受信任工作区", "Trusted Workspaces"))
             GroupedCard {
                 draft.trustedWorkspaces.forEachIndexed { idx, p ->
                     Row(
@@ -2625,7 +2704,7 @@ private fun PermissionsTab(
                         IconButton(onClick = {
                             onDraftChange(draft.copy(trustedWorkspaces = draft.trustedWorkspaces.filterIndexed { i, _ -> i != idx }))
                         }, modifier = Modifier.size(26.dp)) {
-                            Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Close, contentDescription = trUi("移除", "Remove"), tint = c.textMuted, modifier = Modifier.size(15.dp))
                         }
                     }
                     Hairline()
@@ -2639,7 +2718,7 @@ private fun PermissionsTab(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                    Text("添加信任目录", fontSize = 13.5.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                    Text(trUi("添加信任目录", "Add Trusted Folder"), fontSize = 13.5.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -2648,12 +2727,12 @@ private fun PermissionsTab(
 
     if (showPermPicker) {
         OptionPickerDialog(
-            title = "工具权限预设",
+            title = trUi("工具权限预设", "Tool Permission Preset"),
             options = listOf(
-                "always-proceed" to "总是自动放行",
-                "request-review" to "写/命令需确认",
-                "proceed-in-sandbox" to "仅沙箱内放行",
-                "strict" to "严格（读写全问）"
+                "always-proceed" to trUi("总是自动放行", "Always Proceed"),
+                "request-review" to trUi("写/命令需确认", "Ask for Writes/Commands"),
+                "proceed-in-sandbox" to trUi("仅沙箱内放行", "Sandbox Only"),
+                "strict" to trUi("严格（读写全问）", "Strict (Ask Everything)")
             ),
             selected = draft.toolPermission,
             onSelect = { onDraftChange(draft.copy(toolPermission = it)) },
@@ -2663,12 +2742,12 @@ private fun PermissionsTab(
 
     if (showAddRule) {
         val actions = listOf(
-            "command" to "执行命令",
-            "read_file" to "读取文件",
-            "write_file" to "写入文件",
-            "read_url" to "读取网页",
-            "execute_url" to "浏览器访问",
-            "mcp" to "MCP 工具"
+            "command" to trUi("执行命令", "Command"),
+            "read_file" to trUi("读取文件", "Read File"),
+            "write_file" to trUi("写入文件", "Write File"),
+            "read_url" to trUi("读取网页", "Read URL"),
+            "execute_url" to trUi("浏览器访问", "Browser URL"),
+            "mcp" to trUi("MCP 工具", "MCP Tool")
         )
         var action by remember { mutableStateOf("command") }
         var target by remember { mutableStateOf("") }
@@ -2677,7 +2756,7 @@ private fun PermissionsTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("添加权限规则", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("添加权限规则", "Add Permission Rule"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     @OptIn(ExperimentalLayoutApi::class)
@@ -2698,8 +2777,8 @@ private fun PermissionsTab(
                     OutlinedTextField(
                         value = target,
                         onValueChange = { target = it },
-                        label = { Text("匹配目标（支持 * 通配符）") },
-                        placeholder = { Text("例如 git status 或 /sdcard/*") },
+                        label = { Text(trUi("匹配目标（支持 * 通配符）", "Target pattern (supports *)")) },
+                        placeholder = { Text(trUi("例如 git status 或 /sdcard/*", "e.g. git status or /sdcard/*")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -2718,17 +2797,17 @@ private fun PermissionsTab(
                         showAddRule = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("添加") }
+                ) { Text(trUi("添加", "Add")) }
             },
-            dismissButton = { TextButton(onClick = { showAddRule = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { showAddRule = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
     if (showAddWorkspace) {
         TextInputDialog(
-            title = "添加受信任工作区",
+            title = trUi("添加受信任工作区", "Add Trusted Workspace"),
             initial = "/sdcard",
-            label = "目录绝对路径",
+            label = trUi("目录绝对路径", "Absolute directory path"),
             onConfirm = { p ->
                 if (p.isNotBlank()) onDraftChange(draft.copy(trustedWorkspaces = (draft.trustedWorkspaces + p.trim()).distinct()))
             },
@@ -2738,10 +2817,10 @@ private fun PermissionsTab(
 
     if (showAccControlDialog) {
         val guardText = when {
-            !autoKeepAcc -> "已关闭自动守护（手动）"
-            rootGranted == true -> "ROOT 无障碍"
-            writeSecureGranted -> "ADB 无线调试无障碍"
-            else -> "普通手动（未配置防掉线）"
+            !autoKeepAcc -> trUi("已关闭自动守护（手动）", "Auto-restore off (Manual)")
+            rootGranted == true -> trUi("ROOT 无障碍", "ROOT Accessibility")
+            writeSecureGranted -> trUi("ADB 无线调试无障碍", "ADB Wireless Accessibility")
+            else -> trUi("普通手动（未配置防掉线）", "Manual (no keep-alive)")
         }
         val guardColor = when {
             !autoKeepAcc -> c.textSecondary
@@ -2753,7 +2832,7 @@ private fun PermissionsTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("无障碍权限检测", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("无障碍权限检测", "Accessibility Service"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -2772,9 +2851,9 @@ private fun PermissionsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("服务状态", fontSize = 13.sp, color = c.textMuted)
+                            Text(trUi("服务状态", "Service Status"), fontSize = 13.sp, color = c.textMuted)
                             Text(
-                                text = if (accEnabledNow) "已开启" else "未开启",
+                                text = if (accEnabledNow) trUi("已开启", "On") else trUi("未开启", "Off"),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = if (accEnabledNow) c.green else c.amber
@@ -2785,7 +2864,7 @@ private fun PermissionsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("当前守护方式", fontSize = 13.sp, color = c.textMuted)
+                            Text(trUi("当前守护方式", "Guard Mode"), fontSize = 13.sp, color = c.textMuted)
                             Text(
                                 text = guardText,
                                 fontSize = 13.sp,
@@ -2798,9 +2877,9 @@ private fun PermissionsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("安全设置权限", fontSize = 13.sp, color = c.textMuted)
+                            Text(trUi("安全设置权限", "Secure Settings"), fontSize = 13.sp, color = c.textMuted)
                             Text(
-                                text = if (writeSecureGranted) "WRITE_SECURE_SETTINGS 已授权" else "未授权",
+                                text = if (writeSecureGranted) trUi("WRITE_SECURE_SETTINGS 已授权", "WRITE_SECURE_SETTINGS Granted") else trUi("未授权", "Not Granted"),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = if (writeSecureGranted) c.green else c.amber
@@ -2829,8 +2908,8 @@ private fun PermissionsTab(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                            Text("掉线自动恢复", fontSize = 13.5.sp, color = c.textPrimary)
-                            Text("划掉后台重启后自动拉起无障碍", fontSize = 11.5.sp, color = c.textMuted)
+                            Text(trUi("掉线自动恢复", "Auto-Restore"), fontSize = 13.5.sp, color = c.textPrimary)
+                            Text(trUi("划掉后台重启后自动拉起无障碍", "Re-enable accessibility automatically after restart"), fontSize = 11.5.sp, color = c.textMuted)
                         }
                         Switch(
                             checked = autoKeepAcc,
@@ -2849,7 +2928,7 @@ private fun PermissionsTab(
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("免 ROOT 无线调试 ADB 授权命令", fontSize = 12.sp, color = c.textMuted)
+                        Text(trUi("免 ROOT 无线调试 ADB 授权命令", "Rootless ADB Grant Command"), fontSize = 12.sp, color = c.textMuted)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2866,11 +2945,11 @@ private fun PermissionsTab(
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GhostActionPill("复制命令") {
+                            GhostActionPill(trUi("复制命令", "Copy Command")) {
                                 copyTextToClipboard(context, DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD)
-                                Toast.makeText(context, "已复制 ADB 授权命令", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, AppI18n.tr("已复制 ADB 授权命令", "Copied ADB grant command"), Toast.LENGTH_SHORT).show()
                             }
-                            GhostActionPill("无线调试设置") {
+                            GhostActionPill(trUi("无线调试设置", "Wireless Debugging")) {
                                 DevicePermissionHelper.openDeveloperOptions(context)
                             }
                         }
@@ -2892,7 +2971,7 @@ private fun PermissionsTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("打开系统无障碍设置页", fontSize = 13.5.sp, color = c.textPrimary)
+                        Text(trUi("打开系统无障碍设置页", "Open System Accessibility Settings"), fontSize = 13.5.sp, color = c.textPrimary)
                         Icon(
                             Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
@@ -2912,14 +2991,14 @@ private fun PermissionsTab(
                                 val ok = DevicePermissionHelper.disableAccessibility(context)
                                 localRefreshTick++
                                 if (ok) {
-                                    Toast.makeText(context, "已关闭无障碍服务与自动恢复", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, AppI18n.tr("已关闭无障碍服务与自动恢复", "Accessibility and auto-restore disabled"), Toast.LENGTH_SHORT).show()
                                 } else {
                                     DevicePermissionHelper.openPermissionSettings(
                                         context = context,
                                         id = DevicePermissionHelper.ID_ACCESSIBILITY,
                                         currentlyGranted = true
                                     )
-                                    Toast.makeText(context, "请在系统无障碍页手动关闭", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, AppI18n.tr("请在系统无障碍页手动关闭", "Please disable it in System Accessibility Settings"), Toast.LENGTH_SHORT).show()
                                 }
                             }
                         },
@@ -2927,7 +3006,7 @@ private fun PermissionsTab(
                             containerColor = c.red.copy(alpha = 0.14f),
                             contentColor = c.red
                         )
-                    ) { Text("关闭无障碍") }
+                    ) { Text(trUi("关闭无障碍", "Disable")) }
                 } else {
                     Button(
                         onClick = {
@@ -2937,7 +3016,7 @@ private fun PermissionsTab(
                                 val ok = DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
                                 localRefreshTick++
                                 if (ok) {
-                                    Toast.makeText(context, "已开启无障碍服务", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, AppI18n.tr("已开启无障碍服务", "Accessibility service enabled"), Toast.LENGTH_SHORT).show()
                                 } else {
                                     DevicePermissionHelper.openPermissionSettings(
                                         context = context,
@@ -2948,11 +3027,11 @@ private fun PermissionsTab(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                    ) { Text("开启无障碍") }
+                    ) { Text(trUi("开启无障碍", "Enable")) }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAccControlDialog = false }) { Text("关闭", color = c.textSecondary) }
+                TextButton(onClick = { showAccControlDialog = false }) { Text(trUi("关闭", "Close"), color = c.textSecondary) }
             }
         )
     }
@@ -2992,8 +3071,8 @@ private fun CollapsiblePermissionCardHeader(
         else -> c.amber
     }
     val badgeLabel = when {
-        isChecking -> "检测中"
-        else -> "已授权 $grantedCount/$totalCount"
+        isChecking -> trUi("检测中", "Checking...")
+        else -> trUi("已授权 $grantedCount/$totalCount", "Granted $grantedCount/$totalCount")
     }
 
     Row(
@@ -3069,7 +3148,7 @@ private fun CollapsiblePermissionCardHeader(
             }
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = if (expanded) "收起" else "展开",
+                contentDescription = if (expanded) trUi("收起", "Collapse") else trUi("展开", "Expand"),
                 tint = c.textMuted,
                 modifier = Modifier.size(20.dp).rotate(chevronRotation)
             )
@@ -3083,6 +3162,7 @@ private fun DevicePermissionRow(
     onClick: () -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3093,12 +3173,12 @@ private fun DevicePermissionRow(
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
             Text(
-                text = item.title,
+                text = localizedPermissionTitle(item, isEn),
                 fontSize = 14.5.sp,
                 color = c.textPrimary
             )
             Text(
-                text = item.purpose,
+                text = localizedPermissionPurpose(item, isEn),
                 fontSize = 12.sp,
                 lineHeight = 16.5.sp,
                 color = c.textMuted,
@@ -3124,11 +3204,7 @@ private fun DevicePermissionRow(
                 false -> c.amber
                 null -> c.textSecondary
             }
-            val statusLabel = when (item.granted) {
-                true -> item.grantedLabel
-                false -> item.deniedLabel
-                null -> item.unknownLabel
-            }
+            val statusLabel = localizedPermissionStatus(item, isEn)
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
@@ -3177,6 +3253,7 @@ private fun PluginsTab(
     onValidate: (String, (String) -> Unit) -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     var subTab by remember { mutableIntStateOf(0) } // 0 = 插件市场, 1 = 已安装
     var searchQuery by remember { mutableStateOf("") }
     var showInstall by remember { mutableStateOf(false) }
@@ -3186,7 +3263,7 @@ private fun PluginsTab(
     var confirmCompatPlugin by remember { mutableStateOf<OfficialPluginEntry?>(null) }
 
     val installedNames = remember(plugins) { plugins.map { it.name.lowercase() }.toSet() }
-    val filteredCatalog = remember(searchQuery) {
+    val filteredCatalog = remember(searchQuery, isEn) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
             OfficialPluginCatalog.entries
@@ -3195,12 +3272,14 @@ private fun PluginsTab(
                 e.displayName.contains(q, ignoreCase = true) ||
                     e.id.contains(q, ignoreCase = true) ||
                     e.category.contains(q, ignoreCase = true) ||
-                    e.description.contains(q, ignoreCase = true)
+                    e.categoryLabel(isEn).contains(q, ignoreCase = true) ||
+                    e.description.contains(q, ignoreCase = true) ||
+                    e.descriptionLabel(isEn).contains(q, ignoreCase = true)
             }
         }
     }
-    val groupedCatalog = remember(filteredCatalog) {
-        filteredCatalog.groupBy { it.category }
+    val groupedCatalog = remember(filteredCatalog, isEn) {
+        filteredCatalog.groupBy { it.categoryLabel(isEn) }
     }
 
     Column(
@@ -3222,7 +3301,10 @@ private fun PluginsTab(
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                listOf("插件市场", "已安装 (${plugins.size})").forEachIndexed { idx, label ->
+                listOf(
+                    trUi("插件市场", "Marketplace"),
+                    trUi("已安装 (${plugins.size})", "Installed (${plugins.size})")
+                ).forEachIndexed { idx, label ->
                     val sel = subTab == idx
                     Box(
                         modifier = Modifier
@@ -3240,23 +3322,23 @@ private fun PluginsTab(
                     }
                 }
             }
-            GhostActionPill("刷新") { onRefresh() }
+            GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
         }
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            GhostActionPill("手动安装") { showInstall = true }
-            GhostActionPill("导入") { showImport = true }
-            GhostActionPill("校验") { showValidate = true }
+            GhostActionPill(trUi("手动安装", "Manual")) { showInstall = true }
+            GhostActionPill(trUi("导入", "Import")) { showImport = true }
+            GhostActionPill(trUi("校验", "Validate")) { showValidate = true }
         }
 
         if (subTab == 0) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索官方插件...", fontSize = 13.sp, color = c.textMuted) },
+                placeholder = { Text(trUi("搜索官方插件...", "Search official plugins..."), fontSize = 13.sp, color = c.textMuted) },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp)) },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
@@ -3278,7 +3360,10 @@ private fun PluginsTab(
             ) {
                 item {
                     Text(
-                        text = "直接通过手机端 agy-bin 从官方目录 antigravity-plugins-official 拉取安装。带桌面二进制/OAuth 的插件已单独标注。",
+                        text = trUi(
+                            "直接通过手机端 agy-bin 从官方目录 antigravity-plugins-official 拉取安装。带桌面二进制/OAuth 的插件已单独标注。",
+                            "Installs from antigravity-plugins-official via on-device agy-bin. Plugins requiring desktop binaries or OAuth are labeled."
+                        ),
                         fontSize = 11.5.sp,
                         lineHeight = 16.5.sp,
                         color = c.textMuted,
@@ -3288,7 +3373,7 @@ private fun PluginsTab(
                 if (groupedCatalog.isEmpty()) {
                     item {
                         Box(modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                            Text("没有匹配的插件", fontSize = 13.sp, color = c.textMuted)
+                            Text(trUi("没有匹配的插件", "No matching plugins"), fontSize = 13.sp, color = c.textMuted)
                         }
                     }
                 } else {
@@ -3326,7 +3411,7 @@ private fun PluginsTab(
                                                                 .padding(horizontal = 6.dp, vertical = 1.dp)
                                                         ) {
                                                             Text(
-                                                                text = "需桌面/OAuth",
+                                                                text = trUi("需桌面/OAuth", "Desktop/OAuth"),
                                                                 fontSize = 9.5.sp,
                                                                 color = c.amber
                                                             )
@@ -3334,7 +3419,7 @@ private fun PluginsTab(
                                                     }
                                                 }
                                                 Text(
-                                                    text = entry.description,
+                                                    text = entry.descriptionLabel(isEn),
                                                     fontSize = 11.5.sp,
                                                     lineHeight = 16.sp,
                                                     color = c.textMuted,
@@ -3357,7 +3442,7 @@ private fun PluginsTab(
                                                             strokeWidth = 1.6.dp,
                                                             color = c.accent
                                                         )
-                                                        Text("安装中", fontSize = 11.5.sp, color = c.textSecondary)
+                                                        Text(trUi("安装中", "Installing"), fontSize = 11.5.sp, color = c.textSecondary)
                                                     }
                                                 }
                                                 isInstalled -> {
@@ -3368,7 +3453,7 @@ private fun PluginsTab(
                                                             .clickable { subTab = 1 }
                                                             .padding(horizontal = 10.dp, vertical = 5.5.dp)
                                                     ) {
-                                                        Text("已安装", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.green)
+                                                        Text(trUi("已安装", "Installed"), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.green)
                                                     }
                                                 }
                                                 else -> {
@@ -3385,7 +3470,7 @@ private fun PluginsTab(
                                                             }
                                                             .padding(horizontal = 11.dp, vertical = 5.5.dp)
                                                     ) {
-                                                        Text("+ 添加", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccentContainer)
+                                                        Text(trUi("+ 添加", "+ Add"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccentContainer)
                                                     }
                                                 }
                                             }
@@ -3401,7 +3486,11 @@ private fun PluginsTab(
         } else {
             if (plugins.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("当前未安装任何插件，切到「插件市场」即可一键添加", fontSize = 13.sp, color = c.textMuted)
+                    Text(
+                        trUi("当前未安装任何插件，切到「插件市场」即可一键添加", "No plugins installed yet. Switch to Marketplace to add one."),
+                        fontSize = 13.sp,
+                        color = c.textMuted
+                    )
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -3425,7 +3514,7 @@ private fun PluginsTab(
                                 }
                                 Switch(checked = p.enabled, onCheckedChange = { onToggle(p.name, it) }, colors = agySwitchColors())
                                 IconButton(onClick = { onUninstall(p.name) }, modifier = Modifier.size(28.dp)) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "卸载", tint = c.red, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = trUi("卸载", "Uninstall"), tint = c.red, modifier = Modifier.size(18.dp))
                                 }
                             }
                             if (idx < plugins.lastIndex) Hairline()
@@ -3442,10 +3531,15 @@ private fun PluginsTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("安装「${entry.displayName}」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("安装「${entry.displayName}」？", "Install \"${entry.displayName}\"?"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Text(
-                    text = entry.note.ifBlank { "该插件依赖桌面端二进制或独立 OAuth 授权，在手机 CLI 中可能无法完整运行，是否仍尝试安装？" },
+                    text = entry.noteLabel(isEn).ifBlank {
+                        trUi(
+                            "该插件依赖桌面端二进制或独立 OAuth 授权，在手机 CLI 中可能无法完整运行，是否仍尝试安装？",
+                            "This plugin relies on desktop binaries or standalone OAuth and may not work fully on mobile CLI. Install anyway?"
+                        )
+                    },
                     fontSize = 13.sp,
                     color = c.textSecondary
                 )
@@ -3456,12 +3550,12 @@ private fun PluginsTab(
                     confirmCompatPlugin = null
                     onInstall(target)
                 }) {
-                    Text("仍要安装", color = c.accent)
+                    Text(trUi("仍要安装", "Install Anyway"), color = c.accent)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmCompatPlugin = null }) {
-                    Text("取消", color = c.textSecondary)
+                    Text(trUi("取消", "Cancel"), color = c.textSecondary)
                 }
             }
         )
@@ -3469,9 +3563,9 @@ private fun PluginsTab(
 
     if (showInstall) {
         TextInputDialog(
-            title = "安装插件",
+            title = trUi("安装插件", "Install Plugin"),
             initial = "",
-            label = "插件目录或 plugin@marketplace",
+            label = trUi("插件目录或 plugin@marketplace", "Plugin dir or plugin@marketplace"),
             placeholder = "gemini-api@antigravity-plugins-official",
             onConfirm = { if (it.isNotBlank()) onInstall(it) },
             onDismiss = { showInstall = false }
@@ -3480,8 +3574,8 @@ private fun PluginsTab(
 
     if (showImport) {
         OptionPickerDialog(
-            title = "从其他工具导入插件",
-            options = listOf("" to "自动检测", "gemini" to "Gemini CLI", "claude" to "Claude Code"),
+            title = trUi("从其他工具导入插件", "Import Plugins"),
+            options = listOf("" to trUi("自动检测", "Auto-detect"), "gemini" to "Gemini CLI", "claude" to "Claude Code"),
             selected = "",
             onSelect = { onImport(it) },
             onDismiss = { showImport = false }
@@ -3490,9 +3584,9 @@ private fun PluginsTab(
 
     if (showValidate) {
         TextInputDialog(
-            title = "校验插件包",
+            title = trUi("校验插件包", "Validate Plugin"),
             initial = "",
-            label = "插件目录、zip 路径或 URL",
+            label = trUi("插件目录、zip 路径或 URL", "Plugin dir, zip path, or URL"),
             onConfirm = { if (it.isNotBlank()) onValidate(it) { res -> validateResult = res } },
             onDismiss = { showValidate = false }
         )
@@ -3504,9 +3598,9 @@ private fun PluginsTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("校验结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("校验结果", "Validation Result"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = { Text(res, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary) },
-            confirmButton = { TextButton(onClick = { validateResult = null }) { Text("关闭", color = c.textPrimary) } }
+            confirmButton = { TextButton(onClick = { validateResult = null }) { Text(trUi("关闭", "Close"), color = c.textPrimary) } }
         )
     }
 }
@@ -3526,13 +3620,13 @@ private fun McpTab(
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GhostActionPill("+ 添加 MCP 服务") { showAdd = true }
-            GhostActionPill("刷新") { onRefresh() }
+            GhostActionPill(trUi("+ 添加 MCP 服务", "+ Add MCP Server")) { showAdd = true }
+            GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
         }
 
         if (servers.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("尚未配置任何 MCP 服务器", fontSize = 13.5.sp, color = c.textMuted)
+                Text(trUi("尚未配置任何 MCP 服务器", "No MCP servers configured"), fontSize = 13.5.sp, color = c.textMuted)
             }
         } else {
             GroupedCard {
@@ -3558,7 +3652,7 @@ private fun McpTab(
                         }
                         Switch(checked = s.enabled, onCheckedChange = { onToggle(s.name, it) }, colors = agySwitchColors())
                         IconButton(onClick = { onRemove(s.name) }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = c.red, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = trUi("删除", "Delete"), tint = c.red, modifier = Modifier.size(18.dp))
                         }
                     }
                     if (idx < servers.lastIndex) Hairline()
@@ -3580,11 +3674,11 @@ private fun McpTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("添加 MCP 服务器", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("添加 MCP 服务器", "Add MCP Server"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("http" to "HTTP 远程", "stdio" to "Stdio 本地").forEach { (id, label) ->
+                        listOf("http" to trUi("HTTP 远程", "HTTP Remote"), "stdio" to trUi("Stdio 本地", "Stdio Local")).forEach { (id, label) ->
                             val sel = type == id
                             Box(
                                 modifier = Modifier
@@ -3597,20 +3691,20 @@ private fun McpTab(
                             }
                         }
                     }
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("服务名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(trUi("服务名称", "Server Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         value = target,
                         onValueChange = { target = it },
-                        label = { Text(if (type == "http") "服务 URL" else "可执行命令") },
+                        label = { Text(if (type == "http") trUi("服务 URL", "Server URL") else trUi("可执行命令", "Executable Command")) },
                         placeholder = { Text(if (type == "http") "https://example.com/mcp" else "python3") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (type == "stdio") {
-                        OutlinedTextField(value = args, onValueChange = { args = it }, label = { Text("启动参数（空格分隔）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = envs, onValueChange = { envs = it }, label = { Text("环境变量（每行 KEY=VALUE）") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = args, onValueChange = { args = it }, label = { Text(trUi("启动参数（空格分隔）", "Arguments (space-separated)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = envs, onValueChange = { envs = it }, label = { Text(trUi("环境变量（每行 KEY=VALUE）", "Env Vars (one KEY=VALUE per line)")) }, modifier = Modifier.fillMaxWidth())
                     } else {
-                        OutlinedTextField(value = headers, onValueChange = { headers = it }, label = { Text("请求头（每行 Key: Value）") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = headers, onValueChange = { headers = it }, label = { Text(trUi("请求头（每行 Key: Value）", "Headers (one Key: Value per line)")) }, modifier = Modifier.fillMaxWidth())
                     }
                 }
             },
@@ -3622,9 +3716,9 @@ private fun McpTab(
                         showAdd = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("添加") }
+                ) { Text(trUi("添加", "Add")) }
             },
-            dismissButton = { TextButton(onClick = { showAdd = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { showAdd = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 }
@@ -3648,6 +3742,7 @@ private fun SkillsAndRulesTab(
     onDeleteSkill: (String, Boolean) -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     var showRulesEditor by remember { mutableStateOf(false) }
     var showHooksEditor by remember { mutableStateOf(false) }
     var showAgentPicker by remember { mutableStateOf(false) }
@@ -3662,23 +3757,23 @@ private fun SkillsAndRulesTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
-            GroupHeader("指令、钩子与角色")
+            GroupHeader(trUi("指令、钩子与角色", "Instructions, Hooks & Agent"))
             GroupedCard {
                 SettingValueRow(
-                    title = "全局规则 (AGENTS.md)",
-                    subtitle = if (globalRules.isBlank()) "未配置" else "${globalRules.length} 字",
+                    title = trUi("全局规则 (AGENTS.md)", "Global Rules (AGENTS.md)"),
+                    subtitle = if (globalRules.isBlank()) trUi("未配置", "Not Set") else trUi("${globalRules.length} 字", "${globalRules.length} chars"),
                     onClick = { showRulesEditor = true }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "生命周期钩子 (hooks.json)",
-                    subtitle = if (hooksJson.trim() == "{}" || hooksJson.isBlank()) "未配置" else "已配置",
+                    title = trUi("生命周期钩子 (hooks.json)", "Lifecycle Hooks (hooks.json)"),
+                    subtitle = if (hooksJson.trim() == "{}" || hooksJson.isBlank()) trUi("未配置", "Not Set") else trUi("已配置", "Configured"),
                     onClick = { showHooksEditor = true }
                 )
                 Hairline()
                 SettingValueRow(
-                    title = "默认 Agent 角色",
-                    valueText = defaultAgent.ifBlank { "系统默认" },
+                    title = trUi("默认 Agent 角色", "Default Agent"),
+                    valueText = defaultAgent.ifBlank { trUi("系统默认", "System Default") },
                     onClick = {
                         onFetchAgents()
                         showAgentPicker = true
@@ -3693,15 +3788,15 @@ private fun SkillsAndRulesTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                GroupHeader("自定义技能 (${skills.size})")
+                GroupHeader(trUi("自定义技能 (${skills.size})", "Custom Skills (${skills.size})"))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GhostActionPill("+ 新建") { creatingSkill = true }
-                    GhostActionPill("刷新") { onRefreshSkills() }
+                    GhostActionPill(trUi("+ 新建", "+ New")) { creatingSkill = true }
+                    GhostActionPill(trUi("刷新", "Refresh")) { onRefreshSkills() }
                 }
             }
             GroupedCard {
                 if (skills.isEmpty()) {
-                    Text("暂无自定义技能", fontSize = 13.sp, color = c.textMuted, modifier = Modifier.padding(14.dp))
+                    Text(trUi("暂无自定义技能", "No custom skills yet"), fontSize = 13.sp, color = c.textMuted, modifier = Modifier.padding(14.dp))
                 } else {
                     skills.forEachIndexed { idx, sk ->
                         Row(
@@ -3720,7 +3815,7 @@ private fun SkillsAndRulesTab(
                             }
                             Switch(checked = sk.enabled, onCheckedChange = { onToggleSkill(sk.name, it) }, colors = agySwitchColors())
                             IconButton(onClick = { onDeleteSkill(sk.name, sk.enabled) }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = c.red, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = trUi("删除", "Delete"), tint = c.red, modifier = Modifier.size(18.dp))
                             }
                         }
                         if (idx < skills.lastIndex) Hairline()
@@ -3733,8 +3828,8 @@ private fun SkillsAndRulesTab(
 
     if (showAgentPicker) {
         OptionPickerDialog(
-            title = "选择默认 Agent",
-            options = listOf("" to "系统默认") + agents.map { it.name to it.name },
+            title = trUi("选择默认 Agent", "Select Default Agent"),
+            options = listOf("" to trUi("系统默认", "System Default")) + agents.map { it.name to it.name },
             selected = defaultAgent,
             onSelect = onSelectDefaultAgent,
             onDismiss = { showAgentPicker = false }
@@ -3748,12 +3843,12 @@ private fun SkillsAndRulesTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("全局规则 (AGENTS.md)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("全局规则 (AGENTS.md)", "Global Rules (AGENTS.md)"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("支持 Markdown 格式全局指令") },
+                    placeholder = { Text(trUi("支持 Markdown 格式全局指令", "Markdown global instructions")) },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 360.dp)
                 )
             },
@@ -3764,9 +3859,9 @@ private fun SkillsAndRulesTab(
                         showRulesEditor = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("保存") }
+                ) { Text(trUi("保存", "Save")) }
             },
-            dismissButton = { TextButton(onClick = { showRulesEditor = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { showRulesEditor = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
@@ -3777,7 +3872,7 @@ private fun SkillsAndRulesTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("生命周期钩子 (hooks.json)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("生命周期钩子 (hooks.json)", "Lifecycle Hooks (hooks.json)"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -3788,7 +3883,7 @@ private fun SkillsAndRulesTab(
                     )
                     TextButton(onClick = {
                         text = "{\n  \"PreToolUse\": [],\n  \"PostToolUse\": [],\n  \"Stop\": []\n}"
-                    }) { Text("填入空白结构模板", color = c.textSecondary) }
+                    }) { Text(trUi("填入空白结构模板", "Insert Empty Template"), color = c.textSecondary) }
                 }
             },
             confirmButton = {
@@ -3798,9 +3893,9 @@ private fun SkillsAndRulesTab(
                         showHooksEditor = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("保存") }
+                ) { Text(trUi("保存", "Save")) }
             },
-            dismissButton = { TextButton(onClick = { showHooksEditor = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { showHooksEditor = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
@@ -3811,7 +3906,7 @@ private fun SkillsAndRulesTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("编辑技能: ${sk.name}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("编辑技能: ${sk.name}", "Edit Skill: ${sk.name}"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = content,
@@ -3826,25 +3921,33 @@ private fun SkillsAndRulesTab(
                         editingSkill = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("保存") }
+                ) { Text(trUi("保存", "Save")) }
             },
-            dismissButton = { TextButton(onClick = { editingSkill = null }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { editingSkill = null }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 
     if (creatingSkill) {
         var name by remember { mutableStateOf("") }
-        var content by remember { mutableStateOf("---\nname: my-skill\ndescription: 简要描述技能用途\n---\n\n在这里编写技能指令...\n") }
+        var content by remember(isEn) {
+            mutableStateOf(
+                if (isEn) {
+                    "---\nname: my-skill\ndescription: Describe what this skill does\n---\n\nWrite skill instructions here...\n"
+                } else {
+                    "---\nname: my-skill\ndescription: 简要描述技能用途\n---\n\n在这里编写技能指令...\n"
+                }
+            )
+        }
         AlertDialog(
             onDismissRequest = { creatingSkill = false },
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("新建技能", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("新建技能", "New Skill"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("技能英文目录名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("SKILL.md 内容") }, modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 280.dp))
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(trUi("技能英文目录名", "Skill folder name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text(trUi("SKILL.md 内容", "SKILL.md content")) }, modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 280.dp))
                 }
             },
             confirmButton = {
@@ -3855,9 +3958,9 @@ private fun SkillsAndRulesTab(
                         creatingSkill = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("创建") }
+                ) { Text(trUi("创建", "Create")) }
             },
-            dismissButton = { TextButton(onClick = { creatingSkill = false }) { Text("取消", color = c.textSecondary) } }
+            dismissButton = { TextButton(onClick = { creatingSkill = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
         )
     }
 }
@@ -3887,6 +3990,7 @@ private fun AccountAndLogsTab(
     onEditRawJson: (isConfig: Boolean) -> Unit
 ) {
     val c = agyColors()
+    val isEn = isAppEn()
     val context = LocalContext.current
     var showGcpDialog by remember { mutableStateOf(false) }
     var changelogText by remember { mutableStateOf<String?>(null) }
@@ -3904,8 +4008,8 @@ private fun AccountAndLogsTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                GroupHeader("当前账号与额度")
-                GhostActionPill(if (quotaSummary.isLoading) "刷新中..." else "刷新") {
+                GroupHeader(trUi("当前账号与额度", "Account & Quota"))
+                GhostActionPill(if (quotaSummary.isLoading) trUi("刷新中...", "Refreshing...") else trUi("刷新", "Refresh")) {
                     if (!quotaSummary.isLoading) onRefreshAccountQuota()
                 }
             }
@@ -3924,7 +4028,7 @@ private fun AccountAndLogsTab(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = accountProfile.displayName.ifBlank { accountProfile.email.ifBlank { "未检测到已登录账号" } },
+                                text = accountProfile.displayName.ifBlank { accountProfile.email.ifBlank { trUi("未检测到已登录账号", "No signed-in account detected") } },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.textPrimary,
@@ -4000,49 +4104,49 @@ private fun AccountAndLogsTab(
         }
 
         Column {
-            GroupHeader("账号与认证 (${mode.label}模式)")
+            GroupHeader(trUi("账号与认证 (${mode.label(false)}模式)", "Account & Auth (${mode.label(true)} Mode)"))
             GroupedCard {
-                SettingValueRow(title = "个人 Google 账号登录", onClick = { onLoginOAuth("oauth-personal") })
+                SettingValueRow(title = trUi("个人 Google 账号登录", "Personal Google Sign-In"), onClick = { onLoginOAuth("oauth-personal") })
                 Hairline()
-                SettingValueRow(title = "企业版账号登录", onClick = { onLoginOAuth("oauth-business") })
+                SettingValueRow(title = trUi("企业版账号登录", "Business Account Sign-In"), onClick = { onLoginOAuth("oauth-business") })
                 Hairline()
                 SettingValueRow(
-                    title = "Vertex AI (GCP) 配置与登录",
-                    valueText = gcpProject.ifBlank { "未配置" },
+                    title = trUi("Vertex AI (GCP) 配置与登录", "Vertex AI (GCP) Setup & Sign-In"),
+                    valueText = gcpProject.ifBlank { trUi("未配置", "Not Set") },
                     onClick = { showGcpDialog = true }
                 )
                 Hairline()
-                SettingValueRow(title = "同步账号：Root → 普通", onClick = onSyncRootToNormal)
+                SettingValueRow(title = trUi("同步账号：Root → 普通", "Sync Account: Root → Standard"), onClick = onSyncRootToNormal)
                 Hairline()
-                SettingValueRow(title = "同步账号：普通 → Root", onClick = onSyncNormalToRoot)
+                SettingValueRow(title = trUi("同步账号：普通 → Root", "Sync Account: Standard → Root"), onClick = onSyncNormalToRoot)
                 Hairline()
-                SettingValueRow(title = "退出当前账号登录", danger = true, onClick = onLogout)
+                SettingValueRow(title = trUi("退出当前账号登录", "Sign Out"), danger = true, onClick = onLogout)
             }
         }
 
         Column {
-            GroupHeader("引擎与底层文件")
+            GroupHeader(trUi("引擎与底层文件", "Engine & Config Files"))
             GroupedCard {
                 SettingValueRow(
-                    title = "版本与更新",
-                    subtitle = "应用 v${appUpdate.currentVersion} · 内核 v${cliUpdate.currentVersion}",
+                    title = trUi("版本与更新", "Versions & Updates"),
+                    subtitle = trUi("应用 v${appUpdate.currentVersion} · 内核 v${cliUpdate.currentVersion}", "App v${appUpdate.currentVersion} · Kernel v${cliUpdate.currentVersion}"),
                     valueText = when {
-                        appUpdate.hasUpdate || cliUpdate.hasUpdate -> "有新版本"
-                        cliUpdate.isHotUpdated -> "热更新内核"
-                        else -> "已最新"
+                        appUpdate.hasUpdate || cliUpdate.hasUpdate -> trUi("有新版本", "Update Available")
+                        cliUpdate.isHotUpdated -> trUi("热更新内核", "Hot-Updated")
+                        else -> trUi("已最新", "Up to Date")
                     },
                     onClick = onOpenCliUpdate
                 )
                 Hairline()
-                SettingValueRow(title = "重启 ACP 引擎", onClick = onRestartEngine)
+                SettingValueRow(title = trUi("重启 ACP 引擎", "Restart ACP Engine"), onClick = onRestartEngine)
                 Hairline()
-                SettingValueRow(title = "停止后台引擎", danger = true, onClick = onStopEngine)
+                SettingValueRow(title = trUi("停止后台引擎", "Stop Background Engine"), danger = true, onClick = onStopEngine)
                 Hairline()
-                SettingValueRow(title = "编辑 settings.json", onClick = { onEditRawJson(false) })
+                SettingValueRow(title = trUi("编辑 settings.json", "Edit settings.json"), onClick = { onEditRawJson(false) })
                 Hairline()
-                SettingValueRow(title = "编辑 config.json", onClick = { onEditRawJson(true) })
+                SettingValueRow(title = trUi("编辑 config.json", "Edit config.json"), onClick = { onEditRawJson(true) })
                 Hairline()
-                SettingValueRow(title = "查看内置 CLI 更新日志", onClick = { onLoadChangelog { changelogText = it } })
+                SettingValueRow(title = trUi("查看内置 CLI 更新日志", "View Bundled CLI Changelog"), onClick = { onLoadChangelog { changelogText = it } })
             }
         }
 
@@ -4052,8 +4156,8 @@ private fun AccountAndLogsTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                GroupHeader("运行日志 (${logs.size})")
-                GhostActionPill("复制日志") { copyTextToClipboard(context, logs.joinToString("\n")) }
+                GroupHeader(trUi("运行日志 (${logs.size})", "Runtime Logs (${logs.size})"))
+                GhostActionPill(trUi("复制日志", "Copy Logs")) { copyTextToClipboard(context, logs.joinToString("\n")) }
             }
             Box(
                 modifier = Modifier
@@ -4087,7 +4191,7 @@ private fun AccountAndLogsTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("Vertex AI (GCP) 配置", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("Vertex AI (GCP) 配置", "Vertex AI (GCP) Config"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = editProject, onValueChange = { editProject = it }, label = { Text("GOOGLE_CLOUD_PROJECT") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -4102,13 +4206,13 @@ private fun AccountAndLogsTab(
                         onLoginOAuth("agent-platform")
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text("保存并认证") }
+                ) { Text(trUi("保存并认证", "Save & Auth")) }
             },
             dismissButton = {
                 TextButton(onClick = {
                     onSaveGcpConfig(editProject, editLocation)
                     showGcpDialog = false
-                }) { Text("仅保存", color = c.textSecondary) }
+                }) { Text(trUi("仅保存", "Save Only"), color = c.textSecondary) }
             }
         )
     }
@@ -4119,13 +4223,117 @@ private fun AccountAndLogsTab(
             modifier = Modifier.appleDialogEntrance(),
             containerColor = c.surfaceElevated,
             titleContentColor = c.textPrimary,
-            title = { Text("CLI 更新日志", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text(trUi("CLI 更新日志", "CLI Changelog"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Box(modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
                     Text(txt, fontSize = 12.5.sp, lineHeight = 19.sp, color = c.textSecondary)
                 }
             },
-            confirmButton = { TextButton(onClick = { changelogText = null }) { Text("关闭", color = c.textPrimary) } }
+            confirmButton = { TextButton(onClick = { changelogText = null }) { Text(trUi("关闭", "Close"), color = c.textPrimary) } }
         )
+    }
+}
+
+private fun particlePresetLabel(presetId: String, fallback: String, isEn: Boolean): String {
+    if (!isEn) return fallback
+    return when (presetId) {
+        "official" -> "Official Default"
+        "gemini" -> "Gemini Quad"
+        "aurora" -> "Aurora Cyan"
+        "sunset" -> "Sunset Glow"
+        "ocean" -> "Deep Ocean"
+        "mono" -> "Minimal Mono"
+        "custom" -> "Custom"
+        else -> fallback
+    }
+}
+
+private fun themePresetLabel(id: String, dark: Boolean, fallback: String, isEn: Boolean): String {
+    if (!isEn) return fallback
+    return if (dark) {
+        when (id) {
+            "default" -> "Deep Space"
+            "oled_black" -> "OLED Black"
+            "midnight_indigo" -> "Midnight Indigo"
+            "forest_night" -> "Forest Night"
+            "warm_espresso" -> "Warm Espresso"
+            "crimson_rose" -> "Crimson Rose"
+            else -> fallback
+        }
+    } else {
+        when (id) {
+            "default" -> "Google Blue"
+            "warm_paper" -> "Warm Paper"
+            "sakura_rose" -> "Sakura Rose"
+            "mint_sage" -> "Mint Sage"
+            "lavender" -> "Lavender"
+            "mono_ink" -> "Minimal Ink"
+            else -> fallback
+        }
+    }
+}
+
+private fun themePaletteSummaryLabel(dark: Boolean, palette: ModeColorPalette, isEn: Boolean): String {
+    if (!isEn) return resolvePresetLabel(dark, palette)
+    if (palette.isDefault) return "Default"
+    val presets = if (dark) DarkThemePresets else LightThemePresets
+    val preset = presets.firstOrNull { it.id == palette.presetId } ?: return "Custom"
+    return themePresetLabel(preset.id, dark, preset.name, true)
+}
+
+private fun localizedPermissionTitle(item: DevicePermissionItem, isEn: Boolean): String {
+    if (!isEn) return item.title
+    return when (item.id) {
+        "notifications" -> "Notifications"
+        "promoted_notifications" -> "Super Island / Live Notifications"
+        DevicePermissionHelper.ID_MICROPHONE -> "Microphone"
+        DevicePermissionHelper.ID_ACCESSIBILITY -> "Accessibility Service"
+        "battery" -> "Unrestricted Battery (Keep-Alive)"
+        "storage" -> "All Files Access"
+        DevicePermissionHelper.ID_INSTALL_PACKAGES -> "Install Unknown Apps"
+        "miui_autostart" -> "Autostart (HyperOS / MIUI)"
+        "miui_bg_popup" -> "Background Pop-ups (HyperOS / MIUI)"
+        "root" -> "ROOT Superuser"
+        else -> item.title
+    }
+}
+
+private fun localizedPermissionPurpose(item: DevicePermissionItem, isEn: Boolean): String {
+    if (!isEn) return item.purpose
+    return when (item.id) {
+        "notifications" -> "Task alerts, foreground engine status, and Super Island notifications"
+        "promoted_notifications" -> "Live Super Island capsule progress on status bar and lock screen"
+        DevicePermissionHelper.ID_MICROPHONE -> "Overlay direct voice input (16 kHz raw audio) without stealing focus"
+        DevicePermissionHelper.ID_ACCESSIBILITY -> "Standard-mode screenshots, taps, swipes, text input, and overlay pass-through"
+        "battery" -> "Prevents the system from killing the local engine during long background tasks"
+        "storage" -> "Read and write workspace projects and files under /sdcard in standard mode"
+        DevicePermissionHelper.ID_INSTALL_PACKAGES -> "Launch the system installer after downloading APK updates in-app"
+        "miui_autostart" -> "Allows autostarting the engine and accessibility service in background"
+        "miui_bg_popup" -> "Allows opening target apps, links, or the quick overlay from background tasks"
+        "root" -> "System shell, virtual displays (--vd), layer screenshots (shot --app), and toggles"
+        else -> item.purpose
+    }
+}
+
+private fun localizedPermissionStatus(item: DevicePermissionItem, isEn: Boolean): String {
+    if (!isEn) {
+        return when (item.granted) {
+            true -> item.grantedLabel
+            false -> item.deniedLabel
+            null -> item.unknownLabel
+        }
+    }
+    return when (item.granted) {
+        true -> if (item.id == DevicePermissionHelper.ID_ACCESSIBILITY) {
+            when {
+                item.grantedLabel.contains("ROOT") -> "On · ROOT"
+                item.grantedLabel.contains("ADB") -> "On · ADB"
+                else -> "On · Manual"
+            }
+        } else {
+            "Granted"
+        }
+        false -> if (item.id == DevicePermissionHelper.ID_ACCESSIBILITY) "Off" else "Not Granted"
+        null -> if (item.id == "root") "Checking..." else "Settings"
     }
 }

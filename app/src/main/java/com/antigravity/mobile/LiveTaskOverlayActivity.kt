@@ -87,10 +87,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.antigravity.mobile.core.AgyEngineService
+import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.AppPrefs
 import com.antigravity.mobile.core.ChatMessage
 import com.antigravity.mobile.core.LiveTaskStateHolder
+import com.antigravity.mobile.core.LocalAppLanguage
 import com.antigravity.mobile.core.ThemeMode
+import com.antigravity.mobile.core.trUi
 import com.antigravity.mobile.ui.components.AnimatedEllipsisText
 import com.antigravity.mobile.ui.components.AntigravityParticlesLayer
 import com.antigravity.mobile.ui.components.AssistantMessageCard
@@ -140,9 +143,11 @@ class LiveTaskOverlayActivity : ComponentActivity() {
             overridePendingTransition(0, 0)
         }
         val prefs = AppPrefs(this)
+        AppI18n.apply(prefs.appLanguage)
 
         setContent {
             val snap by LiveTaskStateHolder.state.collectAsStateWithLifecycle()
+            val appLang by AppI18n.languageFlow.collectAsStateWithLifecycle()
             var particleConfig by remember { mutableStateOf(prefs.particleConfig) }
             var themeMode by remember { mutableStateOf(prefs.themeMode) }
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -151,11 +156,13 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                     if (event == Lifecycle.Event.ON_RESUME) {
                         particleConfig = prefs.particleConfig
                         themeMode = prefs.themeMode
+                        AppI18n.apply(prefs.appLanguage)
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(obs)
                 onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
             }
+            CompositionLocalProvider(LocalAppLanguage provides appLang) {
             AntigravityTheme(
                 themeMode = themeMode,
                 useDynamicColor = prefs.useDynamicColor,
@@ -468,7 +475,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = "暂无对话，可在下方直接发指令",
+                                            text = trUi("暂无对话，可在下方直接发指令", "No messages yet. Send a prompt below."),
                                             fontSize = 13.sp,
                                             color = c.textMuted
                                         )
@@ -525,7 +532,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                                 ) {
                                                     Icon(Icons.Rounded.Description, contentDescription = null, tint = c.accent, modifier = Modifier.size(13.dp))
                                                     Text(f.name, fontSize = 12.sp, color = c.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(13.dp))
+                                                    Icon(Icons.Rounded.Close, contentDescription = trUi("移除", "Remove"), tint = c.textMuted, modifier = Modifier.size(13.dp))
                                                 }
                                             }
                                         }
@@ -578,7 +585,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                         ) {
                                             OverlayAttachOptionPill(
                                                 icon = Icons.Rounded.Image,
-                                                label = "选择图片",
+                                                label = trUi("选择图片", "Pick image"),
                                                 containerColor = c.surfaceElevated,
                                                 borderColor = c.border,
                                                 contentColor = c.textPrimary
@@ -590,7 +597,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                             }
                                             OverlayAttachOptionPill(
                                                 icon = Icons.Rounded.AttachFile,
-                                                label = "选择文件",
+                                                label = trUi("选择文件", "Pick file"),
                                                 containerColor = c.surfaceElevated,
                                                 borderColor = c.border,
                                                 contentColor = c.textPrimary
@@ -626,7 +633,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.Add,
-                                                contentDescription = "添加图片或文件",
+                                                contentDescription = trUi("添加图片或文件", "Add image or file"),
                                                 tint = if (showAttachBar) c.onAccentContainer else c.textSecondary,
                                                 modifier = Modifier
                                                     .size(19.dp)
@@ -637,9 +644,9 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                             if (followUpText.isEmpty()) {
                                                 Text(
                                                     text = if (snap.isRunning) {
-                                                        "继续对话或提要求，不打断当前执行…"
+                                                        trUi("继续对话或提要求，不打断当前执行…", "Send guidance without interrupting the task…")
                                                     } else {
-                                                        "继续发送消息…"
+                                                        trUi("继续发送消息…", "Send a message…")
                                                     },
                                                     fontSize = 13.sp,
                                                     color = c.textMuted,
@@ -680,7 +687,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                                     ) {
                                                         Icon(
                                                             Icons.Rounded.ArrowUpward,
-                                                            contentDescription = "插话引导",
+                                                            contentDescription = trUi("插话引导", "Send guidance"),
                                                             tint = c.onAccent,
                                                             modifier = Modifier.size(18.dp)
                                                         )
@@ -698,7 +705,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                                 ) {
                                                     Icon(
                                                         Icons.Rounded.Stop,
-                                                        contentDescription = "停止",
+                                                        contentDescription = trUi("停止", "Stop"),
                                                         tint = c.red,
                                                         modifier = Modifier.size(18.dp)
                                                     )
@@ -715,7 +722,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                             ) {
                                                 Icon(
                                                     Icons.Rounded.ArrowUpward,
-                                                    contentDescription = "发送",
+                                                    contentDescription = trUi("发送", "Send"),
                                                     tint = if (canSend) c.onAccent else c.textMuted,
                                                     modifier = Modifier.size(18.dp)
                                                 )
@@ -724,7 +731,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                     }
                                     if (justSentFeedback) {
                                         AnimatedEllipsisText(
-                                            text = if (snap.isRunning) "已发送，正在不打断吸收…" else "已发送",
+                                            text = if (snap.isRunning) trUi("已发送，正在不打断吸收…", "Sent; applying without interrupting…") else trUi("已发送", "Sent"),
                                             fontSize = 11.sp,
                                             color = c.accent,
                                             modifier = Modifier.padding(start = 8.dp, top = 2.dp),
@@ -802,7 +809,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "点击或下拉打开完整界面",
+                                            contentDescription = trUi("点击或下拉打开完整界面", "Tap or pull down to open full app"),
                                             tint = handleColor,
                                             modifier = Modifier
                                                 .size(20.dp)
@@ -823,6 +830,7 @@ class LiveTaskOverlayActivity : ComponentActivity() {
                 }
             }
         }
+    }
     }
 }
 

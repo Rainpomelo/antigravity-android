@@ -19,32 +19,34 @@ import java.util.UUID
 import kotlin.math.roundToLong
 
 private val DEFAULT_SLASH_COMMANDS = listOf(
-    SlashCommand("clear", "清空当前画面并开启新对话"),
-    SlashCommand("compact", "压缩当前对话上下文"),
-    SlashCommand("diff", "查看当前工作区文件变更"),
-    SlashCommand("usage", "查看各模型当前配额与重置时间"),
-    SlashCommand("context", "查看当前上下文占用情况"),
-    SlashCommand("credits", "查看或使用 AI Credits 额度"),
-    SlashCommand("model", "查看当前模型详情")
+    SlashCommand("clear", ""),
+    SlashCommand("compact", ""),
+    SlashCommand("diff", ""),
+    SlashCommand("usage", ""),
+    SlashCommand("context", ""),
+    SlashCommand("credits", ""),
+    SlashCommand("model", "")
 )
 
 data class MainUiState(
     val mode: ExecutionMode = ExecutionMode.NORMAL,
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
-    val statusText: String = "正在启动本地 ACP 引擎...",
+    val statusText: String = AppI18n.tr("正在启动本地 ACP 引擎...", "Starting local ACP engine..."),
     val engineVersion: String = "",
     val workspaceCwd: String = "/sdcard",
     val additionalDirs: List<String> = emptyList(),
     val sessions: List<SessionSummary> = emptyList(),
     val groupSessionsByWorkspace: Boolean = true,
     val currentSessionId: String? = null,
-    val currentSessionTitle: String = "新对话",
+    val currentSessionTitle: String = AppI18n.tr("新对话", "New chat"),
     val messages: List<ChatMessage> = emptyList(),
     val isLoadingSession: Boolean = false,
     val sessionLoadedVersion: Int = 0,
     val isStreaming: Boolean = false,
+    val runningSessionIds: Set<String> = emptySet(),
+    val unreadCompletedSessionIds: Set<String> = emptySet(),
     val configOptions: List<ConfigOption> = emptyList(),
-    val slashCommands: List<SlashCommand> = DEFAULT_SLASH_COMMANDS,
+    val slashCommands: List<SlashCommand> = AppI18n.localizeSlashCommands(DEFAULT_SLASH_COMMANDS),
     val attachedImages: List<AttachedImage> = emptyList(),
     val attachedFiles: List<AttachedFile> = emptyList(),
     val pendingPermission: PermissionRequest? = null,
@@ -63,6 +65,7 @@ data class MainUiState(
     val proxyUrl: String = "",
     val apiKey: String = "",
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val useDynamicColor: Boolean = false,
     val alwaysShowSuperIsland: Boolean = false,
     val showContextIndicator: Boolean = true,
@@ -101,10 +104,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val updater = AgyUpdater(application)
     private val initialSpec = AgyBinaryResolver.resolve(application)
     private val initialMode = prefs.executionMode
+    private val initialLanguage = prefs.appLanguage.also { AppI18n.apply(it) }
+    private val initialIsEn = AppI18n.resolveIsEnglish(initialLanguage)
+    private var rawSlashCommands: List<SlashCommand> = DEFAULT_SLASH_COMMANDS
 
     private val _uiState = MutableStateFlow(
         MainUiState(
             mode = initialMode,
+            statusText = if (initialIsEn) "Starting local ACP engine..." else "正在启动本地 ACP 引擎...",
+            currentSessionTitle = if (initialIsEn) "New chat" else "新对话",
+            slashCommands = AppI18n.localizeSlashCommands(DEFAULT_SLASH_COMMANDS, initialIsEn),
             workspaceCwd = prefs.workspaceCwd,
             additionalDirs = prefs.additionalDirectories,
             groupSessionsByWorkspace = prefs.groupSessionsByWorkspace,
@@ -114,6 +123,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             proxyUrl = prefs.proxyUrl,
             apiKey = prefs.apiKey,
             themeMode = prefs.themeMode,
+            appLanguage = initialLanguage,
             useDynamicColor = prefs.useDynamicColor,
             alwaysShowSuperIsland = prefs.alwaysShowSuperIsland,
             showContextIndicator = prefs.showContextIndicator,
@@ -127,7 +137,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             cliUpdate = CliUpdateState(
                 currentVersion = initialSpec.version,
                 previousVersion = AgyBinaryResolver.getPreviousVersion(application),
-                isHotUpdated = initialSpec.isHotUpdated
+                isHotUpdated = initialSpec.isHotUpdated,
+                isKernelMissing = !initialSpec.isAvailable
             )
         )
     )
@@ -236,6 +247,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             turnToolRunning = turnToolRunning,
             turnHadToolCall = turnHadToolCall
         )
+        _uiState.update { st ->
+            st.copy(
+                runningSessionIds = st.runningSessionIds + sid,
+                unreadCompletedSessionIds = st.unreadCompletedSessionIds - sid
+            )
+        }
     }
 
     private fun restoreBackgroundSession(bg: BackgroundSession) {
@@ -263,13 +280,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 configOptions = bg.configOptions.ifEmpty { st.configOptions },
                 isLoadingSession = false,
                 isStreaming = true,
+                runningSessionIds = st.runningSessionIds - bg.sessionId,
+                unreadCompletedSessionIds = st.unreadCompletedSessionIds - bg.sessionId,
                 bannerMessage = null,
                 contextUsedTokens = bg.contextUsedTokens,
                 contextMaxTokens = bg.contextMaxTokens,
                 usageStats = bg.usageStats,
                 pendingElicitation = null,
                 sessionLoadedVersion = st.sessionLoadedVersion + 1,
-                statusText = "${st.mode.label} · 生成中"
+                statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("生成中", "Generating")}"
             )
         }
     }
@@ -287,7 +306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var bursts = bg.turnBurstIntervals
         if (!bg.turnToolRunning && bg.turnLastChunkMs > 0L) {
             val gap = now - bg.turnLastChunkMs
-            if (gap in 1L..2500L) {
+            if (gap in 1L..30_000L) {
                 activeGen += gap
                 measured += chunkToks
                 bursts += 1
@@ -322,35 +341,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val durationMs = (now - startMs).coerceAtLeast(1L)
         val ttftMs = if (firstMs > startMs) firstMs - startMs else 0L
         val totalEst = visibleEst + thoughtEst
-        val serverGen = promptRes.outputTokens + promptRes.thoughtTokens
+        // In agy-bin ACP usage, outputTokens already includes thoughtTokens (input + cached + output == total)
+        val baseIn = promptRes.inputTokens + promptRes.cachedReadTokens
+        val serverGen = when {
+            promptRes.totalTokens > 0L && baseIn + promptRes.outputTokens == promptRes.totalTokens ->
+                promptRes.outputTokens
+            promptRes.totalTokens > 0L && baseIn + promptRes.outputTokens + promptRes.thoughtTokens == promptRes.totalTokens ->
+                promptRes.outputTokens + promptRes.thoughtTokens
+            else -> maxOf(promptRes.outputTokens, promptRes.thoughtTokens)
+        }
         val estVis = visibleEst.roundToLong().coerceAtLeast(if (visibleEst > 0.0) 1L else 0L)
         val estThought = thoughtEst.roundToLong()
         val visibleOut = if (promptRes.outputTokens > 0L) promptRes.outputTokens else estVis
         val thoughtOut = if (promptRes.thoughtTokens > 0L) promptRes.thoughtTokens else estThought
         val totalOutForSession = if (serverGen > 0L) serverGen else (estVis + estThought)
-        val speed = when {
-            activeGenMs >= 150L && burstIntervals >= 1 && measuredTokens > 0.0 -> {
-                val effectiveToks = if (serverGen > 0L && totalEst > 0.0) {
-                    val ratio = (measuredTokens / totalEst).coerceIn(0.25, 1.0)
-                    serverGen.toDouble() * ratio
+        val streamSpanMs = if (firstMs > startMs && now > firstMs) now - firstMs else 0L
+        val (speed, sampleToks, sampleDurMs) = when {
+            !hadToolCall && serverGen >= 20L && maxOf(activeGenMs, streamSpanMs) >= 1000L -> {
+                val effDur = maxOf(activeGenMs, streamSpanMs)
+                val s = (serverGen.toDouble() / (effDur.toDouble() / 1000.0)).coerceIn(0.1, 999.9)
+                Triple(s, serverGen.toDouble(), effDur)
+            }
+            hadToolCall && activeGenMs >= 1000L && burstIntervals >= 1 && measuredTokens > 0.0 -> {
+                // Scale measured tokens by actual server/estimate tokenizer ratio without clamping up on buffered dumps
+                val calibToks = if (serverGen > 0L && totalEst >= 20.0) {
+                    val tokScale = (serverGen.toDouble() / totalEst).coerceIn(0.5, 1.5)
+                    measuredTokens * tokScale
                 } else {
                     measuredTokens
                 }
-                (effectiveToks / (activeGenMs.toDouble() / 1000.0)).coerceIn(0.1, 999.9)
+                val s = (calibToks / (activeGenMs.toDouble() / 1000.0)).coerceIn(0.1, 999.9)
+                Triple(s, calibToks, activeGenMs)
             }
-            !hadToolCall && promptRes.outputTokens > 0L && promptRes.thoughtTokens > 0L -> {
-                (serverGen.toDouble() / (durationMs.coerceAtLeast(200L).toDouble() / 1000.0))
-                    .coerceIn(0.1, 999.9)
-            }
-            else -> 0.0
+            else -> Triple(0.0, 0.0, 0L)
         }
         val turnTotal = if (promptRes.totalTokens > 0L) {
             promptRes.totalTokens
         } else {
-            promptRes.inputTokens + totalOutForSession
+            baseIn + totalOutForSession
         }
-        val nextSpeedSum = if (speed > 0.0) prev.speedSum + speed else prev.speedSum
-        val nextSpeedCount = if (speed > 0.0) prev.speedCount + 1 else prev.speedCount
+        // Only accumulate non-buffered turns (>= 1.5s real gen span, >= 20 tokens, and realistic throughput <= 600 t/s)
+        val isStableSpeedSample = sampleDurMs >= 1500L && sampleToks >= 20.0 && speed in 1.0..600.0
+        val nextWeightedToks = if (isStableSpeedSample) prev.weightedSpeedTokens + sampleToks else prev.weightedSpeedTokens
+        val nextWeightedMs = if (isStableSpeedSample) prev.weightedSpeedMs + sampleDurMs else prev.weightedSpeedMs
+        val nextSpeedCount = if (isStableSpeedSample) prev.speedCount + 1 else prev.speedCount
         val nextTtftSum = if (ttftMs > 0L) prev.ttftSumMs + ttftMs else prev.ttftSumMs
         val nextTtftCount = if (ttftMs > 0L) prev.ttftCount + 1 else prev.ttftCount
         return prev.copy(
@@ -366,8 +400,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastTtftMs = ttftMs,
             lastDurationMs = durationMs,
             speedIsEstimated = (serverGen == 0L && totalOutForSession > 0L),
-            speedSum = nextSpeedSum,
+            speedSum = 0.0,
             speedCount = nextSpeedCount,
+            weightedSpeedTokens = nextWeightedToks,
+            weightedSpeedMs = nextWeightedMs,
             ttftSumMs = nextTtftSum,
             ttftCount = nextTtftCount
         )
@@ -480,7 +516,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 quotaSummary = it.quotaSummary.copy(
                                     isLoading = false,
-                                    error = e.message ?: "获取额度失败"
+                                    error = e.message ?: AppI18n.tr("获取额度失败", "Failed to load quota")
                                 )
                             )
                         } else {
@@ -553,7 +589,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!turnToolRunning && turnLastChunkMs > 0L) {
             val gap = now - turnLastChunkMs
-            if (gap in 1L..2500L) {
+            if (gap in 1L..30_000L) {
                 turnActiveGenMs += gap
                 turnMeasuredTokens += chunkToks
                 turnBurstIntervals += 1
@@ -563,7 +599,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         turnLastChunkMs = now
         if (now - lastLiveSpeedUpdateMs >= 300L) {
             lastLiveSpeedUpdateMs = now
-            val liveSpeed = if (turnActiveGenMs >= 150L && turnBurstIntervals >= 1 && turnMeasuredTokens > 0.0) {
+            val liveSpeed = if (turnActiveGenMs >= 1000L && turnBurstIntervals >= 1 && turnMeasuredTokens > 0.0) {
                 (turnMeasuredTokens / (turnActiveGenMs / 1000.0)).coerceIn(0.1, 999.9)
             } else {
                 0.0
@@ -592,6 +628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        AppI18n.apply(prefs.appLanguage)
         client.learnedInlineLimitMb = prefs.learnedInlineMediaLimitMb
         client.onInlineMediaLimitLearned = { limitMb, _, _ ->
             prefs.learnedInlineMediaLimitMb = limitMb
@@ -601,6 +638,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         AgyEngineService.onUserStopRequested = {
             viewModelScope.launch { stopEngine() }
+        }
+        AgyEngineService.onTaskRemovedRequested = {
+            shutdownForTaskRemoved()
         }
         AgyEngineService.onTaskCancelRequested = {
             viewModelScope.launch { cancelGeneration() }
@@ -651,7 +691,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             lastNotifiedOverlayVisible = true
                             lastNotifiedOverlayPolicy = policy
                             if (policy == OverlayConflictMode.WARN_CLOSE) {
-                                sendSteeringMessage("[系统状态] 悬浮窗已被打开，控制和查看会被遮挡，请立即提示用户关闭悬浮窗后再继续操作。")
+                                sendSteeringMessage(
+                                    AppI18n.tr(
+                                        "[系统状态] 悬浮窗已被打开，控制和查看会被遮挡，请立即提示用户关闭悬浮窗后再继续操作。",
+                                        "[System status] The floating overlay is open and may block screen capture and taps. Ask the user to close the overlay before continuing."
+                                    )
+                                )
                             }
                             // Root PASSTHROUGH handles overlay transparently at the tool layer; never inject chat prompts or waste an extra turn
                         }
@@ -661,7 +706,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             lastNotifiedOverlayVisible = false
                             lastNotifiedOverlayPolicy = null
                             if (prevPolicy == OverlayConflictMode.WARN_CLOSE && hasActiveSession) {
-                                sendSteeringMessage("[系统状态] 悬浮窗已被关闭，可继续正常控制和查看设备。")
+                                sendSteeringMessage(
+                                    AppI18n.tr(
+                                        "[系统状态] 悬浮窗已被关闭，可继续正常控制和查看设备。",
+                                        "[System status] The floating overlay has been closed. You may resume normal device control and screen viewing."
+                                    )
+                                )
                             }
                         }
                     }
@@ -707,15 +757,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (ev.sessionId == _uiState.value.currentSessionId && (replayingHistory || _uiState.value.isStreaming)) {
                             if (!replayingHistory) {
                                 recordStreamChunk(ev.text, isThought = false)
-                                LiveTaskStateHolder.updatePhase("回复中", "正在生成回复…", 80)
+                                LiveTaskStateHolder.updatePhase(
+                                    AppI18n.tr("回复中", "Replying"),
+                                    AppI18n.tr("正在生成回复…", "Generating reply…"),
+                                    80
+                                )
                                 val now = System.currentTimeMillis()
                                 if (now - lastIslandUpdateMs >= 800L) {
                                     lastIslandUpdateMs = now
                                     AgyEngineService.updateLiveTask(
                                         context = getApplication(),
-                                        shortStatus = "回复中",
+                                        shortStatus = AppI18n.tr("回复中", "Replying"),
                                         title = "Antigravity",
-                                        detail = "正在生成回复…",
+                                        detail = AppI18n.tr("正在生成回复…", "Generating reply…"),
                                         progress = 80,
                                         isRunning = true
                                     )
@@ -743,9 +797,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     lastIslandUpdateMs = now
                                     AgyEngineService.updateLiveTask(
                                         context = getApplication(),
-                                        shortStatus = "思考中",
+                                        shortStatus = AppI18n.tr("思考中", "Thinking"),
                                         title = "Antigravity",
-                                        detail = "正在深度思考…",
+                                        detail = AppI18n.tr("正在深度思考…", "Thinking deeply…"),
                                         progress = 30,
                                         isRunning = true
                                     )
@@ -783,7 +837,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                                 AgyEngineService.updateLiveTask(
                                     context = getApplication(),
-                                    shortStatus = "执行中",
+                                    shortStatus = AppI18n.tr("执行中", "Running"),
                                     title = "Antigravity",
                                     detail = friendly,
                                     progress = 55,
@@ -823,10 +877,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is AcpEvent.CommandsUpdated -> {
                         if (ev.sessionId == _uiState.value.currentSessionId) {
-                            val merged = (ev.commands + DEFAULT_SLASH_COMMANDS)
+                            rawSlashCommands = (ev.commands + DEFAULT_SLASH_COMMANDS)
                                 .filterNot { it.name.equals("rewind", ignoreCase = true) }
                                 .distinctBy { it.name }
-                            _uiState.update { it.copy(slashCommands = merged) }
+                            _uiState.update { it.copy(slashCommands = AppI18n.localizeSlashCommands(rawSlashCommands)) }
                         }
                     }
                     is AcpEvent.ConfigOptionsUpdated -> {
@@ -896,8 +950,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 connectionState = ConnectionState.ERROR,
                                 isStreaming = false,
-                                statusText = "引擎已退出 (code=${ev.exitCode})",
-                                bannerMessage = ev.message.ifBlank { "ACP 引擎意外退出，请检查日志或重试" }
+                                runningSessionIds = emptySet(),
+                                unreadCompletedSessionIds = emptySet(),
+                                statusText = AppI18n.tr(
+                                    "引擎已退出 (code=${ev.exitCode})",
+                                    "Engine exited (code=${ev.exitCode})"
+                                ),
+                                bannerMessage = ev.message.ifBlank {
+                                    AppI18n.tr(
+                                        "ACP 引擎意外退出，请检查日志或重试",
+                                        "ACP engine exited unexpectedly. Check logs or retry."
+                                    )
+                                }
                             )
                         }
                     }
@@ -918,15 +982,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         connectJob = viewModelScope.launch {
             try {
                 val st = _uiState.value
+                val preSpec = AgyBinaryResolver.resolve(getApplication())
+                if (!preSpec.isAvailable) {
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.ERROR,
+                            statusText = AppI18n.tr("需先下载 CLI 内核", "CLI kernel download required"),
+                            bannerMessage = AppI18n.tr(
+                                "当前为轻量升级包，尚未检测到本地 CLI 内核，请点击「下载内核」安装官方 agy-bin",
+                                "This is a lightweight build without a local CLI kernel. Tap \"Download Kernel\" to install the official agy-bin."
+                            ),
+                            cliUpdate = it.cliUpdate.copy(
+                                currentVersion = "",
+                                isHotUpdated = false,
+                                isKernelMissing = true
+                            )
+                        )
+                    }
+                    checkCliUpdate(silent = true)
+                    return@launch
+                }
+                val modeLabel = st.mode.label(AppI18n.isEnglish)
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTING,
-                        statusText = "正在启动 ${st.mode.label} 模式本地引擎...",
+                        statusText = AppI18n.tr(
+                            "正在启动 $modeLabel 模式本地引擎...",
+                            "Starting local $modeLabel engine..."
+                        ),
                         bannerMessage = null,
-                        authUrl = null
+                        authUrl = null,
+                        cliUpdate = it.cliUpdate.copy(isKernelMissing = false)
                     )
                 }
-                AgyEngineService.startOrUpdate(getApplication(), "${st.mode.label}模式 · 连接本地 ACP...")
+                AgyEngineService.startOrUpdate(
+                    getApplication(),
+                    AppI18n.tr(
+                        "${modeLabel}模式 · 连接本地 ACP...",
+                        "$modeLabel · Connecting local ACP..."
+                    )
+                )
 
                 val savedCliDeferred = async { cliManager.loadCliSettings(st.mode).getOrNull() }
                 val startRes = client.start(
@@ -942,16 +1037,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (startRes.isFailure) {
                     savedCliDeferred.cancel()
-                    val rawMsg = startRes.exceptionOrNull()?.message ?: "启动失败"
+                    val rawMsg = startRes.exceptionOrNull()?.message ?: AppI18n.tr("启动失败", "Startup failed")
                     val friendly = if (rawMsg.contains("Timed out", ignoreCase = true)) {
-                        "连接 Google 服务超时，请先开启 VPN 或在设置中配置 HTTP 代理后再点「重连」"
+                        AppI18n.tr(
+                            "连接 Google 服务超时，请先开启 VPN 或在设置中配置 HTTP 代理后再点「重连」",
+                            "Connection to Google timed out. Enable VPN or configure an HTTP proxy in Settings, then tap Reconnect."
+                        )
                     } else if (st.mode == ExecutionMode.ROOT) {
-                        "Root 模式启动失败，请确认已在 KernelSU 中授权 Antigravity：$rawMsg"
+                        AppI18n.tr(
+                            "Root 模式启动失败，请确认已在 KernelSU 中授权 Antigravity：$rawMsg",
+                            "Failed to start ROOT mode. Ensure Antigravity is granted root in KernelSU: $rawMsg"
+                        )
                     } else rawMsg
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.ERROR,
-                            statusText = "启动失败",
+                            statusText = AppI18n.tr("启动失败", "Startup failed"),
                             bannerMessage = friendly
                         )
                     }
@@ -961,7 +1062,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(engineVersion = client.agentVersion) }
                 AgyEngineService.startOrUpdate(
                     getApplication(),
-                    "${st.mode.label}模式运行中 · v${client.agentVersion}"
+                    AppI18n.tr(
+                        "${modeLabel}模式运行中 · v${client.agentVersion}",
+                        "$modeLabel running · v${client.agentVersion}"
+                    )
                 )
 
                 val newRes = client.newSession(st.workspaceCwd, st.additionalDirs)
@@ -1001,7 +1105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             connectionState = ConnectionState.READY,
                             accountProfile = patchedProfile,
                             currentSessionId = sid,
-                            currentSessionTitle = "新对话",
+                            currentSessionTitle = AppI18n.tr("新对话", "New chat"),
                             messages = emptyList(),
                             configOptions = appliedOpts,
                             contextUsedTokens = 0L,
@@ -1010,11 +1114,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             pendingElicitation = null,
                             cliUpdate = it.cliUpdate.copy(
                                 currentVersion = client.agentVersion.ifBlank { specNow.version },
-                                isHotUpdated = specNow.isHotUpdated
+                                isHotUpdated = specNow.isHotUpdated,
+                                isKernelMissing = !specNow.isAvailable
                             ),
                             orchestratorPlanner = cachedCfg?.orchestratorPlanner ?: it.orchestratorPlanner,
                             orchestratorExecutor = cachedCfg?.orchestratorExecutor ?: it.orchestratorExecutor,
-                            statusText = "${st.mode.label} · 就绪",
+                            statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}",
                             bannerMessage = null
                         )
                     }
@@ -1031,25 +1136,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 connectionState = ConnectionState.AUTH_REQUIRED,
-                                statusText = "需要登录 Google 账号",
+                                statusText = AppI18n.tr("需要登录 Google 账号", "Google sign-in required"),
                                 bannerMessage = if (st.mode == ExecutionMode.NORMAL) {
-                                    "普通模式尚未登录：可点击「从 Root 同步账号」一键导入，或点「Google 登录」"
+                                    AppI18n.tr(
+                                        "普通模式尚未登录：可点击「从 Root 同步账号」一键导入，或点「Google 登录」",
+                                        "Standard mode is not signed in. Tap \"Sync from Root\" to import, or tap \"Google Sign-In\"."
+                                    )
                                 } else {
-                                    "Root 环境凭据失效或未连通网络（请检查 VPN/代理设置）"
+                                    AppI18n.tr(
+                                        "Root 环境凭据失效或未连通网络（请检查 VPN/代理设置）",
+                                        "Root credentials expired or network unreachable. Check VPN/proxy settings."
+                                    )
                                 }
                             )
                         }
                     } else {
-                        val rawErr = err?.message ?: "未知错误"
+                        val rawErr = err?.message ?: AppI18n.tr("未知错误", "Unknown error")
                         val friendlyErr = if (rawErr.contains("Timed out", ignoreCase = true)) {
-                            "连接 Google 服务超时，请先开启 VPN 或在设置中配置 HTTP 代理后再点「重连」"
+                            AppI18n.tr(
+                                "连接 Google 服务超时，请先开启 VPN 或在设置中配置 HTTP 代理后再点「重连」",
+                                "Connection to Google timed out. Enable VPN or configure an HTTP proxy in Settings, then tap Reconnect."
+                            )
                         } else {
                             rawErr
                         }
                         _uiState.update {
                             it.copy(
                                 connectionState = ConnectionState.ERROR,
-                                statusText = if (rawErr.contains("Timed out", ignoreCase = true)) "连接超时" else "建会话失败",
+                                statusText = if (rawErr.contains("Timed out", ignoreCase = true)) {
+                                    AppI18n.tr("连接超时", "Connection timed out")
+                                } else {
+                                    AppI18n.tr("建会话失败", "Session failed")
+                                },
                                 bannerMessage = friendlyErr
                             )
                         }
@@ -1082,6 +1200,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 mode = target,
+                runningSessionIds = emptySet(),
+                unreadCompletedSessionIds = emptySet(),
                 overlayConflictMode = prefs.getOverlayConflictMode(target),
                 isSwitchingMode = true,
                 accountProfile = cachedProfile,
@@ -1337,8 +1457,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     currentSessionId = null,
-                    currentSessionTitle = "新对话",
-                    statusText = "正在新建对话...",
+                    currentSessionTitle = AppI18n.tr("新对话", "New chat"),
+                    statusText = AppI18n.tr("正在新建对话...", "Creating new chat..."),
                     messages = emptyList(),
                     isLoadingSession = false,
                     isStreaming = false,
@@ -1358,15 +1478,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         currentSessionId = sid,
-                        currentSessionTitle = "新对话",
+                        currentSessionTitle = AppI18n.tr("新对话", "New chat"),
                         configOptions = appliedOpts,
-                        statusText = "${it.mode.label} · 就绪"
+                        statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
                     )
                 }
                 refreshSessions()
             } else {
                 val e = res.exceptionOrNull()
-                _uiState.update { it.copy(bannerMessage = "新建对话失败: ${e?.message}") }
+                _uiState.update {
+                    it.copy(bannerMessage = AppI18n.tr("新建对话失败: ${e?.message}", "Failed to create chat: ${e?.message}"))
+                }
             }
         }
     }
@@ -1437,6 +1559,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         backgroundSessions.remove(sessionId)
         sessionTurnTokens.remove(sessionId)
         inFlightPrompts.remove(sessionId)
+        _uiState.update {
+            it.copy(
+                runningSessionIds = it.runningSessionIds - sessionId,
+                unreadCompletedSessionIds = it.unreadCompletedSessionIds - sessionId
+            )
+        }
         if (wasCurrent) {
             openSessionJob?.cancel()
             ++replayGeneration
@@ -1448,7 +1576,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     sessions = applySessionMetadata(rawSessions),
                     currentSessionId = null,
-                    currentSessionTitle = "新对话",
+                    currentSessionTitle = AppI18n.tr("新对话", "New chat"),
                     messages = emptyList(),
                     attachedImages = emptyList(),
                     attachedFiles = emptyList(),
@@ -1459,7 +1587,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     usageStats = TurnUsageStats(),
                     pendingElicitation = null,
                     bannerMessage = null,
-                    statusText = "${it.mode.label} · 就绪"
+                    statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
                 )
             }
             if (_uiState.value.connectionState == ConnectionState.READY) {
@@ -1760,12 +1888,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     messages = emptyList(),
                     isLoadingSession = true,
                     isStreaming = false,
+                    unreadCompletedSessionIds = it.unreadCompletedSessionIds - session.sessionId,
                     contextUsedTokens = 0L,
                     contextMaxTokens = 0L,
                     usageStats = prefs.loadSessionUsageStats(session.sessionId),
                     pendingElicitation = null,
                     bannerMessage = null,
-                    statusText = "正在加载历史消息..."
+                    statusText = AppI18n.tr("正在加载历史消息...", "Loading history...")
                 )
             }
             try {
@@ -1876,7 +2005,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             remainingRefs.isNotEmpty()
                                         ) {
                                             val matchedIdx = remainingRefs.indexOfFirst { ref ->
-                                                ref.role.isNotBlank() && ref.role != "子智能体" && b.input.contains(ref.role)
+                                                ref.role.isNotBlank() && ref.role != "子智能体" && ref.role != "Subagent" && b.input.contains(ref.role)
                                             }.takeIf { it >= 0 } ?: 0
                                             val ref = remainingRefs.removeAt(matchedIdx)
                                             changed = true
@@ -1905,7 +2034,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     configOptions = restoredOpts,
                                     isLoadingSession = false,
                                     sessionLoadedVersion = st.sessionLoadedVersion + 1,
-                                    statusText = "${st.mode.label} · 就绪"
+                                    statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
                                 )
                             }
                         }
@@ -1913,7 +2042,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 isLoadingSession = false,
-                                bannerMessage = "加载会话失败: ${e.message}"
+                                bannerMessage = AppI18n.tr("加载会话失败: ${e.message}", "Failed to load chat: ${e.message}")
                             )
                         }
                     }
@@ -1940,7 +2069,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val files = st.attachedFiles
         if (text.isBlank() && imgs.isEmpty() && files.isEmpty()) return
         val sid = st.currentSessionId ?: run {
-            _uiState.update { it.copy(bannerMessage = "尚未建立会话，请先登录或重启引擎") }
+            _uiState.update {
+                it.copy(bannerMessage = AppI18n.tr("尚未建立会话，请先登录或重启引擎", "No active session. Sign in or restart the engine first."))
+            }
             return
         }
         persistSessionConfig(sid, st.configOptions)
@@ -1980,12 +2111,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastLiveSpeedUpdateMs = 0L
             lastIslandUpdateMs = now
             activeAssistantId = assistantId
-            LiveTaskStateHolder.startTurn(text.ifEmpty { if (audios.isNotEmpty()) "语音指令" else "处理附件中" })
+            val fallbackLabel = if (audios.isNotEmpty()) {
+                AppI18n.tr("语音指令", "Voice prompt")
+            } else {
+                AppI18n.tr("处理附件中", "Processing attachments")
+            }
+            LiveTaskStateHolder.startTurn(text.ifEmpty { fallbackLabel })
             AgyEngineService.updateLiveTask(
                 context = getApplication(),
-                shortStatus = "思考中",
+                shortStatus = AppI18n.tr("思考中", "Thinking"),
                 title = "Antigravity",
-                detail = text.trim().ifEmpty { if (audios.isNotEmpty()) "语音指令" else "处理附件中" }.take(36),
+                detail = text.trim().ifEmpty { fallbackLabel }.take(36),
                 progress = 15,
                 isRunning = true
             )
@@ -2033,7 +2169,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attachedFiles = if (appendUserMessage) emptyList() else cur.attachedFiles,
                     isStreaming = true,
                     bannerMessage = null,
-                    statusText = "${cur.mode.label} · 生成中"
+                    statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("生成中", "Generating")}"
                 )
             }
         } else {
@@ -2139,7 +2275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     } else if (_uiState.value.currentSessionId == sid) {
-                        appendAssistantText("\n\n⚠️ 请求出错：${e.message}")
+                        appendAssistantText(AppI18n.tr("\n\n⚠️ 请求出错：${e.message}", "\n\n⚠️ Request error: ${e.message}"))
                     }
                 }
             }
@@ -2166,10 +2302,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val combinedAudios = queued.flatMap { it.audios }
                         dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false, audios = combinedAudios)
                     } else {
-                        _uiState.update { it.copy(statusText = "${it.mode.label} · 就绪") }
+                        _uiState.update { it.copy(statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}") }
                         if (backgroundSessions.isEmpty()) {
-                            LiveTaskStateHolder.finishTurn("点击查看回复")
-                            AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
+                            val replyHint = AppI18n.tr("点击查看回复", "Tap to view reply")
+                            LiveTaskStateHolder.finishTurn(replyHint)
+                            AgyEngineService.finishLiveTask(getApplication(), replyHint)
                         }
                         refreshSessions()
                         refreshAccountAndQuota(force = false)
@@ -2194,9 +2331,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             persistTurnDurations(sid, finalized)
                         }
+                        _uiState.update { st ->
+                            st.copy(
+                                runningSessionIds = st.runningSessionIds - sid,
+                                unreadCompletedSessionIds = if (st.currentSessionId == sid) {
+                                    st.unreadCompletedSessionIds - sid
+                                } else {
+                                    st.unreadCompletedSessionIds + sid
+                                }
+                            )
+                        }
                         if (backgroundSessions.isEmpty() && !_uiState.value.isStreaming) {
-                            LiveTaskStateHolder.finishTurn("点击查看回复")
-                            AgyEngineService.finishLiveTask(getApplication(), "点击查看回复")
+                            val replyHint = AppI18n.tr("点击查看回复", "Tap to view reply")
+                            LiveTaskStateHolder.finishTurn(replyHint)
+                            AgyEngineService.finishLiveTask(getApplication(), replyHint)
                         }
                         refreshSessions()
                         refreshAccountAndQuota(force = false)
@@ -2209,8 +2357,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendAudioPrompt(audio: AttachedAudio) {
         val st = _uiState.value
         val sid = st.currentSessionId ?: run {
-            LiveTaskStateHolder.setOverlayFeedback("尚未建立会话，请先回到主界面登录或新建对话")
-            _uiState.update { it.copy(bannerMessage = "尚未建立会话，请先登录或重启引擎") }
+            LiveTaskStateHolder.setOverlayFeedback(
+                AppI18n.tr("尚未建立会话，请先回到主界面登录或新建对话", "No active session. Return to the app to sign in or start a new chat.")
+            )
+            _uiState.update {
+                it.copy(bannerMessage = AppI18n.tr("尚未建立会话，请先登录或重启引擎", "No active session. Sign in or restart the engine first."))
+            }
             return
         }
         persistSessionConfig(sid, st.configOptions)
@@ -2235,7 +2387,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val files = st.attachedFiles
         if (clean.isEmpty() && imgs.isEmpty() && files.isEmpty()) return
         val sid = st.currentSessionId ?: run {
-            _uiState.update { it.copy(bannerMessage = "尚未建立会话，请先登录或重启引擎") }
+            _uiState.update {
+                it.copy(bannerMessage = AppI18n.tr("尚未建立会话，请先登录或重启引擎", "No active session. Sign in or restart the engine first."))
+            }
             return
         }
         if (!st.isStreaming) {
@@ -2259,8 +2413,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         inFlightPrompts[sid] = (inFlightPrompts[sid] ?: 1) + 1
 
         val noteText = clean.ifEmpty {
-            if (audios.isNotEmpty()) "语音引导 (${AudioCaptureHelper.formatDuration(audios.first().durationMs)})"
-            else "附加图片/文件 (${imgs.size + files.size})"
+            if (audios.isNotEmpty()) {
+                AppI18n.tr(
+                    "语音引导 (${AudioCaptureHelper.formatDuration(audios.first().durationMs)})",
+                    "Voice steer (${AudioCaptureHelper.formatDuration(audios.first().durationMs)})"
+                )
+            } else {
+                AppI18n.tr(
+                    "附加图片/文件 (${imgs.size + files.size})",
+                    "Attached media/files (${imgs.size + files.size})"
+                )
+            }
         }
         LiveTaskStateHolder.appendSteeringNote(noteText)
         val steerVideos = files.filter { it.isVideo && it.localPath.isNotBlank() }.map { f ->
@@ -2310,7 +2473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 attachedImages = if (audios.isEmpty()) emptyList() else cur.attachedImages,
                 attachedFiles = if (audios.isEmpty()) emptyList() else cur.attachedFiles,
                 isStreaming = true,
-                statusText = "${cur.mode.label} · 已插入引导"
+                statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("已插入引导", "Steered")}"
             )
         }
         persistTurnDurations(sid, savedMessages)
@@ -2347,15 +2510,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.connectionState != ConnectionState.READY || st.isStreaming) return
         val idx = st.messages.indexOfFirst { it.id == assistantMessageId }
         if (idx <= 0) {
-            _uiState.update { it.copy(bannerMessage = "找不到对应的提问消息，无法重试") }
+            _uiState.update { it.copy(bannerMessage = AppI18n.tr("找不到对应的提问消息，无法重试", "Original prompt not found; cannot retry.")) }
             return
         }
         val prevUser = st.messages[idx - 1] as? ChatMessage.UserMessage ?: run {
-            _uiState.update { it.copy(bannerMessage = "找不到对应的提问消息，无法重试") }
+            _uiState.update { it.copy(bannerMessage = AppI18n.tr("找不到对应的提问消息，无法重试", "Original prompt not found; cannot retry.")) }
             return
         }
         if (prevUser.text.isBlank()) {
-            _uiState.update { it.copy(bannerMessage = "上一条消息不含可重发的文本，无法重试") }
+            _uiState.update { it.copy(bannerMessage = AppI18n.tr("上一条消息不含可重发的文本，无法重试", "Previous message has no text to resend.")) }
             return
         }
         sendMessage(prevUser.text)
@@ -2460,7 +2623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             orchestratorPlanner = prevPlanner,
-                            bannerMessage = "保存编排强度失败: ${e.message}"
+                            bannerMessage = AppI18n.tr("保存编排强度失败: ${e.message}", "Failed to save Orchestrator effort: ${e.message}")
                         )
                     }
                     _settingsState.update { cur ->
@@ -2507,7 +2670,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 configOptions = previousOptions,
-                                bannerMessage = "切换选项失败: ${e.message}"
+                                bannerMessage = AppI18n.tr("切换选项失败: ${e.message}", "Failed to switch option: ${e.message}")
                             )
                         }
                     }
@@ -2624,7 +2787,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 configOptions = previousOptions,
                                 orchestratorPlanner = prevOrchPlanner,
-                                bannerMessage = "切换模型失败: ${e.message}"
+                                bannerMessage = AppI18n.tr("切换模型失败: ${e.message}", "Failed to switch model: ${e.message}")
                             )
                         }
                         if (nextOrchPlanner != prevOrchPlanner) {
@@ -2662,7 +2825,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             configOptions = previousOptions,
-                            bannerMessage = "切换选项失败: ${e.message}"
+                            bannerMessage = AppI18n.tr("切换选项失败: ${e.message}", "Failed to switch option: ${e.message}")
                         )
                     }
                 }
@@ -2703,7 +2866,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     autoApprove = targetAutoApprove,
                     isSwitchingMode = true,
-                    statusText = "正在切换权限模式..."
+                    statusText = AppI18n.tr("正在切换权限模式...", "Switching permission mode...")
                 )
             }
             connectAndReady()
@@ -2778,7 +2941,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val maxInlineTextBytes = 2L * 1024L * 1024L
                 if (queriedSize > maxStagedBytes) {
                     _uiState.update {
-                        it.copy(bannerMessage = "文件过大（超过 200MB 上限）：$displayName（${formatFileSizeLabel(queriedSize)}）")
+                        it.copy(
+                            bannerMessage = AppI18n.tr(
+                                "文件过大（超过 200MB 上限）：$displayName（${formatFileSizeLabel(queriedSize)}）",
+                                "File too large (over 200 MB limit): $displayName (${formatFileSizeLabel(queriedSize)})"
+                            )
+                        )
                     }
                     return@runCatching
                 }
@@ -2828,7 +2996,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (copiedBytes > maxStagedBytes) {
                                 targetFile.delete()
                                 _uiState.update {
-                                    it.copy(bannerMessage = "文件过大（超过 200MB 上限）：$displayName")
+                                    it.copy(
+                                        bannerMessage = AppI18n.tr(
+                                            "文件过大（超过 200MB 上限）：$displayName",
+                                            "File too large (over 200 MB limit): $displayName"
+                                        )
+                                    )
                                 }
                                 return@runCatching
                             }
@@ -2857,7 +3030,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else null
 
                 val sizeLabel = formatFileSizeLabel(copiedBytes)
-                val kindLabel = if (isVideo) "视频" else "文件"
+                val kindLabelZh = if (isVideo) "视频" else "文件"
+                val kindLabelEn = if (isVideo) "video" else "file"
                 val effectiveMime = if (isVideo && (mime.isBlank() || mime == "application/octet-stream")) {
                     when (ext) {
                         "mp4", "m4v" -> "video/mp4"
@@ -2874,17 +3048,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val maxRawVideoBytes = client.effectiveMaxInlineRawBytes()
                 val inlineVideoEligible = isVideo && copiedBytes in 1L..maxRawVideoBytes
                 val hintText = buildString {
-                    append("用户附加了本地$kindLabel：$displayName ($sizeLabel, $effectiveMime)\n")
-                    append("本地路径：${targetFile.absolutePath}\n")
+                    append(
+                        AppI18n.tr(
+                            "用户附加了本地$kindLabelZh：$displayName ($sizeLabel, $effectiveMime)\n",
+                            "User attached local $kindLabelEn: $displayName ($sizeLabel, $effectiveMime)\n"
+                        )
+                    )
+                    append(
+                        AppI18n.tr(
+                            "本地路径：${targetFile.absolutePath}\n",
+                            "Local path: ${targetFile.absolutePath}\n"
+                        )
+                    )
                     if (isVideo) {
                         if (inlineVideoEligible) {
-                            append("注：该视频将优先通过 ACP 内联资源直传；若当前模型或通道拒绝内联视频，请直接通过工具读取该路径文件进行分析。")
+                            append(
+                                AppI18n.tr(
+                                    "注：该视频将优先通过 ACP 内联资源直传；若当前模型或通道拒绝内联视频，请直接通过工具读取该路径文件进行分析。",
+                                    "Note: This video will be sent inline via ACP when supported; if rejected, inspect this local path directly with tools."
+                                )
+                            )
                         } else {
                             val mb = (maxRawVideoBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                            append("注：视频超过当前单次直传上限（${mb} MB），请直接通过工具读取该路径文件进行分析（如抽帧或读取元信息）。")
+                            append(
+                                AppI18n.tr(
+                                    "注：视频超过当前单次直传上限（${mb} MB），请直接通过工具读取该路径文件进行分析（如抽帧或读取元信息）。",
+                                    "Note: Video exceeds the current inline limit ($mb MB). Inspect this local path directly with tools (e.g. extract frames or metadata)."
+                                )
+                            )
                         }
                     } else {
-                        append("注：文件较大或为二进制格式，请直接通过工具按需读取该路径文件。")
+                        append(
+                            AppI18n.tr(
+                                "注：文件较大或为二进制格式，请直接通过工具按需读取该路径文件。",
+                                "Note: File is large or binary. Read this local path on demand with tools."
+                            )
+                        )
                     }
                 }
                 val att = AttachedFile(
@@ -2900,7 +3099,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _uiState.update { it.copy(attachedFiles = it.attachedFiles + att) }
             }.onFailure { e ->
-                _uiState.update { it.copy(bannerMessage = "读取文件失败: ${e.message}") }
+                _uiState.update { it.copy(bannerMessage = AppI18n.tr("读取文件失败: ${e.message}", "Failed to read file: ${e.message}")) }
             }
         }
     }
@@ -2925,7 +3124,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncRootAuth() {
         viewModelScope.launch {
-            _uiState.update { it.copy(bannerMessage = "正在从 Root 同步账号凭据...") }
+            _uiState.update { it.copy(bannerMessage = AppI18n.tr("正在从 Root 同步账号凭据...", "Syncing account credentials from Root...")) }
             val res = client.syncRootAuthToNormal()
             res.onSuccess { msg ->
                 lastQuotaRefreshMs = 0L
@@ -2935,8 +3134,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshAccountAndQuota(force = true)
                 connectAndReady(force = true)
             }.onFailure { e ->
-                _uiState.update { it.copy(bannerMessage = "同步失败: ${e.message}") }
-                _settingsState.update { it.copy(feedbackMessage = "同步失败: ${e.message}") }
+                val errMsg = AppI18n.tr("同步失败: ${e.message}", "Sync failed: ${e.message}")
+                _uiState.update { it.copy(bannerMessage = errMsg) }
+                _settingsState.update { it.copy(feedbackMessage = errMsg) }
             }
         }
     }
@@ -2953,7 +3153,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     connectAndReady(force = true)
                 }
             }.onFailure { e ->
-                _settingsState.update { it.copy(feedbackMessage = "同步失败: ${e.message}") }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("同步失败: ${e.message}", "Sync failed: ${e.message}")) }
             }
         }
     }
@@ -3045,16 +3245,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (res.isFailure) {
                     _settingsState.update {
-                        it.copy(feedbackMessage = "保存失败: ${res.exceptionOrNull()?.message}")
+                        it.copy(feedbackMessage = AppI18n.tr("保存失败: ${res.exceptionOrNull()?.message}", "Save failed: ${res.exceptionOrNull()?.message}"))
                     }
                     return@launch
                 }
                 connectAndReady(force = true)
                 connectJob?.join()
                 val doneMsg = when (_uiState.value.connectionState) {
-                    ConnectionState.READY -> "设置已保存，引擎已重启就绪"
-                    ConnectionState.AUTH_REQUIRED -> "设置已保存，请完成账号登录"
-                    else -> "设置已保存，但引擎启动异常：${_uiState.value.bannerMessage ?: _uiState.value.statusText}"
+                    ConnectionState.READY -> AppI18n.tr("设置已保存，引擎已重启就绪", "Settings saved. Engine restarted and ready.")
+                    ConnectionState.AUTH_REQUIRED -> AppI18n.tr("设置已保存，请完成账号登录", "Settings saved. Please sign in to continue.")
+                    else -> {
+                        val reason = _uiState.value.bannerMessage ?: _uiState.value.statusText
+                        AppI18n.tr("设置已保存，但引擎启动异常：$reason", "Settings saved, but engine failed to start: $reason")
+                    }
                 }
                 _settingsState.update { it.copy(feedbackMessage = doneMsg) }
             } finally {
@@ -3072,7 +3275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cur.copy(
                     isLoading = false,
                     availableModels = res.getOrDefault(cur.availableModels),
-                    feedbackMessage = res.exceptionOrNull()?.let { "拉取模型失败: ${it.message}" }
+                    feedbackMessage = res.exceptionOrNull()?.let { AppI18n.tr("拉取模型失败: ${it.message}", "Failed to load models: ${it.message}") }
                 )
             }
         }
@@ -3087,8 +3290,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cur.copy(
                     isLoading = false,
                     availableAgents = res.getOrDefault(cur.availableAgents),
-                    feedbackMessage = res.exceptionOrNull()?.let { "拉取 Agent 失败: ${it.message}" }
-                        ?: if (res.getOrNull()?.isEmpty() == true) "当前未定义自定义 Agent" else "已刷新 Agent 列表"
+                    feedbackMessage = res.exceptionOrNull()?.let { AppI18n.tr("拉取 Agent 失败: ${it.message}", "Failed to load agents: ${it.message}") }
+                        ?: if (res.getOrNull()?.isEmpty() == true) {
+                            AppI18n.tr("当前未定义自定义 Agent", "No custom agents defined")
+                        } else {
+                            AppI18n.tr("已刷新 Agent 列表", "Agent list refreshed")
+                        }
                 )
             }
         }
@@ -3101,7 +3308,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update { cur ->
                 cur.copy(
                     plugins = res.getOrDefault(cur.plugins),
-                    feedbackMessage = res.exceptionOrNull()?.let { "刷新插件失败: ${it.message}" }
+                    feedbackMessage = res.exceptionOrNull()?.let { AppI18n.tr("刷新插件失败: ${it.message}", "Failed to refresh plugins: ${it.message}") }
                 )
             }
         }
@@ -3112,7 +3319,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val st = _uiState.value
             val res = cliManager.togglePlugin(st.mode, name, enable, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(feedbackMessage = res.getOrElse { e -> "操作失败: ${e.message}" }.ifBlank { "插件已${if (enable) "启用" else "禁用"}" })
+                it.copy(
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("操作失败: ${e.message}", "Action failed: ${e.message}") }
+                        .ifBlank { if (enable) AppI18n.tr("插件已启用", "Plugin enabled") else AppI18n.tr("插件已禁用", "Plugin disabled") }
+                )
             }
             refreshPlugins()
         }
@@ -3128,7 +3338,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isLoading = false,
                     installingPluginId = null,
-                    feedbackMessage = res.getOrElse { e -> "安装失败: ${e.message}" }.ifBlank { "插件安装完成" }
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("安装失败: ${e.message}", "Install failed: ${e.message}") }
+                        .ifBlank { AppI18n.tr("插件安装完成", "Plugin installed") }
                 )
             }
             refreshPlugins()
@@ -3140,7 +3351,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val st = _uiState.value
             val res = cliManager.uninstallPlugin(st.mode, name, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(feedbackMessage = res.getOrElse { e -> "卸载失败: ${e.message}" }.ifBlank { "已卸载插件 $name" })
+                it.copy(
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("卸载失败: ${e.message}", "Uninstall failed: ${e.message}") }
+                        .ifBlank { AppI18n.tr("已卸载插件 $name", "Uninstalled plugin $name") }
+                )
             }
             refreshPlugins()
         }
@@ -3152,7 +3366,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update { it.copy(isLoading = true) }
             val res = cliManager.importPlugins(st.mode, source, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(isLoading = false, feedbackMessage = res.getOrElse { e -> "导入失败: ${e.message}" }.ifBlank { "插件导入完成" })
+                it.copy(
+                    isLoading = false,
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("导入失败: ${e.message}", "Import failed: ${e.message}") }
+                        .ifBlank { AppI18n.tr("插件导入完成", "Plugins imported") }
+                )
             }
             refreshPlugins()
         }
@@ -3165,7 +3383,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update { cur ->
                 cur.copy(
                     mcpServers = res.getOrDefault(cur.mcpServers),
-                    feedbackMessage = res.exceptionOrNull()?.let { "刷新 MCP 失败: ${it.message}" }
+                    feedbackMessage = res.exceptionOrNull()?.let { AppI18n.tr("刷新 MCP 失败: ${it.message}", "Failed to refresh MCP: ${it.message}") }
                 )
             }
         }
@@ -3176,7 +3394,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val st = _uiState.value
             val res = cliManager.addMcpServer(st.mode, name, type, target, args, envs, headers, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(feedbackMessage = res.getOrElse { e -> "添加失败: ${e.message}" }.ifBlank { "已添加 MCP 服务 $name" })
+                it.copy(
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("添加失败: ${e.message}", "Add failed: ${e.message}") }
+                        .ifBlank { AppI18n.tr("已添加 MCP 服务 $name", "Added MCP server $name") }
+                )
             }
             refreshMcpServers()
         }
@@ -3187,7 +3408,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val st = _uiState.value
             val res = cliManager.toggleMcpServer(st.mode, name, enable, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(feedbackMessage = res.getOrElse { e -> "切换失败: ${e.message}" }.ifBlank { "MCP 服务已${if (enable) "启用" else "禁用"}" })
+                it.copy(
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("切换失败: ${e.message}", "Toggle failed: ${e.message}") }
+                        .ifBlank { if (enable) AppI18n.tr("MCP 服务已启用", "MCP server enabled") else AppI18n.tr("MCP 服务已禁用", "MCP server disabled") }
+                )
             }
             refreshMcpServers()
         }
@@ -3198,7 +3422,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val st = _uiState.value
             val res = cliManager.removeMcpServer(st.mode, name, st.proxyUrl, st.apiKey)
             _settingsState.update {
-                it.copy(feedbackMessage = res.getOrElse { e -> "删除失败: ${e.message}" }.ifBlank { "已删除 MCP 服务 $name" })
+                it.copy(
+                    feedbackMessage = res.getOrElse { e -> AppI18n.tr("删除失败: ${e.message}", "Remove failed: ${e.message}") }
+                        .ifBlank { AppI18n.tr("已删除 MCP 服务 $name", "Removed MCP server $name") }
+                )
             }
             refreshMcpServers()
         }
@@ -3210,7 +3437,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update {
                 it.copy(
                     globalRules = if (res.isSuccess) content else it.globalRules,
-                    feedbackMessage = if (res.isSuccess) "全局规则已保存（重启引擎后对新会话生效）" else "保存失败: ${res.exceptionOrNull()?.message}"
+                    feedbackMessage = if (res.isSuccess) {
+                        AppI18n.tr("全局规则已保存（重启引擎后对新会话生效）", "Global rules saved (restart engine for new chats).")
+                    } else {
+                        AppI18n.tr("保存失败: ${res.exceptionOrNull()?.message}", "Save failed: ${res.exceptionOrNull()?.message}")
+                    }
                 )
             }
         }
@@ -3222,7 +3453,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update { cur ->
                 cur.copy(
                     skills = res.getOrDefault(cur.skills),
-                    feedbackMessage = res.exceptionOrNull()?.let { "刷新技能失败: ${it.message}" }
+                    feedbackMessage = res.exceptionOrNull()?.let { AppI18n.tr("刷新技能失败: ${it.message}", "Failed to refresh skills: ${it.message}") }
                 )
             }
         }
@@ -3232,7 +3463,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = cliManager.toggleSkill(_uiState.value.mode, name, enable)
             _settingsState.update {
-                it.copy(feedbackMessage = if (res.isSuccess) "技能 $name 已${if (enable) "启用" else "禁用"}" else "操作失败: ${res.exceptionOrNull()?.message}")
+                it.copy(
+                    feedbackMessage = if (res.isSuccess) {
+                        if (enable) AppI18n.tr("技能 $name 已启用", "Skill $name enabled") else AppI18n.tr("技能 $name 已禁用", "Skill $name disabled")
+                    } else {
+                        AppI18n.tr("操作失败: ${res.exceptionOrNull()?.message}", "Action failed: ${res.exceptionOrNull()?.message}")
+                    }
+                )
             }
             refreshSkills()
         }
@@ -3242,7 +3479,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = cliManager.saveSkill(_uiState.value.mode, name, content, enabled)
             _settingsState.update {
-                it.copy(feedbackMessage = if (res.isSuccess) "技能 $name 已保存" else "保存失败: ${res.exceptionOrNull()?.message}")
+                it.copy(
+                    feedbackMessage = if (res.isSuccess) {
+                        AppI18n.tr("技能 $name 已保存", "Skill $name saved")
+                    } else {
+                        AppI18n.tr("保存失败: ${res.exceptionOrNull()?.message}", "Save failed: ${res.exceptionOrNull()?.message}")
+                    }
+                )
             }
             refreshSkills()
         }
@@ -3252,7 +3495,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = cliManager.deleteSkill(_uiState.value.mode, name, enabled)
             _settingsState.update {
-                it.copy(feedbackMessage = if (res.isSuccess) "已删除技能 $name" else "删除失败: ${res.exceptionOrNull()?.message}")
+                it.copy(
+                    feedbackMessage = if (res.isSuccess) {
+                        AppI18n.tr("已删除技能 $name", "Deleted skill $name")
+                    } else {
+                        AppI18n.tr("删除失败: ${res.exceptionOrNull()?.message}", "Delete failed: ${res.exceptionOrNull()?.message}")
+                    }
+                )
             }
             refreshSkills()
         }
@@ -3268,7 +3517,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = cliManager.saveRawJson(_uiState.value.mode, isConfigJson, raw)
             _settingsState.update {
-                it.copy(feedbackMessage = if (res.isSuccess) "JSON 已校验并保存" else "JSON 格式有误或写入失败: ${res.exceptionOrNull()?.message}")
+                it.copy(
+                    feedbackMessage = if (res.isSuccess) {
+                        AppI18n.tr("JSON 已校验并保存", "JSON validated and saved")
+                    } else {
+                        AppI18n.tr("JSON 格式有误或写入失败: ${res.exceptionOrNull()?.message}", "Invalid JSON or write failed: ${res.exceptionOrNull()?.message}")
+                    }
+                )
             }
             loadSettingsCenter()
         }
@@ -3280,7 +3535,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update { it.copy(isLoading = true) }
             val res = cliManager.validatePlugin(st.mode, target, st.proxyUrl, st.apiKey)
             _settingsState.update { it.copy(isLoading = false) }
-            onResult(res.getOrElse { e -> "校验失败:\n${e.message}" }.ifBlank { "插件校验通过 (无异常)" })
+            onResult(
+                res.getOrElse { e -> AppI18n.tr("校验失败:\n${e.message}", "Validation failed:\n${e.message}") }
+                    .ifBlank { AppI18n.tr("插件校验通过 (无异常)", "Plugin validation passed") }
+            )
         }
     }
 
@@ -3290,7 +3548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update { it.copy(isLoading = true) }
             val res = cliManager.getChangelog(st.mode, st.proxyUrl, st.apiKey)
             _settingsState.update { it.copy(isLoading = false) }
-            onResult(res.getOrElse { e -> "获取更新日志失败:\n${e.message}" })
+            onResult(res.getOrElse { e -> AppI18n.tr("获取更新日志失败:\n${e.message}", "Failed to load changelog:\n${e.message}") })
         }
     }
 
@@ -3300,7 +3558,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _settingsState.update {
                 it.copy(
                     hooksJson = if (res.isSuccess) raw else it.hooksJson,
-                    feedbackMessage = if (res.isSuccess) "hooks.json 已保存" else "保存失败: ${res.exceptionOrNull()?.message}"
+                    feedbackMessage = if (res.isSuccess) {
+                        AppI18n.tr("hooks.json 已保存", "hooks.json saved")
+                    } else {
+                        AppI18n.tr("保存失败: ${res.exceptionOrNull()?.message}", "Save failed: ${res.exceptionOrNull()?.message}")
+                    }
                 )
             }
         }
@@ -3310,24 +3572,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.gcpProject = project
         prefs.gcpLocation = location
         _uiState.update { it.copy(gcpProject = project.trim(), gcpLocation = location.trim().ifEmpty { "global" }) }
-        _settingsState.update { it.copy(feedbackMessage = "Vertex AI (GCP) 配置已保存") }
+        _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("Vertex AI (GCP) 配置已保存", "Vertex AI (GCP) settings saved")) }
     }
 
     fun startOAuthLogin(methodId: String = "oauth-personal") {
         viewModelScope.launch {
-            _uiState.update { it.copy(authUrl = null, bannerMessage = "正在发起登录 ($methodId)...") }
-            _settingsState.update { it.copy(feedbackMessage = "正在发起登录，即将跳转浏览器...") }
+            _uiState.update { it.copy(authUrl = null, bannerMessage = AppI18n.tr("正在发起登录 ($methodId)...", "Starting sign-in ($methodId)...")) }
+            _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("正在发起登录，即将跳转浏览器...", "Starting sign-in, opening browser...")) }
             val res = client.authenticate(methodId)
             res.onSuccess {
                 lastQuotaRefreshMs = 0L
                 accountQuotaJob?.cancel()
-                _uiState.update { it.copy(authUrl = null, bannerMessage = "登录成功，正在初始化会话...") }
-                _settingsState.update { it.copy(feedbackMessage = "登录成功") }
+                _uiState.update { it.copy(authUrl = null, bannerMessage = AppI18n.tr("登录成功，正在初始化会话...", "Signed in. Initializing session...")) }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("登录成功", "Signed in")) }
                 refreshAccountAndQuota(force = true)
                 connectAndReady(force = true)
             }.onFailure { e ->
-                _uiState.update { it.copy(bannerMessage = "登录未完成: ${e.message}") }
-                _settingsState.update { it.copy(feedbackMessage = "登录失败: ${e.message}") }
+                _uiState.update { it.copy(bannerMessage = AppI18n.tr("登录未完成: ${e.message}", "Sign-in incomplete: ${e.message}")) }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("登录失败: ${e.message}", "Sign-in failed: ${e.message}")) }
             }
         }
     }
@@ -3345,10 +3607,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         quotaSummary = QuotaSummary()
                     )
                 }
-                _settingsState.update { it.copy(feedbackMessage = "已退出当前账号登录") }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已退出当前账号登录", "Signed out")) }
                 connectAndReady(force = true)
             }.onFailure { e ->
-                _settingsState.update { it.copy(feedbackMessage = "退出登录失败: ${e.message}") }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("退出登录失败: ${e.message}", "Sign-out failed: ${e.message}")) }
             }
         }
     }
@@ -3418,6 +3680,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(themeMode = mode) }
     }
 
+    fun setAppLanguage(lang: AppLanguage) {
+        prefs.appLanguage = lang
+        AppI18n.apply(lang)
+        val isEn = AppI18n.resolveIsEnglish(lang)
+        _uiState.update { st ->
+            val modeLabel = st.mode.label(isEn)
+            val localizedStatus = when (st.connectionState) {
+                ConnectionState.READY -> if (st.isStreaming) {
+                    if (isEn) "$modeLabel · Generating" else "$modeLabel · 生成中"
+                } else {
+                    if (isEn) "$modeLabel · Ready" else "$modeLabel · 就绪"
+                }
+                ConnectionState.CONNECTING -> if (isEn) {
+                    "Starting local $modeLabel engine..."
+                } else {
+                    "正在启动 $modeLabel 模式本地引擎..."
+                }
+                ConnectionState.AUTH_REQUIRED -> if (isEn) "Google sign-in required" else "需要登录 Google 账号"
+                ConnectionState.DISCONNECTED -> if (isEn) "Engine stopped" else "引擎已手动停止"
+                ConnectionState.ERROR -> if (st.cliUpdate.isKernelMissing) {
+                    if (isEn) "CLI kernel download required" else "需先下载 CLI 内核"
+                } else {
+                    st.statusText
+                }
+            }
+            val localizedTitle = if (st.currentSessionTitle == "新对话" || st.currentSessionTitle == "New chat") {
+                if (isEn) "New chat" else "新对话"
+            } else {
+                st.currentSessionTitle
+            }
+            st.copy(
+                appLanguage = lang,
+                slashCommands = AppI18n.localizeSlashCommands(rawSlashCommands, isEn),
+                statusText = localizedStatus,
+                currentSessionTitle = localizedTitle
+            )
+        }
+    }
+
     fun setParticleConfig(config: ParticleBackgroundConfig) {
         prefs.particleConfig = config
         _uiState.update { it.copy(particleConfig = config) }
@@ -3433,7 +3734,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             isChecking = true,
                             isLoadingReleases = it.appUpdate.releases.isEmpty(),
                             errorMessage = null,
-                            statusMessage = "正在检查应用版本..."
+                            statusMessage = AppI18n.tr("正在检查应用版本...", "Checking app updates...")
                         )
                     )
                 }
@@ -3464,8 +3765,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             releases = releases,
                             errorMessage = null,
                             statusMessage = when {
-                                newer -> "发现新版本 v${latest.version}"
-                                !silent -> "当前已是最新版本 v$curVer"
+                                newer -> AppI18n.tr("发现新版本 v${latest.version}", "Update available: v${latest.version}")
+                                !silent -> AppI18n.tr("当前已是最新版本 v$curVer", "You're up to date (v$curVer)")
                                 else -> st.appUpdate.statusMessage
                             }
                         )
@@ -3477,7 +3778,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         appUpdate = it.appUpdate.copy(
                             isChecking = false,
                             isLoadingReleases = false,
-                            errorMessage = if (silent) null else "检查应用更新失败: ${e.message}",
+                            errorMessage = if (silent) null else AppI18n.tr("检查应用更新失败: ${e.message}", "Failed to check app updates: ${e.message}"),
                             statusMessage = if (silent) it.appUpdate.statusMessage else ""
                         )
                     )
@@ -3507,7 +3808,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isDownloading = true,
                         downloadProgress = 0.02f,
                         errorMessage = null,
-                        statusMessage = "正在准备下载 v$targetVer..."
+                        statusMessage = AppI18n.tr("正在准备下载 v$targetVer...", "Preparing download v$targetVer...")
                     )
                 )
             }
@@ -3534,7 +3835,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             downloadProgress = 1f,
                             downloadedApkPath = file.absolutePath,
                             errorMessage = null,
-                            statusMessage = "下载并校验完成"
+                            statusMessage = AppI18n.tr("下载并校验完成", "Download verified")
                         )
                     )
                 }
@@ -3545,7 +3846,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         appUpdate = it.appUpdate.copy(
                             isDownloading = false,
                             downloadProgress = 0f,
-                            errorMessage = "下载失败: ${e.message}",
+                            errorMessage = AppI18n.tr("下载失败: ${e.message}", "Download failed: ${e.message}"),
                             statusMessage = ""
                         )
                     )
@@ -3567,7 +3868,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     appUpdate = it.appUpdate.copy(
-                        statusMessage = "请先允许「安装未知应用」，返回后再点安装",
+                        statusMessage = AppI18n.tr("请先允许「安装未知应用」，返回后再点安装", "Allow \"Install unknown apps\" first, then tap Install."),
                         errorMessage = null
                     )
                 )
@@ -3583,7 +3884,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     appUpdate = it.appUpdate.copy(
-                        statusMessage = "已拉起系统安装器",
+                        statusMessage = AppI18n.tr("已拉起系统安装器", "System installer launched"),
                         errorMessage = null
                     )
                 )
@@ -3592,7 +3893,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     appUpdate = it.appUpdate.copy(
-                        errorMessage = "拉起安装器失败: ${e.message}"
+                        errorMessage = AppI18n.tr("拉起安装器失败: ${e.message}", "Failed to open installer: ${e.message}")
                     )
                 )
             }
@@ -3608,7 +3909,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cliUpdate = it.cliUpdate.copy(
                             isChecking = true,
                             errorMessage = null,
-                            statusMessage = "正在检查官方更新清单..."
+                            statusMessage = AppI18n.tr("正在检查官方更新清单...", "Checking official update manifest...")
                         )
                     )
                 }
@@ -3617,17 +3918,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = updater.fetchManifest(proxy)
             res.onSuccess { manifest ->
                 cachedManifest = manifest
-                val curVer = AgyBinaryResolver.resolve(getApplication()).version
-                val newer = AgyBinaryResolver.compareSemVer(manifest.version, curVer) > 0
+                val curSpec = AgyBinaryResolver.resolve(getApplication())
+                val curVer = curSpec.version
+                val newer = !curSpec.isAvailable || AgyBinaryResolver.compareSemVer(manifest.version, curVer) > 0
                 _uiState.update {
                     it.copy(
                         cliUpdate = it.cliUpdate.copy(
                             currentVersion = curVer,
+                            isKernelMissing = !curSpec.isAvailable,
                             latestVersion = manifest.version,
                             hasUpdate = newer,
                             isChecking = false,
                             errorMessage = null,
-                            statusMessage = if (newer) "发现新版本 v${manifest.version}" else if (!silent) "当前已是最新版本 v$curVer" else it.cliUpdate.statusMessage
+                            statusMessage = when {
+                                !curSpec.isAvailable -> AppI18n.tr("检测到官方内核 v${manifest.version}，请点击下载安装", "Official kernel v${manifest.version} available. Tap to install.")
+                                newer -> AppI18n.tr("发现新版本 v${manifest.version}", "Update available: v${manifest.version}")
+                                !silent -> AppI18n.tr("当前已是最新版本 v$curVer", "You're up to date (v$curVer)")
+                                else -> it.cliUpdate.statusMessage
+                            }
                         )
                     )
                 }
@@ -3636,7 +3944,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         cliUpdate = it.cliUpdate.copy(
                             isChecking = false,
-                            errorMessage = if (silent) null else "检查更新失败: ${e.message}",
+                            errorMessage = if (silent) null else AppI18n.tr("检查更新失败: ${e.message}", "Failed to check updates: ${e.message}"),
                             statusMessage = if (silent) it.cliUpdate.statusMessage else ""
                         )
                     )
@@ -3655,7 +3963,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isUpdating = true,
                         progress = 0.01f,
                         errorMessage = null,
-                        statusMessage = "正在获取更新清单..."
+                        statusMessage = AppI18n.tr("正在获取更新清单...", "Fetching update manifest...")
                     )
                 )
             }
@@ -3665,7 +3973,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             cliUpdate = it.cliUpdate.copy(
                                 isUpdating = false,
-                                errorMessage = "获取更新清单失败: ${e.message}",
+                                errorMessage = AppI18n.tr("获取更新清单失败: ${e.message}", "Failed to fetch manifest: ${e.message}"),
                                 statusMessage = ""
                             )
                         )
@@ -3674,8 +3982,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             cachedManifest = manifest
-            val curVer = AgyBinaryResolver.resolve(getApplication()).version
-            if (!forceReinstall && AgyBinaryResolver.compareSemVer(manifest.version, curVer) <= 0) {
+            val curSpec = AgyBinaryResolver.resolve(getApplication())
+            val curVer = curSpec.version
+            if (!forceReinstall && curSpec.isAvailable && AgyBinaryResolver.compareSemVer(manifest.version, curVer) <= 0) {
                 _uiState.update {
                     it.copy(
                         cliUpdate = it.cliUpdate.copy(
@@ -3684,7 +3993,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             hasUpdate = false,
                             isUpdating = false,
                             progress = 0f,
-                            statusMessage = "当前已是最新版本 v$curVer"
+                            statusMessage = AppI18n.tr("当前已是最新版本 v$curVer", "You're up to date (v$curVer)")
                         )
                     )
                 }
@@ -3708,16 +4017,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             currentVersion = newVer,
                             previousVersion = AgyBinaryResolver.getPreviousVersion(getApplication()),
                             isHotUpdated = true,
+                            isKernelMissing = false,
                             latestVersion = newVer,
                             hasUpdate = false,
                             isUpdating = false,
                             progress = 1f,
                             errorMessage = null,
-                            statusMessage = "已安装 v$newVer，正在重启本地引擎..."
+                            statusMessage = AppI18n.tr("已安装 v$newVer，正在重启本地引擎...", "Installed v$newVer. Restarting local engine...")
                         )
                     )
                 }
-                _settingsState.update { it.copy(feedbackMessage = "CLI 内核已更新至 v$newVer") }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("CLI 内核已更新至 v$newVer", "CLI kernel updated to v$newVer")) }
                 loadCliUpdateChangelog(force = true)
                 connectJob?.cancel()
                 connectJob = null
@@ -3729,7 +4039,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cliUpdate = it.cliUpdate.copy(
                             isUpdating = false,
                             progress = 0f,
-                            errorMessage = e.message ?: "更新失败",
+                            errorMessage = e.message ?: AppI18n.tr("更新失败", "Update failed"),
                             statusMessage = ""
                         )
                     )
@@ -3740,13 +4050,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCliToBundled() {
         if (_uiState.value.cliUpdate.isUpdating) return
+        val hasPrev = AgyBinaryResolver.getPreviousVersion(getApplication()) != null
+        val hasBundled = AgyBinaryResolver.hasBundledBinary(getApplication())
+        if (!hasPrev && !hasBundled) {
+            _settingsState.update {
+                it.copy(
+                    feedbackMessage = AppI18n.tr(
+                        "当前为轻量包且无历史内核备份，跳过回退",
+                        "Lightweight build with no previous kernel backup; rollback skipped."
+                    )
+                )
+            }
+            return
+        }
         val spec = AgyBinaryResolver.rollbackToPrevious(getApplication())
         val prevAfter = AgyBinaryResolver.getPreviousVersion(getApplication())
         val hasNewer = cachedManifest?.let { AgyBinaryResolver.compareSemVer(it.version, spec.version) > 0 } ?: false
         val msg = if (spec.isHotUpdated) {
-            "已回退至上一个安装的版本 v${spec.version}"
+            AppI18n.tr("已回退至上一个安装的版本 v${spec.version}", "Rolled back to previous version v${spec.version}")
         } else {
-            "已回退至内置版本 v${spec.version}"
+            AppI18n.tr("已回退至内置版本 v${spec.version}", "Rolled back to bundled version v${spec.version}")
         }
         _uiState.update {
             it.copy(
@@ -3802,7 +4125,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cliUpdate = it.cliUpdate.copy(
                             changelogSections = initialSections,
                             isLoadingChangelog = needTranslate,
-                            changelogError = if (initialSections.isEmpty()) "暂未解析到版本变更记录" else null
+                            changelogError = if (initialSections.isEmpty()) AppI18n.tr("暂未解析到版本变更记录", "No changelog entries found") else null
                         )
                     )
                 }
@@ -3842,7 +4165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         cliUpdate = it.cliUpdate.copy(
                             isLoadingChangelog = false,
-                            changelogError = "读取更新日志失败: ${e.message}"
+                            changelogError = AppI18n.tr("读取更新日志失败: ${e.message}", "Failed to load changelog: ${e.message}")
                         )
                     )
                 }
@@ -3866,6 +4189,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         connectAndReady()
     }
 
+    private fun shutdownForTaskRemoved() {
+        connectJob?.cancel()
+        connectJob = null
+        client.stop(releaseWakeLock = true, immediateKill = true)
+        LiveTaskStateHolder.clear()
+        ++replayGeneration
+        backgroundSessions.clear()
+        sessionTurnTokens.clear()
+        inFlightPrompts.clear()
+        activeAssistantId = null
+        pendingSteeringQueue.clear()
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.DISCONNECTED,
+                isStreaming = false,
+                runningSessionIds = emptySet(),
+                unreadCompletedSessionIds = emptySet(),
+                isSwitchingMode = false,
+                pendingElicitation = null,
+                statusText = AppI18n.tr("已从后台退出", "Exited from background")
+            )
+        }
+    }
+
     fun stopEngine() {
         connectJob?.cancel()
         connectJob = null
@@ -3883,11 +4230,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 connectionState = ConnectionState.DISCONNECTED,
                 isStreaming = false,
+                runningSessionIds = emptySet(),
+                unreadCompletedSessionIds = emptySet(),
                 isSwitchingMode = false,
                 contextUsedTokens = 0L,
                 contextMaxTokens = 0L,
                 pendingElicitation = null,
-                statusText = "引擎已手动停止",
+                statusText = AppI18n.tr("引擎已手动停止", "Engine stopped"),
                 currentSessionId = null
             )
         }

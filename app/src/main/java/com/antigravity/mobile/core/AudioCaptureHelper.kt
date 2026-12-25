@@ -64,7 +64,7 @@ object AudioCaptureHelper {
     @SuppressLint("MissingPermission")
     fun startRecording(context: Context, onAutoStop: ((AttachedAudio) -> Unit)? = null): Result<Unit> {
         if (!hasRecordPermission(context)) {
-            return Result.failure(SecurityException("未授予麦克风权限"))
+            return Result.failure(SecurityException(AppI18n.tr("未授予麦克风权限", "Microphone permission not granted")))
         }
         synchronized(lock) {
             if (recordingActive) return Result.success(Unit)
@@ -74,7 +74,7 @@ object AudioCaptureHelper {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBuf <= 0) {
-                return Result.failure(IllegalStateException("设备不支持 16kHz 单声道录音"))
+                return Result.failure(IllegalStateException(AppI18n.tr("设备不支持 16kHz 单声道录音", "Device does not support 16kHz mono recording")))
             }
             val bufSize = (minBuf * 2).coerceAtLeast(4096)
             val rec = runCatching {
@@ -90,7 +90,7 @@ object AudioCaptureHelper {
             }
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { rec.release() }
-                return Result.failure(IllegalStateException("录音器初始化失败"))
+                return Result.failure(IllegalStateException(AppI18n.tr("录音器初始化失败", "Audio recorder failed to initialize")))
             }
             runCatching { rec.startRecording() }.onFailure { e ->
                 runCatching { rec.release() }
@@ -98,7 +98,7 @@ object AudioCaptureHelper {
             }
             if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 runCatching { rec.release() }
-                return Result.failure(IllegalStateException("无法启动录音（可能被系统拦截或麦克风被占用）"))
+                return Result.failure(IllegalStateException(AppI18n.tr("无法启动录音（可能被系统拦截或麦克风被占用）", "Unable to start recording (blocked by system or mic in use)")))
             }
 
             pcmBuffer = ByteArrayOutputStream()
@@ -182,7 +182,7 @@ object AudioCaptureHelper {
         val elapsed: Long
         synchronized(lock) {
             if (!recordingActive && recorder == null) {
-                return Result.failure(IllegalStateException("当前未在录音"))
+                return Result.failure(IllegalStateException(AppI18n.tr("当前未在录音", "Not currently recording")))
             }
             recordingActive = false
             elapsed = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
@@ -210,7 +210,7 @@ object AudioCaptureHelper {
         val computedDurationMs = if (bytesPerSecond > 0) (pcm.size * 1000L) / bytesPerSecond else elapsed
         val finalDurationMs = maxOf(computedDurationMs, elapsed)
         if (pcm.isEmpty() || finalDurationMs < MIN_DURATION_MS) {
-            return Result.failure(IllegalArgumentException("说话时间太短，已取消"))
+            return Result.failure(IllegalArgumentException(AppI18n.tr("说话时间太短，已取消", "Recording too short, cancelled")))
         }
 
         val wavBytes = wrapPcmAsWav(pcm)
@@ -271,7 +271,7 @@ object AudioCaptureHelper {
         val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
         val m = totalSec / 60L
         val s = totalSec % 60L
-        return if (m > 0L) "%d:%02d".format(m, s) else "${s} 秒"
+        return if (m > 0L) "%d:%02d".format(m, s) else AppI18n.tr("${s} 秒", "${s}s")
     }
 
     private fun wrapPcmAsWav(pcm: ByteArray): ByteArray {

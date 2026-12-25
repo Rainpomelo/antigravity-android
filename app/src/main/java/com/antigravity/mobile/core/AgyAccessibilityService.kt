@@ -274,21 +274,30 @@ class AgyAccessibilityService : AccessibilityService() {
 
     fun clickNode(index: Int): Pair<Boolean, String> {
         val raw = lastTreeNodes.getOrNull(index)
-            ?: return false to "无效控件编号 [$index]，请先执行 phone-ctl tree 获取最新编号"
+            ?: return false to AppI18n.tr(
+                "无效控件编号 [$index]，请先执行 phone-ctl tree 获取最新编号",
+                "Invalid node index [$index]. Run phone-ctl tree first to get fresh indices."
+            )
         runCatching { raw.refresh() }
         val target = findAncestor(raw) { it.isClickable } ?: raw
         val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
         return if (ok) {
             true to "clicked [$index]"
         } else {
-            false to "控件 [$index] 不支持无障碍点击，请改用 phone-ctl tap 点击其坐标"
+            false to AppI18n.tr(
+                "控件 [$index] 不支持无障碍点击，请改用 phone-ctl tap 点击其坐标",
+                "Node [$index] does not support accessibility click; use phone-ctl tap with its coordinates."
+            )
         }
     }
 
     fun scrollNode(index: Int, forward: Boolean): Pair<Boolean, String> {
         val scrollable = if (index >= 0) {
             val raw = lastTreeNodes.getOrNull(index)
-                ?: return false to "无效控件编号 [$index]，请先执行 phone-ctl tree 获取最新编号"
+                ?: return false to AppI18n.tr(
+                    "无效控件编号 [$index]，请先执行 phone-ctl tree 获取最新编号",
+                    "Invalid node index [$index]. Run phone-ctl tree first to get fresh indices."
+                )
             runCatching { raw.refresh() }
             findAncestor(raw, maxDepth = 8) { it.isScrollable }
                 ?: findFirstNodeMatching(raw) { it.isScrollable }
@@ -296,7 +305,7 @@ class AgyAccessibilityService : AccessibilityService() {
             getRootsForDisplay(0, includeOverlay = false).firstNotNullOfOrNull { root ->
                 findFirstNodeMatching(root) { it.isScrollable }
             }
-        } ?: return false to "未找到可滚动容器"
+        } ?: return false to AppI18n.tr("未找到可滚动容器", "No scrollable container found")
 
         val action = if (forward) {
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
@@ -307,13 +316,16 @@ class AgyAccessibilityService : AccessibilityService() {
         return if (ok) {
             true to "scrolled ${if (forward) "down" else "up"}"
         } else {
-            false to "该容器已到底/顶或不支持无障碍滚动"
+            false to AppI18n.tr(
+                "该容器已到底/顶或不支持无障碍滚动",
+                "Container is at its end/start or does not support accessibility scrolling"
+            )
         }
     }
 
     fun inputTextToNode(index: Int, text: String): Pair<Boolean, String> {
         val raw = lastTreeNodes.getOrNull(index)
-            ?: return false to "无效控件编号 [$index]"
+            ?: return false to AppI18n.tr("无效控件编号 [$index]", "Invalid node index [$index]")
         runCatching { raw.refresh() }
         val target = if (raw.isEditable) {
             raw
@@ -327,7 +339,10 @@ class AgyAccessibilityService : AccessibilityService() {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
-        return if (ok) true to "typed [$index]" else false to "控件 [$index] 不支持直接输入"
+        return if (ok) true to "typed [$index]" else false to AppI18n.tr(
+            "控件 [$index] 不支持直接输入",
+            "Node [$index] does not support direct text input"
+        )
     }
 
     fun inputText(displayId: Int, text: String): Boolean {
@@ -415,7 +430,10 @@ class AgyAccessibilityService : AccessibilityService() {
                         }
                     }
                 }
-                false to "当前输入框不支持无障碍回车动作，请用 phone-ctl tap 点击键盘或页面上的搜索/确认按钮"
+                false to AppI18n.tr(
+                    "当前输入框不支持无障碍回车动作，请用 phone-ctl tap 点击键盘或页面上的搜索/确认按钮",
+                    "The focused input does not support accessibility Enter; use phone-ctl tap on the keyboard or submit button."
+                )
             }
             "del" -> {
                 for (target in findEditableTargets(0)) {
@@ -430,7 +448,7 @@ class AgyAccessibilityService : AccessibilityService() {
                         return true to "ok"
                     }
                 }
-                false to "未找到可删除文字的聚焦输入框"
+                false to AppI18n.tr("未找到可删除文字的聚焦输入框", "No focused editable input found for deletion")
             }
             else -> false to "Unsupported key: $key"
         }
@@ -438,7 +456,14 @@ class AgyAccessibilityService : AccessibilityService() {
 
     fun takeScreenshotJpeg(outFile: File, maxW: Int): Result<ScreenshotInfo> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return Result.failure(IllegalStateException("当前系统版本低于 Android 11，不支持无障碍截屏"))
+            return Result.failure(
+                IllegalStateException(
+                    AppI18n.tr(
+                        "当前系统版本低于 Android 11，不支持无障碍截屏",
+                        "Accessibility screenshots require Android 11 or higher"
+                    )
+                )
+            )
         }
         val latch = CountDownLatch(1)
         var result: Result<ScreenshotInfo>? = null
@@ -456,11 +481,11 @@ class AgyAccessibilityService : AccessibilityService() {
                                 hwBuf.close()
                             }
                             if (hwBmp == null) {
-                                error("无法读取无障碍截屏缓冲")
+                                error(AppI18n.tr("无法读取无障碍截屏缓冲", "Failed to read accessibility screenshot buffer"))
                             }
                             val softBmp: Bitmap = try {
                                 hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                    ?: error("截屏位图拷贝失败")
+                                    ?: error(AppI18n.tr("截屏位图拷贝失败", "Failed to copy screenshot bitmap"))
                             } finally {
                                 hwBmp.recycle()
                             }
@@ -495,9 +520,15 @@ class AgyAccessibilityService : AccessibilityService() {
 
                     override fun onFailure(errorCode: Int) {
                         val msg = if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                            "截屏频率过高（Android 限流约 1 次/秒），请稍等 1 秒重试"
+                            AppI18n.tr(
+                                "截屏频率过高（Android 限流约 1 次/秒），请稍等 1 秒重试",
+                                "Screenshot rate limit hit (Android allows ~1/sec). Please retry in 1 second."
+                            )
                         } else {
-                            "无障碍截屏失败 (code=$errorCode)"
+                            AppI18n.tr(
+                                "无障碍截屏失败 (code=$errorCode)",
+                                "Accessibility screenshot failed (code=$errorCode)"
+                            )
                         }
                         result = Result.failure(IllegalStateException(msg))
                         latch.countDown()
@@ -510,9 +541,9 @@ class AgyAccessibilityService : AccessibilityService() {
         }
         val completed = latch.await(5, TimeUnit.SECONDS)
         if (!completed) {
-            return Result.failure(IllegalStateException("无障碍截屏超时"))
+            return Result.failure(IllegalStateException(AppI18n.tr("无障碍截屏超时", "Accessibility screenshot timed out")))
         }
-        return result ?: Result.failure(IllegalStateException("无障碍截屏未返回结果"))
+        return result ?: Result.failure(IllegalStateException(AppI18n.tr("无障碍截屏未返回结果", "Accessibility screenshot returned no result")))
     }
 
     companion object {

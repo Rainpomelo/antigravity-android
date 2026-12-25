@@ -133,6 +133,16 @@ class AcpClient(private val context: Context) {
         clearLogs()
 
         val binSpec = AgyBinaryResolver.resolve(context)
+        if (!binSpec.isAvailable) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    AppI18n.tr(
+                        "当前为轻量升级包，尚未检测到本地 CLI 内核，请在「版本」中下载安装官方内核",
+                        "This is a lite build without a bundled CLI kernel. Download and install the official kernel under Versions."
+                    )
+                )
+            )
+        }
         val certFile = ensureCaCert()
         val extraFlag = buildString {
             if (autoApprove) append(" --dangerously-skip-permissions")
@@ -314,9 +324,10 @@ class AcpClient(private val context: Context) {
         }
     }
 
-    fun stop(releaseWakeLock: Boolean = true) {
+    fun stop(releaseWakeLock: Boolean = true, immediateKill: Boolean = false) {
         processGeneration.incrementAndGet()
         val proc = process
+        val modeAtStop = activeMode
         process = null
         accountTierName = ""
         supportsEmbeddedContext = false
@@ -326,21 +337,38 @@ class AcpClient(private val context: Context) {
         writer = null
         runCatching { proc?.inputStream?.close() }
         runCatching { proc?.errorStream?.close() }
-        runCatching { proc?.destroy() }
-        if (proc != null) {
-            scope.launch {
-                delay(400)
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+        if (immediateKill) {
+            runCatching { proc?.destroyForcibly() }
+        } else {
+            runCatching { proc?.destroy() }
+            if (proc != null) {
+                scope.launch {
+                    delay(400)
+                    runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                }
             }
         }
         failAllPending("ACP stopped")
-        if (releaseWakeLock && activeMode == ExecutionMode.ROOT) {
-            scope.launch {
-                runCatching {
-                    ProcessBuilder(
-                        "/system/bin/su", "-c",
-                        "echo agy_app_root > /sys/power/wake_unlock 2>/dev/null || true"
-                    ).start().waitFor()
+        if (releaseWakeLock && modeAtStop == ExecutionMode.ROOT) {
+            if (immediateKill) {
+                val cleanup = Thread {
+                    runCatching {
+                        ProcessBuilder(
+                            "/system/bin/su", "-c",
+                            "pkill -f 'agy-bin acp' 2>/dev/null || true; pkill -f 'libagy.so acp' 2>/dev/null || true; echo agy_app_root > /sys/power/wake_unlock 2>/dev/null || true"
+                        ).start().waitFor(1200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                }
+                cleanup.start()
+                runCatching { cleanup.join(1200L) }
+            } else {
+                scope.launch {
+                    runCatching {
+                        ProcessBuilder(
+                            "/system/bin/su", "-c",
+                            "echo agy_app_root > /sys/power/wake_unlock 2>/dev/null || true"
+                        ).start().waitFor()
+                    }
                 }
             }
         }
@@ -385,7 +413,7 @@ class AcpClient(private val context: Context) {
                 val req = PermissionRequest(
                     rpcId = rpcId,
                     sessionId = sid,
-                    title = tc.optString("title").ifEmpty { tc.optString("name", "执行工具操作") },
+                    title = tc.optString("title").ifEmpty { tc.optString("name", AppI18n.tr("执行工具操作", "Run tool")) },
                     kind = tc.optString("kind", "other"),
                     rawInput = tc.opt("rawInput")?.toString() ?: "",
                     options = opts
@@ -533,7 +561,7 @@ class AcpClient(private val context: Context) {
 
     private fun parseElicitationRequest(rpcId: Long, params: JSONObject): ElicitationRequest {
         val sid = params.optString("sessionId")
-        val message = params.optString("message").ifBlank { "请选择或填写以下信息" }
+        val message = params.optString("message").ifBlank { AppI18n.tr("请选择或填写以下信息", "Please select or enter the following") }
         val schema = params.optJSONObject("requestedSchema") ?: JSONObject()
         val reqArr = schema.optJSONArray("required")
         val requiredSet = mutableSetOf<String>()
@@ -767,7 +795,7 @@ class AcpClient(private val context: Context) {
                         add(ConfigChoice(m.optString("id"), m.optString("name"), m.optString("description")))
                     }
                 }
-                result.add(ConfigOption("mode", "运行模式", "mode", cur, choices))
+                result.add(ConfigOption("mode", AppI18n.tr("运行模式", "Mode"), "mode", cur, choices))
             }
         }
         return result
@@ -866,7 +894,7 @@ class AcpClient(private val context: Context) {
                 val s = arr.optJSONObject(i) ?: continue
                 val sid = s.optString("sessionId")
                 val title = s.optString("title").takeIf { it.isNotBlank() && it != "null" }
-                    ?: "对话 ${sid.take(8)}"
+                    ?: AppI18n.tr("对话 ${sid.take(8)}", "Chat ${sid.take(8)}")
                 add(
                     SessionSummary(
                         sessionId = sid,
@@ -1050,7 +1078,7 @@ class AcpClient(private val context: Context) {
                     )
                     specs += PromptBlock.JsonBlock(JSONObject().apply {
                         put("type", "text")
-                        put("text", "[视频附件：${f.name}（本地路径：${f.localPath}）]")
+                        put("text", AppI18n.tr("[视频附件：${f.name}（本地路径：${f.localPath}）]", "[Video attachment: ${f.name} (local path: ${f.localPath})]"))
                     }.toString())
                     inlineMediaBytes += fileLen
                     sentInlineVideo = true
@@ -1173,7 +1201,12 @@ class AcpClient(private val context: Context) {
                             onInlineMediaLimitLearned?.invoke(mb, effectiveMaxInlineRawBytes(), errMsg)
                         }
                     }
-                    onInlineMediaNotice?.invoke("内联视频超出直传限制，已自动切换为本地路径由工具分析")
+                    onInlineMediaNotice?.invoke(
+                        AppI18n.tr(
+                            "内联视频超出直传限制，已自动切换为本地路径由工具分析",
+                            "Inline video exceeded the direct-upload limit; switched to local path analysis."
+                        )
+                    )
                     val (fallbackSpecs, _) = buildPromptBlockSpecs(
                         text = text,
                         images = images,
@@ -1286,9 +1319,9 @@ class AcpClient(private val context: Context) {
             val out = p.inputStream.bufferedReader().readText().trim()
             val rc = p.waitFor()
             if (rc != 0 || !out.contains("SYNC_OK")) {
-                error(out.ifBlank { "Root 授权失败或未找到凭据 (exit=$rc)" })
+                error(out.ifBlank { AppI18n.tr("Root 授权失败或未找到凭据 (exit=$rc)", "Root authorization failed or credentials not found (exit=$rc)") })
             }
-            "已从 Root 同步账号凭据到普通模式"
+            AppI18n.tr("已从 Root 同步账号凭据到普通模式", "Synced account credentials from Root to Normal mode")
         }
     }
 
@@ -1330,9 +1363,9 @@ class AcpClient(private val context: Context) {
             val out = p.inputStream.bufferedReader().readText().trim()
             val rc = p.waitFor()
             if (rc != 0 || !out.contains("SYNC_OK")) {
-                error(out.ifBlank { "Root 授权失败或同步出错 (exit=$rc)" })
+                error(out.ifBlank { AppI18n.tr("Root 授权失败或同步出错 (exit=$rc)", "Root authorization failed or sync failed (exit=$rc)") })
             }
-            "已将普通模式账号凭据同步至 Root 环境"
+            AppI18n.tr("已将普通模式账号凭据同步至 Root 环境", "Synced account credentials from Normal mode to Root")
         }
     }
 

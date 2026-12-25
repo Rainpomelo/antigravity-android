@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Antigravity</string>
+    <string name="accessibility_service_description">Assists Antigravity in reading UI nodes and entering text on the main screen or background virtual display.</string>
+</resources>

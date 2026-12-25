@@ -19,6 +19,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.ParticleBackgroundConfig
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -35,45 +36,55 @@ import kotlin.random.Random
 
 data class ParticleColorPreset(
     val id: String,
-    val label: String,
+    val labelZh: String,
+    val labelEn: String,
     val lightColors: Triple<Long, Long, Long>,
     val darkColors: Triple<Long, Long, Long>
-)
+) {
+    val label: String
+        get() = AppI18n.tr(labelZh, labelEn)
+}
 
 val ParticleColorPresets: List<ParticleColorPreset> = listOf(
     ParticleColorPreset(
         id = "official",
-        label = "官方原版",
+        labelZh = "官方原版",
+        labelEn = "Official",
         lightColors = Triple(0xFF2C64EDL, 0xFFF84242L, 0xFFFFCF03L),
         darkColors = Triple(0xFF7189FFL, 0xFF3074F9L, 0xFF1A2548L)
     ),
     ParticleColorPreset(
         id = "gemini",
-        label = "Gemini 四色",
+        labelZh = "Gemini 四色",
+        labelEn = "Gemini",
         lightColors = Triple(0xFF4285F4L, 0xFFEA4335L, 0xFF34A853L),
         darkColors = Triple(0xFF669DF6L, 0xFFF28B82L, 0xFF81C995L)
     ),
     ParticleColorPreset(
         id = "aurora",
-        label = "极光青紫",
+        labelZh = "极光青紫",
+        labelEn = "Aurora",
         lightColors = Triple(0xFF0EA5E9L, 0xFF6366F1L, 0xFF10B981L),
         darkColors = Triple(0xFF38BDF8L, 0xFF818CF8L, 0xFF34D399L)
     ),
     ParticleColorPreset(
         id = "sunset",
-        label = "日落余晖",
+        labelZh = "日落余晖",
+        labelEn = "Sunset",
         lightColors = Triple(0xFFEF4444L, 0xFFF59E0BL, 0xFFEC4899L),
         darkColors = Triple(0xFFFF6B6BL, 0xFFFBBF24L, 0xFFF472B6L)
     ),
     ParticleColorPreset(
         id = "ocean",
-        label = "深海冰蓝",
+        labelZh = "深海冰蓝",
+        labelEn = "Ocean",
         lightColors = Triple(0xFF0284C7L, 0xFF2563EBL, 0xFF06B6D4L),
         darkColors = Triple(0xFF38BDF8L, 0xFF60A5FAL, 0xFF22D3EEL)
     ),
     ParticleColorPreset(
         id = "mono",
-        label = "极简纯色",
+        labelZh = "极简纯色",
+        labelEn = "Monochrome",
         lightColors = Triple(0xFF1F2937L, 0xFF6B7280L, 0xFF9CA3AFL),
         darkColors = Triple(0xFFE5E7EBL, 0xFF9CA3AFL, 0xFF4B5563L)
     )
@@ -92,8 +103,8 @@ fun resolveParticleColors(isDark: Boolean, config: ParticleBackgroundConfig): Tr
 }
 
 fun resolveParticlePresetLabel(config: ParticleBackgroundConfig): String {
-    if (config.presetId == "custom") return "自定义"
-    return ParticleColorPresets.firstOrNull { it.id == config.presetId }?.label ?: "官方原版"
+    if (config.presetId == "custom") return AppI18n.tr("自定义", "Custom")
+    return ParticleColorPresets.firstOrNull { it.id == config.presetId }?.label ?: AppI18n.tr("官方原版", "Official")
 }
 
 class ParticleTouchController {

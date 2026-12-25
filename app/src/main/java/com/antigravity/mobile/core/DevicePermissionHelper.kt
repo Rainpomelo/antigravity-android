@@ -27,9 +27,9 @@ data class DevicePermissionItem(
     val title: String,
     val purpose: String,
     val granted: Boolean?,
-    val grantedLabel: String = "已授权",
-    val deniedLabel: String = "未授权",
-    val unknownLabel: String = "去设置"
+    val grantedLabel: String = AppI18n.tr("已授权", "Granted"),
+    val deniedLabel: String = AppI18n.tr("未授权", "Not granted"),
+    val unknownLabel: String = AppI18n.tr("去设置", "Open Settings")
 )
 
 object DevicePermissionHelper {
@@ -84,8 +84,11 @@ object DevicePermissionHelper {
         }
         items += DevicePermissionItem(
             id = ID_NOTIFICATIONS,
-            title = "通知权限",
-            purpose = "用于显示任务完成提醒、前台引擎运行状态及超级岛通知通道",
+            title = AppI18n.tr("通知权限", "Notifications"),
+            purpose = AppI18n.tr(
+                "用于显示任务完成提醒、前台引擎运行状态及超级岛通知通道",
+                "Shows task completion alerts, engine status, and Super Island live updates"
+            ),
             granted = notifGranted
         )
 
@@ -93,8 +96,11 @@ object DevicePermissionHelper {
             val promotedGranted = runCatching { nm?.canPostPromotedNotifications() }.getOrNull()
             items += DevicePermissionItem(
                 id = ID_PROMOTED_NOTIFICATIONS,
-                title = "超级岛 / 实时焦点通知",
-                purpose = "用于在状态栏与锁屏展示超级岛实时胶囊进度，随时点击呼出浮窗",
+                title = AppI18n.tr("超级岛 / 实时焦点通知", "Super Island / Live Updates"),
+                purpose = AppI18n.tr(
+                    "用于在状态栏与锁屏展示超级岛实时胶囊进度，随时点击呼出浮窗",
+                    "Displays live capsule progress on the status bar and lock screen for quick overlay access"
+                ),
                 granted = promotedGranted
             )
         }
@@ -103,31 +109,40 @@ object DevicePermissionHelper {
             PackageManager.PERMISSION_GRANTED
         items += DevicePermissionItem(
             id = ID_MICROPHONE,
-            title = "麦克风权限",
-            purpose = "用于浮窗语音直发（16kHz 原生音频），不抢占底层应用音频与窗口焦点",
+            title = AppI18n.tr("麦克风权限", "Microphone"),
+            purpose = AppI18n.tr(
+                "用于浮窗语音直发（16kHz 原生音频），不抢占底层应用音频与窗口焦点",
+                "Enables direct voice messages from the overlay (16kHz WAV) without stealing audio or window focus"
+            ),
             granted = micGranted
         )
 
         val accEnabled = isAccessibilityEnabled(context)
         val accModeLabel = when {
-            autoKeepEnabled && rootGranted == true -> "已开启 · ROOT"
-            autoKeepEnabled && hasWriteSecureSettings(context) -> "已开启 · ADB"
-            else -> "已开启 · 手动"
+            autoKeepEnabled && rootGranted == true -> AppI18n.tr("已开启 · ROOT", "On · ROOT")
+            autoKeepEnabled && hasWriteSecureSettings(context) -> AppI18n.tr("已开启 · ADB", "On · ADB")
+            else -> AppI18n.tr("已开启 · 手动", "On · Manual")
         }
         items += DevicePermissionItem(
             id = ID_ACCESSIBILITY,
-            title = "无障碍权限检测",
-            purpose = "用于普通模式截屏、点击、滑动、中文输入，以及穿透浮窗和通知读取并直接点击底层控件",
+            title = AppI18n.tr("无障碍权限检测", "Accessibility Service"),
+            purpose = AppI18n.tr(
+                "用于普通模式截屏、点击、滑动、中文输入，以及穿透浮窗和通知读取并直接点击底层控件",
+                "Used for screenshots, taps, swipes, text input, and passthrough overlay interaction in Normal mode"
+            ),
             granted = accEnabled,
             grantedLabel = accModeLabel,
-            deniedLabel = "未开启"
+            deniedLabel = AppI18n.tr("未开启", "Off")
         )
 
         val batteryIgnored = runCatching { pm?.isIgnoringBatteryOptimizations(pkg) == true }.getOrDefault(false)
         items += DevicePermissionItem(
             id = ID_BATTERY,
-            title = "忽略电池优化（后台保活）",
-            purpose = "用于防止息屏或切后台时系统杀掉本地引擎进程，保障长任务不断连",
+            title = AppI18n.tr("忽略电池优化（后台保活）", "Battery Optimization Exemption"),
+            purpose = AppI18n.tr(
+                "用于防止息屏或切后台时系统杀掉本地引擎进程，保障长任务不断连",
+                "Prevents the system from killing the local engine during long tasks in the background"
+            ),
             granted = batteryIgnored
         )
 
@@ -139,24 +154,33 @@ object DevicePermissionHelper {
         }
         items += DevicePermissionItem(
             id = ID_STORAGE,
-            title = "所有文件访问权限",
-            purpose = "用于普通模式下直接读写手机存储 (/sdcard) 中的工作区项目与各类文件",
+            title = AppI18n.tr("所有文件访问权限", "All Files Access"),
+            purpose = AppI18n.tr(
+                "用于普通模式下直接读写手机存储 (/sdcard) 中的工作区项目与各类文件",
+                "Allows reading and writing workspace projects and files under /sdcard in Normal mode"
+            ),
             granted = storageGranted
         )
 
         val installAllowed = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
         items += DevicePermissionItem(
             id = ID_INSTALL_PACKAGES,
-            title = "允许安装未知应用",
-            purpose = "用于应用内下载新版 APK 后直接拉起系统安装器完成升级",
+            title = AppI18n.tr("允许安装未知应用", "Install Unknown Apps"),
+            purpose = AppI18n.tr(
+                "用于应用内下载新版 APK 后直接拉起系统安装器完成升级",
+                "Allows launching the system installer directly after downloading an in-app APK update"
+            ),
             granted = installAllowed
         )
 
         if (hasMiuiPermEditor(context) || canResolveAction(context, ACTION_MIUI_AUTO_START)) {
             items += DevicePermissionItem(
                 id = ID_MIUI_AUTOSTART,
-                title = "自启动（HyperOS / MIUI）",
-                purpose = "允许系统在后台自动拉起本地引擎与无障碍服务，降低被杀后掉线概率",
+                title = AppI18n.tr("自启动（HyperOS / MIUI）", "Autostart (HyperOS / MIUI)"),
+                purpose = AppI18n.tr(
+                    "允许系统在后台自动拉起本地引擎与无障碍服务，降低被杀后掉线概率",
+                    "Allows restarting the local engine and accessibility service automatically in the background"
+                ),
                 granted = checkMiuiOpAllowed(context, OP_MIUI_AUTO_START)
             )
         }
@@ -164,8 +188,11 @@ object DevicePermissionHelper {
         if (hasMiuiPermEditor(context)) {
             items += DevicePermissionItem(
                 id = ID_MIUI_BG_POPUP,
-                title = "后台弹出界面（HyperOS / MIUI）",
-                purpose = "用于任务在后台执行时跨应用拉起目标软件、链接或快捷浮窗",
+                title = AppI18n.tr("后台弹出界面（HyperOS / MIUI）", "Background Pop-ups (HyperOS / MIUI)"),
+                purpose = AppI18n.tr(
+                    "用于任务在后台执行时跨应用拉起目标软件、链接或快捷浮窗",
+                    "Allows opening target apps, links, or the quick overlay from background tasks"
+                ),
                 granted = checkMiuiOpAllowed(context, OP_MIUI_BACKGROUND_START_ACTIVITY)
             )
         }
@@ -175,10 +202,13 @@ object DevicePermissionHelper {
 
     fun buildRootItem(rootGranted: Boolean?): DevicePermissionItem = DevicePermissionItem(
         id = ID_ROOT,
-        title = "ROOT 超级用户权限",
-        purpose = "用于 ROOT 模式系统级终端、后台虚拟屏 (--vd)、单图层透视截图 (shot --app) 及系统开关控制",
+        title = AppI18n.tr("ROOT 超级用户权限", "ROOT Superuser"),
+        purpose = AppI18n.tr(
+            "用于 ROOT 模式系统级终端、后台虚拟屏 (--vd)、单图层透视截图 (shot --app) 及系统开关控制",
+            "Used for Root shell access, background virtual displays (--vd), app-layer screenshots (shot --app), and system toggles"
+        ),
         granted = rootGranted,
-        unknownLabel = "检测中"
+        unknownLabel = AppI18n.tr("检测中", "Checking")
     )
 
     suspend fun checkRootGranted(): Boolean = withContext(Dispatchers.IO) {
@@ -375,7 +405,10 @@ object DevicePermissionHelper {
                 }
                 Toast.makeText(
                     context,
-                    "请在 SukiSU / KernelSU / Magisk 管理器中授予本应用 ROOT 权限",
+                    AppI18n.tr(
+                        "请在 SukiSU / KernelSU / Magisk 管理器中授予本应用 ROOT 权限",
+                        "Please grant ROOT permission in SukiSU / KernelSU / Magisk manager"
+                    ),
                     Toast.LENGTH_LONG
                 ).show()
             }

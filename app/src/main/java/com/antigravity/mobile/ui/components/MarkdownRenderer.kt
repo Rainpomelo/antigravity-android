@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -37,6 +38,9 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.antigravity.mobile.core.AppI18n
+import com.antigravity.mobile.core.isAppEn
+import com.antigravity.mobile.core.trUi
 import com.antigravity.mobile.ui.theme.AgyColors
 import com.antigravity.mobile.ui.theme.agyColors
 import kotlinx.coroutines.delay
@@ -90,6 +94,7 @@ private sealed class MdBlock {
     data object Divider : MdBlock()
     data object BlankLine : MdBlock()
     data class CodeBlock(val lang: String, val code: String) : MdBlock()
+    data class InlineImage(val alt: String, val target: String) : MdBlock()
     data class Quote(val lines: List<String>) : MdBlock()
     data class BulletItem(val depth: Int, val text: String) : MdBlock()
     data class NumberedItem(val depth: Int, val marker: String, val text: String) : MdBlock()
@@ -101,6 +106,10 @@ private val ORDERED_ITEM_REGEX = Regex("^(\\d{1,3}[.)])\\s+(.*)$")
 private val BULLET_ITEM_REGEX = Regex("^[-*+]\\s+(.*)$")
 private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.*)$")
 private val TABLE_SEP_CELL_REGEX = Regex("^:?-{2,}:?$")
+private val STANDALONE_MD_IMAGE_REGEX = Regex("^!\\[([^]]*)]\\(([^)]+)\\)$")
+private val STANDALONE_LOCAL_IMAGE_REGEX = Regex("^file://[^\\s]+\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#][^\\s]*)?$", RegexOption.IGNORE_CASE)
+private val INLINE_MD_IMAGE_EXTRACT_REGEX = Regex("!\\[([^]]*)]\\(([^)]+)\\)")
+private val INLINE_FILE_IMAGE_EXTRACT_REGEX = Regex("file://[^\\s)>\"']+\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#][^\\s)>\"']*)?", RegexOption.IGNORE_CASE)
 
 private fun countLeadingIndentColumns(line: String): Int {
     var cols = 0
@@ -144,8 +153,35 @@ private fun isTableSeparatorRow(line: String): Boolean {
     return cells.isNotEmpty() && cells.all { TABLE_SEP_CELL_REGEX.matches(it) }
 }
 
-private fun parseMarkdownBlocks(text: String): List<MdBlock> {
+private fun normalizeImageKey(raw: String): String {
+    val clean = raw.trim().removeSurrounding("<", ">").substringBefore('#').substringBefore('?')
+    return if (clean.startsWith("http://", true) || clean.startsWith("https://", true) || clean.startsWith("data:", true)) {
+        clean
+    } else {
+        parseFileLinkTarget(clean).first.trim().trimEnd('/')
+    }
+}
+
+private val REDUNDANT_IMAGE_LINK_LINE_REGEX = Regex(
+    """^(?:\*\*)?(?:(?:图片|图像|立绘|配图|生成)?(?:文件|路径|链接|地址)?(?:\*\*)?\s*[:：]\s*)?(?:`?\[[^]]*]\((?:file://)?([^)]+)\)`?|(file://[^\s]+)|(/[A-Za-z0-9._/\-\u4E00-\u9FFF]+?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg)))\s*[。.;；]?\s*$""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun isRedundantHiddenImageLine(trimmedLine: String, hiddenKeys: Set<String>): Boolean {
+    if (hiddenKeys.isEmpty()) return false
+    val m = REDUNDANT_IMAGE_LINK_LINE_REGEX.matchEntire(trimmedLine) ?: return false
+    val candidate = m.groupValues[1].ifBlank { m.groupValues[2].ifBlank { m.groupValues[3] } }.trim()
+    if (candidate.isBlank()) return false
+    return normalizeImageKey(candidate) in hiddenKeys
+}
+
+private fun parseMarkdownBlocks(
+    text: String,
+    hiddenImagePaths: Set<String> = emptySet()
+): List<MdBlock> {
     val result = mutableListOf<MdBlock>()
+    val hiddenKeys = hiddenImagePaths.mapTo(mutableSetOf()) { normalizeImageKey(it) }
+    val renderedImageKeys = hiddenKeys.toMutableSet()
     val lines = text.lines()
     var i = 0
 
@@ -165,6 +201,56 @@ private fun parseMarkdownBlocks(text: String): List<MdBlock> {
             }
             if (i < lines.size) i++
             result.add(MdBlock.CodeBlock(lang, codeBuf.toString()))
+            continue
+        }
+
+        // Inline standalone <svg>...</svg> block in model text
+        if (trimmed.startsWith("<svg", ignoreCase = true)) {
+            val svgBuf = StringBuilder(line)
+            if (!line.contains("</svg>", ignoreCase = true)) {
+                i++
+                while (i < lines.size) {
+                    svgBuf.append('\n').append(lines[i])
+                    if (lines[i].contains("</svg>", ignoreCase = true)) {
+                        i++
+                        break
+                    }
+                    i++
+                }
+            } else {
+                i++
+            }
+            result.add(MdBlock.CodeBlock("svg", svgBuf.toString()))
+            continue
+        }
+
+        val standaloneImgMatch = STANDALONE_MD_IMAGE_REGEX.matchEntire(trimmed)
+        if (standaloneImgMatch != null) {
+            val target = standaloneImgMatch.groupValues[2].trim()
+            val key = normalizeImageKey(target)
+            if (renderedImageKeys.add(key)) {
+                result.add(
+                    MdBlock.InlineImage(
+                        alt = standaloneImgMatch.groupValues[1].trim(),
+                        target = target
+                    )
+                )
+            }
+            i++
+            continue
+        }
+
+        if (STANDALONE_LOCAL_IMAGE_REGEX.matches(trimmed)) {
+            val key = normalizeImageKey(trimmed)
+            if (renderedImageKeys.add(key)) {
+                result.add(
+                    MdBlock.InlineImage(
+                        alt = parseFileLinkTarget(trimmed).first.substringAfterLast('/'),
+                        target = trimmed
+                    )
+                )
+            }
+            i++
             continue
         }
 
@@ -231,7 +317,12 @@ private fun parseMarkdownBlocks(text: String): List<MdBlock> {
 
         val bulletMatch = BULLET_ITEM_REGEX.matchEntire(trimmed)
         if (bulletMatch != null) {
-            result.add(MdBlock.BulletItem(depth = depth, text = bulletMatch.groupValues[1]))
+            val bText = bulletMatch.groupValues[1]
+            if (isRedundantHiddenImageLine(bText.trim(), hiddenKeys)) {
+                i++
+                continue
+            }
+            result.add(MdBlock.BulletItem(depth = depth, text = bText))
             i++
             continue
         }
@@ -249,7 +340,36 @@ private fun parseMarkdownBlocks(text: String): List<MdBlock> {
             continue
         }
 
+        if (isRedundantHiddenImageLine(trimmed, hiddenKeys)) {
+            i++
+            continue
+        }
         result.add(MdBlock.TextLine(trimmed))
+        val embeddedMdImgs = INLINE_MD_IMAGE_EXTRACT_REGEX.findAll(trimmed).toList()
+        if (embeddedMdImgs.isNotEmpty()) {
+            embeddedMdImgs.forEach { m ->
+                val target = m.groupValues[2].trim()
+                if (renderedImageKeys.add(normalizeImageKey(target))) {
+                    result.add(
+                        MdBlock.InlineImage(
+                            alt = m.groupValues[1].trim(),
+                            target = target
+                        )
+                    )
+                }
+            }
+        }
+        INLINE_FILE_IMAGE_EXTRACT_REGEX.findAll(trimmed).forEach { m ->
+            val rawUrl = m.value.trimEnd('.', ',', ';', ')', ']')
+            if (renderedImageKeys.add(normalizeImageKey(rawUrl))) {
+                result.add(
+                    MdBlock.InlineImage(
+                        alt = parseFileLinkTarget(rawUrl).first.substringAfterLast('/'),
+                        target = rawUrl
+                    )
+                )
+            }
+        }
         i++
     }
 
@@ -351,6 +471,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
     context: Context,
     baseFontSizeSp: Float,
     previewController: MediaPreviewController?,
+    isEn: Boolean = AppI18n.isEnglish,
     insideLink: Boolean = false
 ) {
     val inlineCodeSize = (baseFontSizeSp - 2.0f).coerceAtLeast(11.5f).sp
@@ -431,7 +552,10 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                                         copyTextToClipboard(context, "$decodedPath$lineSuffix")
                                         Toast.makeText(
                                             context,
-                                            "已复制路径：$baseName$lineSuffix",
+                                            AppI18n.tr(
+                                                "已复制路径：$baseName$lineSuffix",
+                                                "Path copied: $baseName$lineSuffix"
+                                            ),
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -447,7 +571,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                     } else if (isWebLink) {
                         val (_, isWebVid) = classifyMediaPath(urlRaw)
                         if (previewController != null && isWebVid) {
-                            val webName = labelRaw.ifBlank { urlRaw.substringAfterLast('/').substringBefore('?') }.ifBlank { "视频" }
+                            val webName = labelRaw.ifBlank { urlRaw.substringAfterLast('/').substringBefore('?') }.ifBlank { if (isEn) "Video" else "视频" }
                             val linkStyles = TextLinkStyles(
                                 style = SpanStyle(
                                     color = c.accent,
@@ -495,14 +619,15 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                                 )
                             )
                             withLink(LinkAnnotation.Url(url = urlRaw, styles = linkStyles)) {
-                                appendInlineFormatted(
-                                    raw = labelRaw.ifBlank { urlRaw },
-                                    c = c,
-                                    context = context,
-                                    baseFontSizeSp = baseFontSizeSp,
-                                    previewController = previewController,
-                                    insideLink = true
-                                )
+                                    appendInlineFormatted(
+                                        raw = labelRaw.ifBlank { urlRaw },
+                                        c = c,
+                                        context = context,
+                                        baseFontSizeSp = baseFontSizeSp,
+                                        previewController = previewController,
+                                        isEn = isEn,
+                                        insideLink = true
+                                    )
                             }
                         }
                         i = closeParen + 1
@@ -540,7 +665,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf("***", i + 3)
             if (end > i + 3) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic, color = strongColor)) {
-                    appendInlineFormatted(raw.substring(i + 3, end), c, context, baseFontSizeSp, previewController, insideLink)
+                    appendInlineFormatted(raw.substring(i + 3, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
                 }
                 i = end + 3
                 continue
@@ -552,7 +677,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf("**", i + 2)
             if (end > i + 2) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = strongColor)) {
-                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, insideLink)
+                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
                 }
                 i = end + 2
                 continue
@@ -564,7 +689,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf("~~", i + 2)
             if (end > i + 2) {
                 withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = c.textMuted)) {
-                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, insideLink)
+                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
                 }
                 i = end + 2
                 continue
@@ -576,7 +701,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf('*', i + 1)
             if (end > i + 1 && !raw[end - 1].isWhitespace()) {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, insideLink)
+                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
                 }
                 i = end + 1
                 continue
@@ -588,7 +713,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf('_', i + 1)
             if (end > i + 1 && !raw[end - 1].isWhitespace() && !isWordChar(raw.getOrNull(end + 1))) {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, insideLink)
+                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
                 }
                 i = end + 1
                 continue
@@ -605,14 +730,16 @@ private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedStr
     val c = agyColors()
     val context = LocalContext.current
     val previewController = LocalMediaPreviewState.current
-    return remember(raw, c, baseFontSizeSp, previewController) {
+    val isEn = isAppEn()
+    return remember(raw, c, baseFontSizeSp, previewController, isEn) {
         buildAnnotatedString {
             appendInlineFormatted(
                 raw = raw,
                 c = c,
                 context = context,
                 baseFontSizeSp = baseFontSizeSp,
-                previewController = previewController
+                previewController = previewController,
+                isEn = isEn
             )
         }
     }
@@ -621,10 +748,11 @@ private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedStr
 @Composable
 fun MarkdownText(
     text: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hiddenImagePaths: Set<String> = emptySet()
 ) {
     val c = agyColors()
-    val blocks = remember(text) { parseMarkdownBlocks(text) }
+    val blocks = remember(text, hiddenImagePaths) { parseMarkdownBlocks(text, hiddenImagePaths) }
     val bodySizeSp = 16f
     val bodyColor = if (c.isDark) Color(0xFFD2D5DA) else Color(0xFF282A2E)
     val strongColor = if (c.isDark) Color(0xFFF3F4F6) else Color(0xFF111318)
@@ -661,8 +789,8 @@ fun MarkdownText(
                 isCurrHeader -> if (isPrevHeader && !hadBlankLine) 9.dp else 18.dp
                 block is MdBlock.Divider -> 10.dp
                 prevNonBlank is MdBlock.Divider -> 10.dp
-                block is MdBlock.CodeBlock || block is MdBlock.Table || block is MdBlock.Quote -> 12.dp
-                prevNonBlank is MdBlock.CodeBlock || prevNonBlank is MdBlock.Table || prevNonBlank is MdBlock.Quote -> 12.dp
+                block is MdBlock.CodeBlock || block is MdBlock.Table || block is MdBlock.Quote || block is MdBlock.InlineImage -> 12.dp
+                prevNonBlank is MdBlock.CodeBlock || prevNonBlank is MdBlock.Table || prevNonBlank is MdBlock.Quote || prevNonBlank is MdBlock.InlineImage -> 12.dp
                 prevNonBlank is MdBlock.Heading || isPrevHeader -> 6.dp
                 hadBlankLine -> 13.dp
                 block is MdBlock.NumberedItem && prevNonBlank is MdBlock.BulletItem -> 12.dp
@@ -681,6 +809,7 @@ fun MarkdownText(
                     modifier = Modifier.padding(vertical = 4.dp)
                 )
                 is MdBlock.CodeBlock -> CodeBlockView(lang = block.lang, code = block.code)
+                is MdBlock.InlineImage -> InlineMarkdownImageCard(alt = block.alt, target = block.target)
                 is MdBlock.Table -> MarkdownTableView(headers = block.headers, rows = block.rows)
                 is MdBlock.Heading -> {
                     val (sizeSp, lineSp, weight, letterSp) = when (block.level) {
@@ -868,6 +997,9 @@ private fun CodeBlockView(lang: String, code: String) {
     val c = agyColors()
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
+    var showPreviewDialog by remember { mutableStateOf(false) }
+    val canPreview = remember(lang, code) { isPreviewableCodeBlock(lang, code) }
+    val isInlineSvg = remember(lang, code) { isSvgCodeBlock(lang, code) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -899,29 +1031,66 @@ private fun CodeBlockView(lang: String, code: String) {
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (copied) c.greenBg else c.surfaceSubtle)
-                    .clickable {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("code", code))
-                        copied = true
-                    }
-                    .padding(horizontal = 9.dp, vertical = 3.5.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    contentDescription = "复制",
-                    tint = if (copied) c.green else c.textSecondary,
-                    modifier = Modifier.size(12.5.dp)
-                )
-                Text(
-                    text = if (copied) "已复制" else "复制",
-                    fontSize = 11.sp,
-                    color = if (copied) c.green else c.textSecondary
-                )
+                if (canPreview) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.accentContainer.copy(alpha = 0.78f))
+                            .clickable { showPreviewDialog = true }
+                            .padding(horizontal = 9.dp, vertical = 3.5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = trUi("预览", "Preview"),
+                            tint = c.onAccentContainer,
+                            modifier = Modifier.size(12.5.dp)
+                        )
+                        Text(
+                            text = trUi("预览", "Preview"),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.onAccentContainer
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (copied) c.greenBg else c.surfaceSubtle)
+                        .clickable {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("code", code))
+                            copied = true
+                        }
+                        .padding(horizontal = 9.dp, vertical = 3.5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = trUi("复制", "Copy"),
+                        tint = if (copied) c.green else c.textSecondary,
+                        modifier = Modifier.size(12.5.dp)
+                    )
+                    Text(
+                        text = if (copied) trUi("已复制", "Copied") else trUi("复制", "Copy"),
+                        fontSize = 11.sp,
+                        color = if (copied) c.green else c.textSecondary
+                    )
+                }
             }
+        }
+        if (isInlineSvg) {
+            InlineSvgPreviewCard(
+                svgCode = code,
+                title = trUi("放大查看", "Expand"),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                onOpenFull = { showPreviewDialog = true }
+            )
         }
         Text(
             text = code,
@@ -933,6 +1102,14 @@ private fun CodeBlockView(lang: String, code: String) {
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .padding(13.dp)
+        )
+    }
+
+    if (showPreviewDialog) {
+        SandboxedCodePreviewDialog(
+            lang = lang,
+            code = code,
+            onDismiss = { showPreviewDialog = false }
         )
     }
 }

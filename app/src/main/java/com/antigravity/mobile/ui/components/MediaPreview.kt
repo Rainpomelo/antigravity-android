@@ -64,6 +64,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.antigravity.mobile.core.AppI18n
+import com.antigravity.mobile.core.trUi
 import com.antigravity.mobile.ui.theme.AgyMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -78,7 +80,7 @@ sealed class MediaPreviewItem {
 
     data class ImageBytes(
         val bytes: ByteArray,
-        override val title: String = "图片",
+        override val title: String = "",
         override val mimeType: String = "image/jpeg"
     ) : MediaPreviewItem()
 
@@ -102,7 +104,7 @@ class MediaPreviewController(
         withContext(Dispatchers.IO) {
             val f = File(path.removePrefix("file://").trim())
             if (f.isFile && f.canRead()) Result.success(f)
-            else Result.failure(IllegalStateException("无法读取文件：$path"))
+            else Result.failure(IllegalStateException(AppI18n.tr("无法读取文件：$path", "Unable to read file: $path")))
         }
     }
 )
@@ -205,7 +207,7 @@ private suspend fun saveMediaItemToGallery(
             )
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val outUri = resolver.insert(collection, values) ?: error("创建相册记录失败")
+        val outUri = resolver.insert(collection, values) ?: error(AppI18n.tr("创建相册记录失败", "Failed to create gallery entry"))
         try {
             resolver.openOutputStream(outUri)?.use { out ->
                 when (item) {
@@ -216,13 +218,13 @@ private suspend fun saveMediaItemToGallery(
                     }
                     is MediaPreviewItem.VideoSource -> {
                         if (item.pathOrUri.startsWith("http://", true) || item.pathOrUri.startsWith("https://", true)) {
-                            error("暂不支持直接保存网络视频链接")
+                            error(AppI18n.tr("暂不支持直接保存网络视频链接", "Saving remote video URLs directly is not supported"))
                         }
                         val f = resolveFile(item.pathOrUri, true).getOrThrow()
                         f.inputStream().use { it.copyTo(out) }
                     }
                 }
-            } ?: error("写入相册失败")
+            } ?: error(AppI18n.tr("写入相册失败", "Failed to write to gallery"))
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(outUri, values, null, null)
@@ -337,7 +339,7 @@ fun MediaPreviewDialog(
                             val res = resolveFile(item.path, false)
                             val f = res.getOrThrow()
                             withContext(Dispatchers.IO) { decodeSampledBitmapFile(f) }
-                                ?: error("无法解码图片")
+                                ?: error(AppI18n.tr("无法解码图片", "Unable to decode image"))
                         },
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onZoomChanged = { z -> if (isActive) isCurrentPageZoomed = z },
@@ -375,7 +377,7 @@ fun MediaPreviewDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         val titleText = currentItem.title.ifBlank {
-                            if (currentItem is MediaPreviewItem.VideoSource) "视频预览" else "图片预览"
+                            if (currentItem is MediaPreviewItem.VideoSource) trUi("视频预览", "Video preview") else trUi("图片预览", "Image preview")
                         }
                         Text(
                             text = titleText,
@@ -400,39 +402,47 @@ fun MediaPreviewDialog(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (canSave) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(999.dp))
                                     .background(Color.White.copy(alpha = 0.16f))
-                                    .appleSpringPress(pressedScale = 0.88f, enabled = !isSaving) {
+                                    .appleSpringPress(pressedScale = 0.90f, enabled = !isSaving) {
                                         isSaving = true
                                         scope.launch {
                                             val res = saveMediaItemToGallery(context, currentItem, resolveFile)
                                             isSaving = false
                                             res.onSuccess { name ->
-                                                Toast.makeText(context, "已保存到相册：$name", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, AppI18n.tr("已保存到相册：$name", "Saved to Photos: $name"), Toast.LENGTH_SHORT).show()
                                             }.onFailure { err ->
-                                                Toast.makeText(context, "保存失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, AppI18n.tr("保存失败：${err.message}", "Save failed: ${err.message}"), Toast.LENGTH_SHORT).show()
                                             }
                                         }
-                                    },
-                                contentAlignment = Alignment.Center
+                                    }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 if (isSaving) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
+                                        modifier = Modifier.size(14.dp),
                                         strokeWidth = 1.8.dp,
                                         color = Color.White
                                     )
                                 } else {
                                     Icon(
-                                        imageVector = Icons.Rounded.Download,
-                                        contentDescription = "保存到相册",
+                                        imageVector = Icons.Rounded.AddPhotoAlternate,
+                                        contentDescription = trUi("存相册", "Save"),
                                         tint = Color.White,
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
+                                Text(
+                                    text = if (isSaving) trUi("保存中", "Saving") else trUi("存相册", "Save"),
+                                    color = Color.White,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                             }
                         }
 
@@ -446,7 +456,7 @@ fun MediaPreviewDialog(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "关闭预览",
+                                contentDescription = trUi("关闭预览", "Close preview"),
                                 tint = Color.White,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -478,9 +488,9 @@ private fun ZoomableImagePage(
         errorMsg = null
         val res = runCatching { loadBitmap() }
         res.onSuccess { bmp ->
-            if (bmp != null) imageBitmap = bmp.asImageBitmap() else errorMsg = "无法解码图片"
+            if (bmp != null) imageBitmap = bmp.asImageBitmap() else errorMsg = AppI18n.tr("无法解码图片", "Unable to decode image")
         }.onFailure { e ->
-            errorMsg = e.message ?: "加载图片失败"
+            errorMsg = e.message ?: AppI18n.tr("加载图片失败", "Failed to load image")
         }
         isLoading = false
     }
@@ -577,11 +587,11 @@ private fun ZoomableImagePage(
                             .background(Color.White.copy(alpha = 0.16f))
                             .clickable {
                                 copyTextToClipboard(context, errorFallbackPath)
-                                Toast.makeText(context, "已复制路径", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, AppI18n.tr("已复制路径", "Path copied"), Toast.LENGTH_SHORT).show()
                             }
                             .padding(horizontal = 14.dp, vertical = 7.dp)
                     ) {
-                        Text("复制路径", color = Color.White, fontSize = 12.5.sp)
+                        Text(trUi("复制路径", "Copy path"), color = Color.White, fontSize = 12.5.sp)
                     }
                 }
             }
@@ -618,7 +628,7 @@ private fun ZoomableImagePage(
                     .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
                 Text(
-                    text = String.format(Locale.US, "%.1f×  点击还原", scale.value),
+                    text = String.format(Locale.US, trUi("%.1f×  点击还原", "%.1f×  Tap to reset"), scale.value),
                     color = Color.White,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace
@@ -663,7 +673,7 @@ private fun VideoPlayerPage(
             res.onSuccess { f ->
                 playableUri = Uri.fromFile(f)
             }.onFailure { e ->
-                errorMsg = e.message ?: "无法读取视频文件"
+                errorMsg = e.message ?: AppI18n.tr("无法读取视频文件", "Unable to read video file")
             }
         }
         isStaging = false
@@ -743,11 +753,11 @@ private fun VideoPlayerPage(
                         .background(Color.White.copy(alpha = 0.16f))
                         .clickable {
                             copyTextToClipboard(context, item.pathOrUri)
-                            Toast.makeText(context, "已复制视频路径", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, AppI18n.tr("已复制视频路径", "Video path copied"), Toast.LENGTH_SHORT).show()
                         }
                         .padding(horizontal = 14.dp, vertical = 7.dp)
                 ) {
-                    Text("复制路径", color = Color.White, fontSize = 12.5.sp)
+                    Text(trUi("复制路径", "Copy path"), color = Color.White, fontSize = 12.5.sp)
                 }
             }
             playableUri != null -> {
@@ -777,7 +787,10 @@ private fun VideoPlayerPage(
                                     positionMs = durationMs
                                 }
                                 setOnErrorListener { _, what, extra ->
-                                    errorMsg = "无法播放视频（code=$what/$extra）"
+                                    errorMsg = AppI18n.tr(
+                                        "无法播放视频（code=$what/$extra）",
+                                        "Unable to play video (code=$what/$extra)"
+                                    )
                                     isPlaying = false
                                     true
                                 }
@@ -823,7 +836,7 @@ private fun VideoPlayerPage(
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            contentDescription = if (isPlaying) trUi("暂停", "Pause") else trUi("播放", "Play"),
                             tint = Color.White,
                             modifier = Modifier.size(34.dp)
                         )
@@ -869,7 +882,7 @@ private fun VideoPlayerPage(
                         ) {
                             Icon(
                                 imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (isPlaying) "暂停" else "播放",
+                                contentDescription = if (isPlaying) trUi("暂停", "Pause") else trUi("播放", "Play"),
                                 tint = Color.White,
                                 modifier = Modifier.size(22.dp)
                             )
@@ -913,7 +926,7 @@ private fun VideoPlayerPage(
                         ) {
                             Icon(
                                 imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = if (isMuted) "取消静音" else "静音",
+                                contentDescription = if (isMuted) trUi("取消静音", "Unmute") else trUi("静音", "Mute"),
                                 tint = Color.White,
                                 modifier = Modifier.size(20.dp)
                             )

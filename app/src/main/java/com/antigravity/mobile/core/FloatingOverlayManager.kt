@@ -146,6 +146,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
 
     fun show() {
         mainHandler.post {
+            AppI18n.apply(prefs.appLanguage)
             if (isShowing && !isDismissing) {
                 visibleState.value = true
                 return@post
@@ -495,7 +496,9 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     }
 
     private fun openMainForMicPermission() {
-        LiveTaskStateHolder.setOverlayFeedback("请先授予麦克风权限后再使用语音")
+        LiveTaskStateHolder.setOverlayFeedback(
+            AppI18n.tr("请先授予麦克风权限后再使用语音", "Grant microphone permission first to use voice")
+        )
         hideAnimated {
             val intent = Intent(service, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -590,6 +593,7 @@ private fun FloatingOverlayCardRoot(
     onPickMedia: (String) -> Unit
 ) {
     val snap by LiveTaskStateHolder.state.collectAsStateWithLifecycle()
+    val appLang by AppI18n.languageFlow.collectAsStateWithLifecycle()
     val isRecording by AudioCaptureHelper.isRecording.collectAsStateWithLifecycle()
     val elapsedMs by AudioCaptureHelper.elapsedMs.collectAsStateWithLifecycle()
     val amplitude by AudioCaptureHelper.amplitude.collectAsStateWithLifecycle()
@@ -694,7 +698,7 @@ private fun FloatingOverlayCardRoot(
         showAttachMenu = false
         followBottom = true
         onSendText(clean)
-        voiceStatusTip = if (snap.isRunning) "已插入引导" else "已发送"
+        voiceStatusTip = if (snap.isRunning) AppI18n.tr("已插入引导", "Guidance sent") else AppI18n.tr("已发送", "Sent")
         onKeyboardFocusChange(false)
     }
 
@@ -740,14 +744,14 @@ private fun FloatingOverlayCardRoot(
             return
         }
         val res = AudioCaptureHelper.startRecording(serviceContext) { autoAudio ->
-            voiceStatusTip = "已达 60 秒上限，正在发送…"
+            voiceStatusTip = AppI18n.tr("已达 60 秒上限，正在发送…", "Reached 60s limit, sending…")
             onSendAudio(autoAudio)
         }
         res.onSuccess {
             dragCancelVoice = false
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         }.onFailure { e ->
-            voiceStatusTip = e.message ?: "录音启动失败"
+            voiceStatusTip = e.message ?: AppI18n.tr("录音启动失败", "Failed to start recording")
         }
     }
 
@@ -755,23 +759,27 @@ private fun FloatingOverlayCardRoot(
         val res = AudioCaptureHelper.stopAndBuildWav(serviceContext)
         res.onSuccess { audio ->
             voiceStatusTip = if (snap.isRunning) {
-                "已发送语音 ${AudioCaptureHelper.formatDuration(audio.durationMs)}"
+                AppI18n.tr(
+                    "已发送语音 ${AudioCaptureHelper.formatDuration(audio.durationMs)}",
+                    "Sent voice ${AudioCaptureHelper.formatDuration(audio.durationMs)}"
+                )
             } else {
-                "语音已发送"
+                AppI18n.tr("语音已发送", "Voice sent")
             }
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             onSendAudio(audio)
         }.onFailure { e ->
-            voiceStatusTip = e.message ?: "语音取消"
+            voiceStatusTip = e.message ?: AppI18n.tr("语音取消", "Voice cancelled")
         }
     }
 
     fun cancelVoice() {
         AudioCaptureHelper.cancelRecording()
         dragCancelVoice = false
-        voiceStatusTip = "已取消录音"
+        voiceStatusTip = AppI18n.tr("已取消录音", "Recording cancelled")
     }
 
+    CompositionLocalProvider(LocalAppLanguage provides appLang) {
     AntigravityTheme(
         themeMode = themeMode,
         useDynamicColor = prefs.useDynamicColor,
@@ -785,7 +793,7 @@ private fun FloatingOverlayCardRoot(
             ThemeMode.SYSTEM -> isSystemInDarkTheme()
         }
         val isPassthrough = snap.overlayConflictMode == OverlayConflictMode.PASSTHROUGH
-        val policyLabel = if (isPassthrough) "已穿透" else "无穿透"
+        val policyLabel = if (isPassthrough) trUi("已穿透", "Passthrough") else trUi("无穿透", "Blocking")
         val expandProgress by animateFloatAsState(
             targetValue = if (isExpandingToFull) 1f else 0f,
             animationSpec = tween(durationMillis = 190, easing = AgyMotion.EmphasizedDecelerate),
@@ -892,20 +900,20 @@ private fun FloatingOverlayCardRoot(
                         ) {
                             OverlayIconBtn(
                                 icon = Icons.Rounded.KeyboardArrowUp,
-                                desc = if (collapsed) "展开对话" else "收起对话",
+                                desc = if (collapsed) trUi("展开对话", "Expand chat") else trUi("收起对话", "Collapse chat"),
                                 tint = c.textSecondary,
                                 rotationDeg = chevronRotation,
                                 onClick = { collapsed = !collapsed }
                             )
                             OverlayIconBtn(
                                 icon = Icons.Rounded.OpenInFull,
-                                desc = "回到主界面",
+                                desc = trUi("回到主界面", "Open full app"),
                                 tint = c.textSecondary,
                                 onClick = onOpenFullApp
                             )
                             OverlayIconBtn(
                                 icon = Icons.Rounded.Close,
-                                desc = "关闭浮窗",
+                                desc = trUi("关闭浮窗", "Close overlay"),
                                 tint = c.textSecondary,
                                 onClick = onClose
                             )
@@ -954,12 +962,20 @@ private fun FloatingOverlayCardRoot(
 
                     // Optional subtle tip (permission / non-Gemini warning / send feedback)
                     val shownTip = when {
-                        isRecording && dragCancelVoice -> "松开取消录音"
-                        isRecording -> "正在录音 ${AudioCaptureHelper.formatDuration(elapsedMs)} · ${
-                            if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) "松开发送，上滑取消" else "再点发送"
-                        }"
+                        isRecording && dragCancelVoice -> trUi("松开取消录音", "Release to cancel")
+                        isRecording -> trUi(
+                            "正在录音 ${AudioCaptureHelper.formatDuration(elapsedMs)} · ${
+                                if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) "松开发送，上滑取消" else "再点发送"
+                            }",
+                            "Recording ${AudioCaptureHelper.formatDuration(elapsedMs)} · ${
+                                if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) "Release to send, slide up to cancel" else "Tap again to send"
+                            }"
+                        )
                         voiceStatusTip.isNotBlank() -> voiceStatusTip
-                        isNonGemini -> "当前模型可能不支持原生语音，建议切回 Gemini"
+                        isNonGemini -> trUi(
+                            "当前模型可能不支持原生语音，建议切回 Gemini",
+                            "Current model may not support native voice; consider switching to Gemini"
+                        )
                         else -> ""
                     }
                     if (shownTip.isNotBlank()) {
@@ -1071,8 +1087,8 @@ private fun FloatingOverlayCardRoot(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.Image, contentDescription = "图片", tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                                Text("图片", fontSize = 12.5.sp, color = c.textPrimary)
+                                Icon(Icons.Rounded.Image, contentDescription = trUi("图片", "Image"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                                Text(trUi("图片", "Image"), fontSize = 12.5.sp, color = c.textPrimary)
                             }
                             Row(
                                 modifier = Modifier
@@ -1087,8 +1103,8 @@ private fun FloatingOverlayCardRoot(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.Videocam, contentDescription = "视频", tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                                Text("视频", fontSize = 12.5.sp, color = c.textPrimary)
+                                Icon(Icons.Rounded.Videocam, contentDescription = trUi("视频", "Video"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                                Text(trUi("视频", "Video"), fontSize = 12.5.sp, color = c.textPrimary)
                             }
                             Row(
                                 modifier = Modifier
@@ -1103,8 +1119,8 @@ private fun FloatingOverlayCardRoot(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.AttachFile, contentDescription = "文件", tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                                Text("文件", fontSize = 12.5.sp, color = c.textPrimary)
+                                Icon(Icons.Rounded.AttachFile, contentDescription = trUi("文件", "File"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                                Text(trUi("文件", "File"), fontSize = 12.5.sp, color = c.textPrimary)
                             }
                         }
                     }
@@ -1132,7 +1148,7 @@ private fun FloatingOverlayCardRoot(
                             ) {
                                 Icon(
                                     Icons.Rounded.Add,
-                                    contentDescription = "添加图片、视频或文件",
+                                    contentDescription = trUi("添加图片、视频或文件", "Add image, video, or file"),
                                     tint = if (showAttachMenu) c.onAccentContainer else c.textSecondary,
                                     modifier = Modifier
                                         .size(19.dp)
@@ -1180,7 +1196,7 @@ private fun FloatingOverlayCardRoot(
                                     ) {
                                         Icon(
                                             Icons.Rounded.Mic,
-                                            contentDescription = "切回语音",
+                                            contentDescription = trUi("切回语音", "Switch to voice"),
                                             tint = c.textSecondary,
                                             modifier = Modifier.size(17.dp)
                                         )
@@ -1203,9 +1219,9 @@ private fun FloatingOverlayCardRoot(
                                             if (draftText.isEmpty()) {
                                                 Text(
                                                     text = when {
-                                                        !keyboardFocused -> "点击输入（会打断焦点）"
-                                                        snap.isRunning -> "输入引导指令…"
-                                                        else -> "输入消息…"
+                                                        !keyboardFocused -> trUi("点击输入（会打断焦点）", "Tap to type (steals focus)")
+                                                        snap.isRunning -> trUi("输入引导指令…", "Type guidance…")
+                                                        else -> trUi("输入消息…", "Type a message…")
                                                     },
                                                     fontSize = 12.5.sp,
                                                     color = c.textMuted,
@@ -1253,7 +1269,7 @@ private fun FloatingOverlayCardRoot(
                                     ) {
                                         Icon(
                                             Icons.Rounded.ArrowUpward,
-                                            contentDescription = "发送",
+                                            contentDescription = trUi("发送", "Send"),
                                             tint = if (canSend) c.onAccent else c.textMuted,
                                             modifier = Modifier.size(18.dp)
                                         )
@@ -1328,16 +1344,16 @@ private fun FloatingOverlayCardRoot(
                                         ) {
                                             Icon(
                                                 imageVector = if (isRecording && dragCancelVoice) Icons.Rounded.Close else Icons.Rounded.Mic,
-                                                contentDescription = "按住说话",
+                                                contentDescription = trUi("按住说话", "Hold to talk"),
                                                 tint = voiceTint,
                                                 modifier = Modifier.size(17.dp)
                                             )
                                             Spacer(Modifier.width(6.dp))
                                             Text(
                                                 text = when {
-                                                    isRecording && dragCancelVoice -> "松开取消"
-                                                    isRecording -> "正在听 · ${AudioCaptureHelper.formatDuration(elapsedMs)}"
-                                                    else -> "按住说话"
+                                                    isRecording && dragCancelVoice -> trUi("松开取消", "Release to cancel")
+                                                    isRecording -> trUi("正在听 · ${AudioCaptureHelper.formatDuration(elapsedMs)}", "Listening · ${AudioCaptureHelper.formatDuration(elapsedMs)}")
+                                                    else -> trUi("按住说话", "Hold to talk")
                                                 },
                                                 fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -1356,7 +1372,7 @@ private fun FloatingOverlayCardRoot(
                                                     .clickable { cancelVoice() },
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Icon(Icons.Rounded.Close, contentDescription = "取消录音", tint = c.red, modifier = Modifier.size(18.dp))
+                                                Icon(Icons.Rounded.Close, contentDescription = trUi("取消录音", "Cancel recording"), tint = c.red, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                         Row(
@@ -1378,13 +1394,17 @@ private fun FloatingOverlayCardRoot(
                                         ) {
                                             Icon(
                                                 imageVector = if (isRecording) Icons.Rounded.ArrowUpward else Icons.Rounded.Mic,
-                                                contentDescription = if (isRecording) "结束并发送" else "点击说话",
+                                                contentDescription = if (isRecording) trUi("结束并发送", "Stop and send") else trUi("点击说话", "Tap to talk"),
                                                 tint = voiceTint,
                                                 modifier = Modifier.size(17.dp)
                                             )
                                             Spacer(Modifier.width(6.dp))
                                             Text(
-                                                text = if (isRecording) "发送语音 · ${AudioCaptureHelper.formatDuration(elapsedMs)}" else "点击说话",
+                                                text = if (isRecording) {
+                                                    trUi("发送语音 · ${AudioCaptureHelper.formatDuration(elapsedMs)}", "Send voice · ${AudioCaptureHelper.formatDuration(elapsedMs)}")
+                                                } else {
+                                                    trUi("点击说话", "Tap to talk")
+                                                },
                                                 fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = voiceTint,
@@ -1403,7 +1423,7 @@ private fun FloatingOverlayCardRoot(
                                                 .clickable { onKeyboardModeChange(true) },
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(Icons.Rounded.Keyboard, contentDescription = "切到键盘输入", tint = c.textSecondary, modifier = Modifier.size(17.dp))
+                                            Icon(Icons.Rounded.Keyboard, contentDescription = trUi("切到键盘输入", "Switch to keyboard"), tint = c.textSecondary, modifier = Modifier.size(17.dp))
                                         }
                                     }
                                 }
@@ -1419,13 +1439,14 @@ private fun FloatingOverlayCardRoot(
                                     .clickable { onStopTask() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Stop, contentDescription = trUi("停止", "Stop"), tint = c.red, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
                 }
             }
         }
+    }
     }
 }
 

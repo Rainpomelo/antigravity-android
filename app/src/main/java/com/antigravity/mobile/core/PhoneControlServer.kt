@@ -278,7 +278,10 @@ class PhoneControlServer(
                 val prefs = AppPrefs(context)
                 val policy = prefs.getOverlayConflictMode(prefs.executionMode)
                 val body = if (displayId == 0 && ov.visible && policy == OverlayConflictMode.WARN_CLOSE) {
-                    "[提示: 悬浮窗当前已打开；控件树已过滤浮窗，但截图或坐标点击会被遮挡，请提示用户关闭浮窗]\n" + tree.ifEmpty { "(empty tree)" }
+                    AppI18n.tr(
+                        "[提示: 悬浮窗当前已打开；控件树已过滤浮窗，但截图或坐标点击会被遮挡，请提示用户关闭浮窗]\n",
+                        "[Note: The floating overlay is open; it is filtered from the UI tree, but screenshots and coordinate taps will be blocked. Ask the user to close the overlay.]\n"
+                    ) + tree.ifEmpty { "(empty tree)" }
                 } else {
                     tree.ifEmpty { "(empty tree)" }
                 }
@@ -347,7 +350,7 @@ class PhoneControlServer(
             method == "POST" && path == "/shot" -> {
                 val maxW = (query["maxW"]?.toIntOrNull() ?: 600).coerceIn(240, 1200)
                 val acc = requireAccessibility(out) ?: return
-                if (checkOverlayBlocked("截屏", out, isKey = false)) return
+                if (checkOverlayBlocked(AppI18n.tr("截屏", "screenshot"), out, isKey = false)) return
                 val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = true)
                 val res = try {
                     acc.takeScreenshotJpeg(File(context.cacheDir, "main_shot.jpg"), maxW)
@@ -380,7 +383,7 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
-                if (checkOverlayBlocked("坐标点击", out, isKey = false)) return
+                if (checkOverlayBlocked(AppI18n.tr("坐标点击", "tap"), out, isKey = false)) return
                 val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = false)
                 val ok = try {
                     acc.tap(x, y)
@@ -404,7 +407,7 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
-                if (checkOverlayBlocked("滑动", out, isKey = false)) return
+                if (checkOverlayBlocked(AppI18n.tr("滑动", "swipe"), out, isKey = false)) return
                 val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = false)
                 val ok = try {
                     acc.swipe(x1, y1, x2, y2, ms)
@@ -439,7 +442,7 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
-                if (checkOverlayBlocked("按键 $k", out, isKey = true)) return
+                if (checkOverlayBlocked(AppI18n.tr("按键 $k", "key $k"), out, isKey = true)) return
                 val (ok, msg) = acc.performKey(k)
                 val json = JSONObject().apply {
                     put("ok", ok)
@@ -470,7 +473,13 @@ class PhoneControlServer(
                 } else {
                     val json = JSONObject().apply {
                         put("ok", false)
-                        put("error", "普通模式下系统不允许直接修改亮度/WiFi/蓝牙开关，请切换到 ROOT 模式，或用 phone-ctl open 打开系统设置调整")
+                        put(
+                            "error",
+                            AppI18n.tr(
+                                "普通模式下系统不允许直接修改亮度/WiFi/蓝牙开关，请切换到 ROOT 模式，或用 phone-ctl open 打开系统设置调整",
+                                "Normal mode cannot toggle brightness/Wi-Fi/Bluetooth directly. Switch to Root mode or use phone-ctl open to adjust system Settings."
+                            )
+                        )
                     }.toString()
                     writeResponse(out, 403, "application/json", json)
                 }
@@ -563,8 +572,8 @@ class PhoneControlServer(
                 }
             }
             method == "POST" && path == "/island" -> {
-                val status = query["status"]?.ifBlank { null } ?: "执行中"
-                val detail = query["detail"]?.ifBlank { null } ?: "正在操控手机..."
+                val status = query["status"]?.ifBlank { null } ?: AppI18n.tr("执行中", "Running")
+                val detail = query["detail"]?.ifBlank { null } ?: AppI18n.tr("正在操控手机...", "Controlling device...")
                 val progress = query["progress"]?.toIntOrNull() ?: 55
                 mainHandler.post { onIslandUpdate(status, detail, progress) }
                 writeResponse(out, 200, "application/json", """{"ok":true}""")
@@ -620,7 +629,10 @@ class PhoneControlServer(
         if (policy != OverlayConflictMode.WARN_CLOSE) return false
         // Zero-focus true overlay lets global hardware/IME keys hit the underlying app cleanly
         if (isKey && ov.isTrueOverlay) return false
-        val msg = "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再执行$actionLabel。"
+        val msg = AppI18n.tr(
+            "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再执行$actionLabel。",
+            "OVERLAY_OPEN: The floating overlay is open and blocks screen capture and touch input. Ask the user to close the overlay before running $actionLabel."
+        )
         val json = JSONObject().apply {
             put("ok", false)
             put("error", msg)
@@ -646,7 +658,10 @@ class PhoneControlServer(
                 out,
                 412,
                 "text/plain; charset=utf-8",
-                "ACCESSIBILITY_DISABLED: 请在系统设置 -> 无障碍 -> 已下载的应用 中开启「Antigravity 手机操控助手」（或在应用 设置 -> 常规 中一键跳转开启）。"
+                AppI18n.tr(
+                    "ACCESSIBILITY_DISABLED: 请在系统设置 -> 无障碍 -> 已下载的应用 中开启「Antigravity 手机操控助手」（或在应用 设置 -> 常规 中一键跳转开启）。",
+                    "ACCESSIBILITY_DISABLED: Enable \"Antigravity Phone Control\" in Settings -> Accessibility -> Downloaded apps (or open it from app Settings -> General)."
+                )
             )
         }
         return acc
@@ -968,7 +983,10 @@ class PhoneControlServer(
         if (!ov.visible) return null
         val prefs = AppPrefs(context)
         return if (prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.WARN_CLOSE) {
-            "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再继续。"
+            AppI18n.tr(
+                "OVERLAY_OPEN: 悬浮窗当前已打开，画面与操作会被遮挡，请提示用户先关闭悬浮窗后再继续。",
+                "OVERLAY_OPEN: The floating overlay is open and blocks screen capture and touch input. Ask the user to close the overlay before continuing."
+            )
         } else null
     }
 
@@ -986,7 +1004,12 @@ class PhoneControlServer(
 
     internal fun dumpTreeForMcp(includeAll: Boolean): String {
         val acc = AgyAccessibilityService.instance
-            ?: error("ACCESSIBILITY_DISABLED: 请先在系统设置开启「Antigravity 手机操控助手」无障碍服务")
+            ?: error(
+                AppI18n.tr(
+                    "ACCESSIBILITY_DISABLED: 请先在系统设置开启「Antigravity 手机操控助手」无障碍服务",
+                    "ACCESSIBILITY_DISABLED: Enable \"Antigravity Phone Control\" in system Accessibility settings first"
+                )
+            )
         val tree = runCatching { acc.dumpTree(0, includeOverlay = includeAll) }.getOrDefault("")
         return tree.ifEmpty { "(empty tree)" }
     }

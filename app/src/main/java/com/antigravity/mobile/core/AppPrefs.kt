@@ -7,29 +7,56 @@ import java.io.File
 
 enum class ExecutionMode(val label: String) {
     NORMAL("普通"),
-    ROOT("ROOT")
+    ROOT("ROOT");
+    fun label(isEn: Boolean): String = if (isEn && this == NORMAL) "Standard" else label
 }
 
 enum class ThemeMode(val label: String) {
     DARK("深色"),
     LIGHT("浅色"),
-    SYSTEM("跟随系统")
+    SYSTEM("跟随系统");
+    fun label(isEn: Boolean): String = if (!isEn) label else when (this) {
+        DARK -> "Dark"
+        LIGHT -> "Light"
+        SYSTEM -> "System"
+    }
 }
 
 enum class ParticleScope(val label: String) {
     OFF("关闭"),
     WELCOME_ONLY("仅欢迎主页"),
-    ALL_CHAT("主页 + 对话")
+    ALL_CHAT("主页 + 对话");
+    fun label(isEn: Boolean): String = if (!isEn) label else when (this) {
+        OFF -> "Off"
+        WELCOME_ONLY -> "Home Only"
+        ALL_CHAT -> "Home + Chat"
+    }
 }
 
 enum class OverlayConflictMode(val label: String, val shortHint: String) {
     WARN_CLOSE("提示关闭", "浮窗开着时提示 AI 请你关闭，并拦住普通截图/坐标操作"),
-    PASSTHROUGH("穿透避让", "无需关闭浮窗，点击/截图瞬间自动穿透或透视底层画面")
+    PASSTHROUGH("穿透避让", "无需关闭浮窗，点击/截图瞬间自动穿透或透视底层画面");
+    fun label(isEn: Boolean): String = if (!isEn) label else when (this) {
+        WARN_CLOSE -> "Ask to Close"
+        PASSTHROUGH -> "Pass-through"
+    }
+    fun shortHint(isEn: Boolean): String = if (!isEn) shortHint else when (this) {
+        WARN_CLOSE -> "Ask you to close the overlay when open and block plain taps/shots"
+        PASSTHROUGH -> "Temporarily pass through the overlay during taps and screenshots"
+    }
 }
 
 enum class VoiceTriggerMode(val label: String, val shortHint: String) {
     HOLD_TO_TALK("按住说话", "按住麦克风说话，松开发送，上滑取消"),
-    TAP_TO_TOGGLE("点击开始/发送", "点一下开始录音，再点一下发送")
+    TAP_TO_TOGGLE("点击开始/发送", "点一下开始录音，再点一下发送");
+    fun label(isEn: Boolean): String = if (!isEn) label else when (this) {
+        HOLD_TO_TALK -> "Hold to Talk"
+        TAP_TO_TOGGLE -> "Tap to Record"
+    }
+    fun shortHint(isEn: Boolean): String = if (!isEn) shortHint else when (this) {
+        HOLD_TO_TALK -> "Hold mic to record, release to send, slide up to cancel"
+        TAP_TO_TOGGLE -> "Tap once to start recording, tap again to send"
+    }
 }
 
 data class ParticleBackgroundConfig(
@@ -87,6 +114,10 @@ class AppPrefs(context: Context) {
             ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.DARK.name)!!)
         }.getOrDefault(ThemeMode.DARK)
         set(value) = prefs.edit().putString("theme_mode", value.name).apply()
+
+    var appLanguage: AppLanguage
+        get() = AppLanguage.fromCode(prefs.getString("app_language", AppLanguage.SYSTEM.code))
+        set(value) = prefs.edit().putString("app_language", value.code).apply()
 
     var defaultAgent: String
         get() = prefs.getString("default_agent", "") ?: ""
@@ -498,12 +529,18 @@ class AppPrefs(context: Context) {
             val obj = root.optJSONObject(sid) ?: return TurnUsageStats()
             val lastSpeed = obj.optDouble("lastTokensPerSec", 0.0).takeIf { !it.isNaN() } ?: 0.0
             val lastTtft = obj.optLong("lastTtftMs", 0L)
+            val speedStatsVer = obj.optInt("speedStatsVersion", 0)
+            val savedWeightedToks = obj.optDouble("weightedSpeedTokens", 0.0)
+                .takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+            val savedWeightedMs = obj.optLong("weightedSpeedMs", 0L).coerceAtLeast(0L)
+            val hasValidWeighted = speedStatsVer >= 3 && savedWeightedMs > 0L && savedWeightedToks > 0.0
+            val effLastSpeed = if (speedStatsVer >= 3) lastSpeed else 0.0
             val savedSpeedCount = obj.optInt("speedCount", 0).coerceAtLeast(0)
-            val savedSpeedSum = obj.optDouble("speedSum", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+            val effSpeedCount = if (hasValidWeighted) maxOf(savedSpeedCount, 1) else 0
+            val effWeightedToks = if (hasValidWeighted) savedWeightedToks else 0.0
+            val effWeightedMs = if (hasValidWeighted) savedWeightedMs else 0L
             val savedTtftCount = obj.optInt("ttftCount", 0).coerceAtLeast(0)
             val savedTtftSum = obj.optLong("ttftSumMs", 0L).coerceAtLeast(0L)
-            val effSpeedCount = if (savedSpeedCount > 0) savedSpeedCount else if (lastSpeed > 0.0) 1 else 0
-            val effSpeedSum = if (savedSpeedCount > 0) savedSpeedSum else if (lastSpeed > 0.0) lastSpeed else 0.0
             val effTtftCount = if (savedTtftCount > 0) savedTtftCount else if (lastTtft > 0L) 1 else 0
             val effTtftSum = if (savedTtftCount > 0) savedTtftSum else if (lastTtft > 0L) lastTtft else 0L
             TurnUsageStats(
@@ -515,12 +552,14 @@ class AppPrefs(context: Context) {
                 sessionInputTokens = obj.optLong("sessionInputTokens", 0L),
                 sessionOutputTokens = obj.optLong("sessionOutputTokens", 0L),
                 sessionTotalTokens = obj.optLong("sessionTotalTokens", 0L),
-                lastTokensPerSec = lastSpeed,
+                lastTokensPerSec = effLastSpeed,
                 lastTtftMs = lastTtft,
                 lastDurationMs = obj.optLong("lastDurationMs", 0L),
                 speedIsEstimated = obj.optBoolean("speedIsEstimated", false),
-                speedSum = effSpeedSum,
+                speedSum = 0.0,
                 speedCount = effSpeedCount,
+                weightedSpeedTokens = effWeightedToks,
+                weightedSpeedMs = effWeightedMs,
                 ttftSumMs = effTtftSum,
                 ttftCount = effTtftCount
             )
@@ -550,8 +589,10 @@ class AppPrefs(context: Context) {
             put("lastTtftMs", stats.lastTtftMs)
             put("lastDurationMs", stats.lastDurationMs)
             put("speedIsEstimated", stats.speedIsEstimated)
-            put("speedSum", stats.speedSum)
+            put("speedStatsVersion", 3)
             put("speedCount", stats.speedCount)
+            put("weightedSpeedTokens", stats.weightedSpeedTokens)
+            put("weightedSpeedMs", stats.weightedSpeedMs)
             put("ttftSumMs", stats.ttftSumMs)
             put("ttftCount", stats.ttftCount)
         })

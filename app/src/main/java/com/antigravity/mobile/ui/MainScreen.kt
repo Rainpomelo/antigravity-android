@@ -50,6 +50,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -64,12 +66,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -79,7 +85,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.AudioCaptureHelper
 import com.antigravity.mobile.core.ChatMessage
 import com.antigravity.mobile.core.ConnectionState
@@ -90,6 +100,8 @@ import com.antigravity.mobile.core.QuickPermissionPreset
 import com.antigravity.mobile.core.SessionSummary
 import com.antigravity.mobile.core.SubagentRef
 import com.antigravity.mobile.core.ThemeMode
+import com.antigravity.mobile.core.isAppEn
+import com.antigravity.mobile.core.trUi
 import com.antigravity.mobile.ui.components.*
 import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.agyColors
@@ -97,14 +109,14 @@ import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 private val WELCOME_GREETINGS = listOf(
-    "需要我为你做些什么？",
-    "你好，今天想做些什么？",
-    "有什么我可以帮你的？",
-    "今天想聊点什么？",
-    "今天想从哪里开始？",
-    "准备好开始了吗？",
-    "有什么新的想法？",
-    "今天有什么计划？"
+    "需要我为你做些什么？" to "What can I do for you?",
+    "你好，今天想做些什么？" to "Hi, what would you like to work on?",
+    "有什么我可以帮你的？" to "How can I help you today?",
+    "今天想聊点什么？" to "What's on your mind today?",
+    "今天想从哪里开始？" to "Where should we start today?",
+    "准备好开始了吗？" to "Ready to get started?",
+    "有什么新的想法？" to "Got any new ideas?",
+    "今天有什么计划？" to "What's the plan for today?"
 )
 
 @Composable
@@ -120,7 +132,22 @@ fun MainScreen(vm: MainViewModel) {
         rememberLazyListState(initialFirstVisibleItemIndex = state.messages.size)
     }
 
-    var inputText by remember { mutableStateOf("") }
+    var inputFieldValue by remember { mutableStateOf(TextFieldValue("")) }
+    val inputText = inputFieldValue.text
+    val composerFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var showModelSheet by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var showCwdDialog by remember { mutableStateOf(false) }
@@ -179,13 +206,13 @@ fun MainScreen(vm: MainViewModel) {
         val txt = inputText.trim()
         when (txt) {
             "/clear" -> {
-                inputText = ""
+                inputFieldValue = TextFieldValue("")
                 vm.newConversation()
                 return
             }
         }
         if (txt.isNotEmpty() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty()) {
-            inputText = ""
+            inputFieldValue = TextFieldValue("")
             if (state.isStreaming) {
                 vm.sendSteeringMessage(txt)
             } else {
@@ -202,7 +229,7 @@ fun MainScreen(vm: MainViewModel) {
 
     fun startMainComposerRecording() {
         if (state.connectionState != ConnectionState.READY) {
-            Toast.makeText(context, "引擎尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, AppI18n.tr("引擎尚未就绪，请稍候", "Engine is not ready yet"), Toast.LENGTH_SHORT).show()
             return
         }
         val res = AudioCaptureHelper.startRecording(context) { autoAudio ->
@@ -213,7 +240,7 @@ fun MainScreen(vm: MainViewModel) {
             mainComposerRecording = true
         }.onFailure { e ->
             mainComposerRecording = false
-            Toast.makeText(context, e.message ?: "录音启动失败", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, e.message ?: AppI18n.tr("录音启动失败", "Failed to start recording"), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -223,7 +250,7 @@ fun MainScreen(vm: MainViewModel) {
         res.onSuccess { audio ->
             vm.sendAudioPrompt(audio)
         }.onFailure { e ->
-            Toast.makeText(context, e.message ?: "说话时间太短，已取消", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, e.message ?: AppI18n.tr("说话时间太短，已取消", "Recording too short, canceled"), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -238,7 +265,7 @@ fun MainScreen(vm: MainViewModel) {
         if (granted) {
             startMainComposerRecording()
         } else {
-            Toast.makeText(context, "需要麦克风权限才能语音输入", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, AppI18n.tr("需要麦克风权限才能语音输入", "Microphone permission is required for voice input"), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -305,7 +332,20 @@ fun MainScreen(vm: MainViewModel) {
     CompositionLocalProvider(LocalMediaPreviewState provides mediaPreviewController) {
     val curBanner = state.bannerMessage
     val canDismissBanner = state.connectionState == ConnectionState.READY && state.authUrl == null && curBanner != null
-    val isProgressBanner = curBanner != null && curBanner.contains("正在")
+    val isProgressBanner = curBanner != null && (
+        curBanner.contains("正在") ||
+            curBanner.startsWith("Starting ") ||
+            curBanner.startsWith("Syncing ") ||
+            curBanner.startsWith("Signing in") ||
+            curBanner.startsWith("Switching ") ||
+            curBanner.startsWith("Loading ") ||
+            curBanner.startsWith("Creating ") ||
+            curBanner.startsWith("Checking ") ||
+            curBanner.startsWith("Fetching ") ||
+            curBanner.startsWith("Preparing ") ||
+            curBanner.startsWith("Downloading ") ||
+            curBanner.startsWith("Installing ")
+        )
     LaunchedEffect(curBanner, state.connectionState, state.authUrl) {
         if (canDismissBanner && !isProgressBanner) {
             kotlinx.coroutines.delay(6_000L)
@@ -375,7 +415,9 @@ fun MainScreen(vm: MainViewModel) {
         }
     }
 
-    val currentModelName = remember(state.configOptions, state.orchestratorPlanner, settingsState.availableModels) {
+    val isEn = isAppEn()
+    val defaultModelLabel = trUi("默认模型", "Default model")
+    val currentModelName = remember(state.configOptions, state.orchestratorPlanner, settingsState.availableModels, defaultModelLabel) {
         val modelOpt = state.configOptions.firstOrNull {
             it.category == "model" || it.id.contains("model", ignoreCase = true)
         }
@@ -387,7 +429,7 @@ fun MainScreen(vm: MainViewModel) {
             }
             else -> modelOpt?.choices?.firstOrNull { it.value == modelOpt.currentValue }?.name
                 ?: modelOpt?.currentValue?.takeIf { it.isNotBlank() }
-                ?: "默认模型"
+                ?: defaultModelLabel
         }
     }
 
@@ -428,7 +470,7 @@ fun MainScreen(vm: MainViewModel) {
                             )
                         }
                         IconButton(onClick = { vm.refreshSessions() }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = c.textMuted, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.Refresh, contentDescription = trUi("刷新", "Refresh"), tint = c.textMuted, modifier = Modifier.size(16.dp))
                         }
                     }
 
@@ -455,7 +497,7 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSecondaryContainer, modifier = Modifier.size(15.dp))
                             Text(
-                                "新对话",
+                                trUi("新对话", "New chat"),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.onSecondaryContainer,
@@ -475,7 +517,7 @@ fun MainScreen(vm: MainViewModel) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = "工作区", tint = c.textSecondary, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = trUi("工作区", "Workspace"), tint = c.textSecondary, modifier = Modifier.size(14.dp))
                             Text(
                                 text = cwdLabel,
                                 fontSize = 12.sp,
@@ -504,7 +546,7 @@ fun MainScreen(vm: MainViewModel) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "近期对话",
+                            trUi("近期对话", "Recent chats"),
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = c.textMuted
@@ -524,7 +566,7 @@ fun MainScreen(vm: MainViewModel) {
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = if (state.groupSessionsByWorkspace) "按工作区" else "全部列表",
+                                text = if (state.groupSessionsByWorkspace) trUi("按工作区", "By folder") else trUi("全部列表", "All"),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = if (state.groupSessionsByWorkspace) c.accent else c.textMuted
@@ -532,6 +574,7 @@ fun MainScreen(vm: MainViewModel) {
                         }
                     }
 
+                    val defaultWsLabel = trUi("默认工作区", "Default workspace")
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(1.dp)
@@ -539,7 +582,7 @@ fun MainScreen(vm: MainViewModel) {
                         if (state.sessions.isEmpty()) {
                             item {
                                 Text(
-                                    text = "暂无历史对话",
+                                    text = trUi("暂无历史对话", "No conversations yet"),
                                     fontSize = 12.5.sp,
                                     color = c.textMuted,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
@@ -550,7 +593,7 @@ fun MainScreen(vm: MainViewModel) {
                             if (pinnedList.isNotEmpty()) {
                                 item(key = "hdr_pinned") {
                                     Text(
-                                        text = "已置顶",
+                                        text = trUi("已置顶", "Pinned"),
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = c.accent,
@@ -562,6 +605,8 @@ fun MainScreen(vm: MainViewModel) {
                                         session = s,
                                         selected = s.sessionId == state.currentSessionId,
                                         showCwdSubtitle = true,
+                                        isRunning = s.sessionId in state.runningSessionIds,
+                                        isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                         onClick = {
                                             vm.openSession(s)
                                             scope.launch { drawerState.close() }
@@ -574,7 +619,7 @@ fun MainScreen(vm: MainViewModel) {
 
                             val unpinnedList = state.sessions.filterNot { it.isPinned }
                             val groups = unpinnedList
-                                .groupBy { it.cwd.ifBlank { "默认工作区" } }
+                                .groupBy { it.cwd.ifBlank { defaultWsLabel } }
                                 .entries
                                 .sortedWith(
                                     compareByDescending<Map.Entry<String, List<SessionSummary>>> { it.key == state.workspaceCwd }
@@ -617,8 +662,23 @@ fun MainScreen(vm: MainViewModel) {
                                         }
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
+                                            val wsHasRunning = groupList.any { it.sessionId in state.runningSessionIds }
+                                            val wsHasUnread = !wsHasRunning && groupList.any { it.sessionId in state.unreadCompletedSessionIds }
+                                            if (wsHasRunning) {
+                                                TriDotOrbitLoader(
+                                                    modifier = Modifier.size(11.dp),
+                                                    color = c.accent
+                                                )
+                                            } else if (wsHasUnread) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(c.green)
+                                                )
+                                            }
                                             Text(
                                                 text = "${groupList.size}",
                                                 fontSize = 11.sp,
@@ -658,6 +718,8 @@ fun MainScreen(vm: MainViewModel) {
                                                     session = s,
                                                     selected = s.sessionId == state.currentSessionId,
                                                     showCwdSubtitle = false,
+                                                    isRunning = s.sessionId in state.runningSessionIds,
+                                                    isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                                     onClick = {
                                                         vm.openSession(s)
                                                         scope.launch { drawerState.close() }
@@ -676,6 +738,8 @@ fun MainScreen(vm: MainViewModel) {
                                     session = s,
                                     selected = s.sessionId == state.currentSessionId,
                                     showCwdSubtitle = true,
+                                    isRunning = s.sessionId in state.runningSessionIds,
+                                    isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                     onClick = {
                                         vm.openSession(s)
                                         scope.launch { drawerState.close() }
@@ -717,9 +781,9 @@ fun MainScreen(vm: MainViewModel) {
                                     val accountTitle = state.accountProfile.displayName.ifBlank {
                                         state.accountProfile.email.ifBlank {
                                             if (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING) {
-                                                "正在读取账号..."
+                                                trUi("正在读取账号...", "Loading account...")
                                             } else {
-                                                "未登录账号"
+                                                trUi("未登录账号", "Not signed in")
                                             }
                                         }
                                     }
@@ -764,7 +828,7 @@ fun MainScreen(vm: MainViewModel) {
                             }
                             Icon(
                                 Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = "查看额度",
+                                contentDescription = trUi("查看额度", "View quota"),
                                 tint = c.textMuted,
                                 modifier = Modifier.size(14.dp)
                             )
@@ -817,7 +881,7 @@ fun MainScreen(vm: MainViewModel) {
                                             if (grp.fiveHour != null && grp.weekly != null) {
                                                 Text("·", fontSize = 9.5.sp, color = c.textMuted)
                                             }
-                                            miniPct("周", grp.weekly?.remainingPercent)
+                                            miniPct(trUi("周", "Wk"), grp.weekly?.remainingPercent)
                                         }
                                     }
                                 }
@@ -825,7 +889,7 @@ fun MainScreen(vm: MainViewModel) {
                         } else if (state.quotaSummary.isLoading) {
                             HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
                             AnimatedEllipsisText(
-                                text = "正在读取实时额度...",
+                                text = trUi("正在读取实时额度...", "Loading live quota..."),
                                 fontSize = 10.5.sp,
                                 color = c.textMuted
                             )
@@ -848,7 +912,7 @@ fun MainScreen(vm: MainViewModel) {
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                             Icon(Icons.Rounded.Settings, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(17.dp))
-                            Text("设置", fontSize = 13.sp, color = c.textPrimary)
+                            Text(trUi("设置", "Settings"), fontSize = 13.sp, color = c.textPrimary)
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(
@@ -861,7 +925,7 @@ fun MainScreen(vm: MainViewModel) {
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    "版本",
+                                    trUi("版本", "Updates"),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (hasAnyUpdate) c.onAccentContainer else c.textMuted
@@ -958,6 +1022,7 @@ fun MainScreen(vm: MainViewModel) {
                             isEmptyChat -> 1
                             else -> 2
                         }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         AnimatedContent(
                             targetState = chatVisualMode,
                             transitionSpec = {
@@ -970,7 +1035,7 @@ fun MainScreen(vm: MainViewModel) {
                                 ))
                             },
                             label = "chatModeTransition",
-                            modifier = Modifier.weight(1f).fillMaxWidth()
+                            modifier = Modifier.fillMaxSize()
                         ) { mode ->
                             when (mode) {
                                 0 -> Column(
@@ -987,7 +1052,7 @@ fun MainScreen(vm: MainViewModel) {
                                     )
                                     Spacer(Modifier.height(10.dp))
                                     Text(
-                                        text = "正在加载历史消息...",
+                                        text = trUi("正在加载历史消息...", "Loading history..."),
                                         fontSize = 13.sp,
                                         color = c.textMuted
                                     )
@@ -1007,7 +1072,7 @@ fun MainScreen(vm: MainViewModel) {
                                             start = 16.dp,
                                             end = 16.dp,
                                             top = topBarClearanceDp + 6.dp,
-                                            bottom = 14.dp
+                                            bottom = 26.dp
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(18.dp),
                                         modifier = Modifier.fillMaxSize()
@@ -1032,6 +1097,24 @@ fun MainScreen(vm: MainViewModel) {
                                 }
                             }
                         }
+                        if (chatVisualMode == 2) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(34.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colorStops = arrayOf(
+                                                0.0f to Color.Transparent,
+                                                0.45f to c.bg.copy(alpha = 0.72f),
+                                                1.0f to c.bg.copy(alpha = 0.96f)
+                                            )
+                                        )
+                                    )
+                            )
+                        }
+                        }
 
                     // Slash commands auto-popup (only when typing /...)
                     AnimatedVisibility(
@@ -1052,7 +1135,8 @@ fun MainScreen(vm: MainViewModel) {
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            inputText = "/${cmd.name} "
+                                            val next = "/${cmd.name} "
+                                            inputFieldValue = TextFieldValue(next, TextRange(next.length))
                                         }
                                         .padding(horizontal = 16.dp, vertical = 11.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1124,7 +1208,7 @@ fun MainScreen(vm: MainViewModel) {
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
-                                    contentDescription = "移除",
+                                    contentDescription = trUi("移除", "Remove"),
                                     tint = c.textMuted,
                                     modifier = Modifier
                                         .size(14.dp)
@@ -1148,7 +1232,7 @@ fun MainScreen(vm: MainViewModel) {
                                 if (bmp != null) {
                                     Image(
                                         bitmap = bmp,
-                                        contentDescription = "点击预览图片",
+                                        contentDescription = trUi("点击预览图片", "Preview image"),
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1157,7 +1241,7 @@ fun MainScreen(vm: MainViewModel) {
                                                 val items = state.attachedImages.mapIndexed { i, att ->
                                                     MediaPreviewItem.ImageBytes(
                                                         bytes = att.previewBytes,
-                                                        title = "待发送图片 ${i + 1}",
+                                                        title = AppI18n.tr("待发送图片 ${i + 1}", "Image ${i + 1}"),
                                                         mimeType = att.mimeType
                                                     )
                                                 }
@@ -1222,7 +1306,7 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Add,
-                                contentDescription = "添加或操作",
+                                contentDescription = trUi("添加或操作", "Add or commands"),
                                 tint = if (showComposerAddMenu) c.textPrimary else c.textSecondary,
                                 modifier = Modifier
                                     .size(21.dp)
@@ -1268,7 +1352,7 @@ fun MainScreen(vm: MainViewModel) {
                                     ) {
                                         ComposerAddMenuItem(
                                             icon = Icons.Rounded.Image,
-                                            label = "照片"
+                                            label = trUi("照片", "Photos")
                                         ) {
                                             showComposerAddMenu = false
                                             imagePicker.launch(
@@ -1277,7 +1361,7 @@ fun MainScreen(vm: MainViewModel) {
                                         }
                                         ComposerAddMenuItem(
                                             icon = Icons.Rounded.PhotoCamera,
-                                            label = "相机"
+                                            label = trUi("相机", "Camera")
                                         ) {
                                             showComposerAddMenu = false
                                             runCatching {
@@ -1294,7 +1378,7 @@ fun MainScreen(vm: MainViewModel) {
                                         }
                                         ComposerAddMenuItem(
                                             icon = Icons.Rounded.Videocam,
-                                            label = "视频"
+                                            label = trUi("视频", "Video")
                                         ) {
                                             showComposerAddMenu = false
                                             videoPicker.launch(
@@ -1303,10 +1387,22 @@ fun MainScreen(vm: MainViewModel) {
                                         }
                                         ComposerAddMenuItem(
                                             icon = Icons.Rounded.AttachFile,
-                                            label = "文件"
+                                            label = trUi("文件", "Files")
                                         ) {
                                             showComposerAddMenu = false
                                             filePicker.launch(arrayOf("*/*"))
+                                        }
+                                        ComposerAddMenuItem(
+                                            icon = Icons.Rounded.Terminal,
+                                            label = trUi("/ 指令", "/ Commands")
+                                        ) {
+                                            showComposerAddMenu = false
+                                            if (state.slashCommands.isEmpty()) {
+                                                Toast.makeText(context, AppI18n.tr("引擎就绪后可用 / 指令", "/ commands available when engine is ready"), Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                inputFieldValue = TextFieldValue("/", TextRange(1))
+                                                runCatching { composerFocusRequester.requestFocus() }
+                                            }
                                         }
                                     }
                                 }
@@ -1394,13 +1490,13 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             Icon(
                                 imageVector = presetIcon(activePreset),
-                                contentDescription = activePreset.label,
+                                contentDescription = activePreset.label(isEn),
                                 tint = if (activePreset == QuickPermissionPreset.TURBO) c.accent else c.textSecondary,
                                 modifier = Modifier.size(if (compact) 16.dp else 14.dp)
                             )
                             if (!compact) {
                                 Text(
-                                    text = activePreset.label,
+                                    text = activePreset.label(isEn),
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = c.textSecondary,
@@ -1483,13 +1579,13 @@ fun MainScreen(vm: MainViewModel) {
                                                     )
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(
-                                                            text = preset.label,
+                                                            text = preset.label(isEn),
                                                             fontSize = 12.5.sp,
                                                             fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
                                                             color = if (isSel) c.onAccentContainer else c.textPrimary
                                                         )
                                                         Text(
-                                                            text = preset.subtitle,
+                                                            text = preset.subtitle(isEn),
                                                             fontSize = 10.5.sp,
                                                             lineHeight = 13.5.sp,
                                                             color = if (isSel) {
@@ -1546,7 +1642,7 @@ fun MainScreen(vm: MainViewModel) {
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowUpward,
-                                        contentDescription = if (state.isStreaming) "插话引导" else "发送",
+                                        contentDescription = if (state.isStreaming) trUi("插话引导", "Steer") else trUi("发送", "Send"),
                                         tint = if (canSend) c.onAccent else c.textMuted,
                                         modifier = Modifier.size(iconSize)
                                     )
@@ -1563,7 +1659,7 @@ fun MainScreen(vm: MainViewModel) {
                                 ) {
                                     Icon(
                                         Icons.Rounded.Mic,
-                                        contentDescription = "语音输入",
+                                        contentDescription = trUi("语音输入", "Voice input"),
                                         tint = if (isEngineReady) c.textPrimary else c.textMuted,
                                         modifier = Modifier.size(iconSize)
                                     )
@@ -1579,7 +1675,7 @@ fun MainScreen(vm: MainViewModel) {
                                     .appleSpringPress(pressedScale = 0.88f) { vm.cancelGeneration() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = c.red, modifier = Modifier.size(iconSize))
+                                Icon(Icons.Rounded.Stop, contentDescription = trUi("停止", "Stop"), tint = c.red, modifier = Modifier.size(iconSize))
                             }
                         }
                     }
@@ -1606,7 +1702,7 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             Icon(
                                 Icons.Rounded.Close,
-                                contentDescription = "取消录音",
+                                contentDescription = trUi("取消录音", "Cancel recording"),
                                 tint = c.textSecondary,
                                 modifier = Modifier.size(iconSize)
                             )
@@ -1623,7 +1719,7 @@ fun MainScreen(vm: MainViewModel) {
                                     .background(c.red)
                             )
                             Text(
-                                text = "正在录音 ${AudioCaptureHelper.formatDuration(audioElapsedMs)}",
+                                text = trUi("正在录音", "Recording") + " ${AudioCaptureHelper.formatDuration(audioElapsedMs)}",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 fontFamily = FontFamily.Monospace,
@@ -1657,7 +1753,7 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             Icon(
                                 Icons.Rounded.ArrowUpward,
-                                contentDescription = "发送语音",
+                                contentDescription = trUi("发送语音", "Send voice"),
                                 tint = c.onAccent,
                                 modifier = Modifier.size(iconSize)
                             )
@@ -1687,7 +1783,7 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             if (inputText.isEmpty()) {
                                 Text(
-                                    text = if (state.isStreaming) "引导或提问" else "问问 Antigravity",
+                                    text = if (state.isStreaming) trUi("引导或提问", "Steer or ask") else trUi("问问 Antigravity", "Ask Antigravity"),
                                     fontSize = 15.5.sp,
                                     color = c.textMuted,
                                     maxLines = 1,
@@ -1695,8 +1791,8 @@ fun MainScreen(vm: MainViewModel) {
                                 )
                             }
                             BasicTextField(
-                                value = inputText,
-                                onValueChange = { inputText = it },
+                                value = inputFieldValue,
+                                onValueChange = { inputFieldValue = it },
                                 textStyle = TextStyle(
                                     fontSize = 15.5.sp,
                                     lineHeight = 22.sp,
@@ -1704,7 +1800,9 @@ fun MainScreen(vm: MainViewModel) {
                                 ),
                                 cursorBrush = SolidColor(c.accent),
                                 maxLines = 4,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(composerFocusRequester)
                             )
                         }
                         ContextRingControl(compact = true)
@@ -1719,14 +1817,14 @@ fun MainScreen(vm: MainViewModel) {
                     ) {
                         if (inputText.isEmpty()) {
                             Text(
-                                text = if (state.isStreaming) "运行中，可输入插话引导..." else "问问 Antigravity，或输入 / 命令",
+                                text = if (state.isStreaming) trUi("运行中，可输入插话引导...", "Running — type to steer...") else trUi("问问 Antigravity，或输入 / 命令", "Ask Antigravity, or type / commands"),
                                 fontSize = 15.5.sp,
                                 color = c.textMuted
                             )
                         }
                         BasicTextField(
-                            value = inputText,
-                            onValueChange = { inputText = it },
+                            value = inputFieldValue,
+                            onValueChange = { inputFieldValue = it },
                             textStyle = TextStyle(
                                 fontSize = 15.5.sp,
                                 lineHeight = 23.sp,
@@ -1734,7 +1832,9 @@ fun MainScreen(vm: MainViewModel) {
                             ),
                             cursorBrush = SolidColor(c.accent),
                             maxLines = 5,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(composerFocusRequester)
                         )
                     }
 
@@ -1811,13 +1911,38 @@ fun MainScreen(vm: MainViewModel) {
                             ) {
                                 Icon(
                                     Icons.Rounded.Menu,
-                                    contentDescription = "菜单",
+                                    contentDescription = trUi("菜单", "Menu"),
                                     tint = c.textPrimary,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
-                            if (state.cliUpdate.hasUpdate || state.appUpdate.hasUpdate) {
-                                Box(
+                            val hasBgRunning = state.runningSessionIds.isNotEmpty()
+                            val hasBgUnread = state.unreadCompletedSessionIds.isNotEmpty()
+                            when {
+                                hasBgRunning -> Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(2.dp)
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(c.surfaceElevated),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    TriDotOrbitLoader(
+                                        modifier = Modifier.size(9.dp),
+                                        color = c.accent
+                                    )
+                                }
+                                hasBgUnread -> Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(7.5.dp)
+                                        .clip(CircleShape)
+                                        .background(c.green)
+                                        .border(1.dp, c.bg, CircleShape)
+                                )
+                                state.cliUpdate.hasUpdate || state.appUpdate.hasUpdate -> Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .padding(4.dp)
@@ -1929,7 +2054,7 @@ fun MainScreen(vm: MainViewModel) {
                                     )
                                 }
                                 Text(
-                                    text = if (isRoot) "ROOT" else "普通",
+                                    text = state.mode.label(isEn),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = c.textPrimary
@@ -1972,16 +2097,22 @@ fun MainScreen(vm: MainViewModel) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (state.connectionState == ConnectionState.AUTH_REQUIRED) {
                                     if (state.mode == ExecutionMode.NORMAL) {
-                                        SmallActionPill("从 Root 同步账号", primary = true) { vm.syncRootAuth() }
+                                        SmallActionPill(trUi("从 Root 同步账号", "Sync from Root"), primary = true) { vm.syncRootAuth() }
                                     }
-                                    SmallActionPill("Google 登录", primary = state.mode == ExecutionMode.ROOT) { vm.startOAuthLogin() }
+                                    SmallActionPill(trUi("Google 登录", "Google Sign-In"), primary = state.mode == ExecutionMode.ROOT) { vm.startOAuthLogin() }
                                 }
                                 state.authUrl?.let { url ->
-                                    SmallActionPill("打开浏览器授权", primary = true) { vm.openExternalUrl(url) }
+                                    SmallActionPill(trUi("打开浏览器授权", "Open Browser"), primary = true) { vm.openExternalUrl(url) }
                                 }
                                 if (state.connectionState == ConnectionState.ERROR || state.connectionState == ConnectionState.DISCONNECTED) {
-                                    SmallActionPill("重连", primary = true) { vm.connectAndReady() }
-                                    SmallActionPill("日志", primary = false) {
+                                    if (state.cliUpdate.isKernelMissing) {
+                                        SmallActionPill(trUi("下载内核", "Download Kernel"), primary = true) {
+                                            openCliUpdateSheet()
+                                        }
+                                    } else {
+                                        SmallActionPill(trUi("重连", "Reconnect"), primary = true) { vm.connectAndReady() }
+                                    }
+                                    SmallActionPill(trUi("日志", "Logs"), primary = false) {
                                         vm.loadSettingsCenter()
                                         showSettingsScreen = true
                                     }
@@ -2107,6 +2238,7 @@ fun MainScreen(vm: MainViewModel) {
                         vm.saveAllCliSettings(cli, auto, proxy, key, theme, agent)
                     },
                     onThemeChangeImmediate = { vm.setThemeMode(it) },
+                    onAppLanguageChange = { vm.setAppLanguage(it) },
                     onToggleDynamicColor = { vm.setUseDynamicColor(it) },
                     onToggleAlwaysShowSuperIsland = { vm.setAlwaysShowSuperIsland(it) },
                     onToggleShowContextIndicator = { vm.setShowContextIndicator(it) },
@@ -2200,6 +2332,8 @@ private fun DrawerSessionRow(
     session: SessionSummary,
     selected: Boolean,
     showCwdSubtitle: Boolean,
+    isRunning: Boolean = false,
+    isUnreadCompleted: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onMoreClick: () -> Unit
@@ -2223,7 +2357,7 @@ private fun DrawerSessionRow(
             if (session.isPinned) {
                 Icon(
                     imageVector = Icons.Rounded.PushPin,
-                    contentDescription = "已置顶",
+                    contentDescription = trUi("已置顶", "Pinned"),
                     tint = if (selected) c.onAccentContainer else c.accent,
                     modifier = Modifier.size(12.dp)
                 )
@@ -2237,7 +2371,7 @@ private fun DrawerSessionRow(
                     fontSize = 13.sp,
                     lineHeight = 16.5.sp,
                     color = if (selected) c.onAccentContainer else c.textPrimary,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    fontWeight = if (selected || isUnreadCompleted || isRunning) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = LocalTextStyle.current.copy(
@@ -2260,13 +2394,58 @@ private fun DrawerSessionRow(
                 }
             }
         }
+        if (isRunning) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .padding(start = 4.dp, end = 2.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.accentContainer.copy(alpha = 0.85f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                TriDotOrbitLoader(
+                    modifier = Modifier.size(10.dp),
+                    color = c.accent
+                )
+                Text(
+                    text = trUi("运行中", "Running"),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.accent
+                )
+            }
+        } else if (isUnreadCompleted) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+                modifier = Modifier
+                    .padding(start = 4.dp, end = 2.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.greenBg)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(c.green)
+                )
+                Text(
+                    text = trUi("已回复", "Replied"),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.green
+                )
+            }
+        }
         IconButton(
             onClick = onMoreClick,
             modifier = Modifier.size(24.dp)
         ) {
             Icon(
                 Icons.Rounded.MoreVert,
-                contentDescription = "操作菜单",
+                contentDescription = trUi("操作菜单", "More actions"),
                 tint = if (selected) c.onAccentContainer else c.textMuted.copy(alpha = 0.72f),
                 modifier = Modifier.size(14.5.dp)
             )
@@ -2332,7 +2511,8 @@ private fun SmallActionPill(
 @Composable
 private fun MinimalEmptyState(greetingIndex: Int) {
     val c = agyColors()
-    val greeting = WELCOME_GREETINGS[greetingIndex.coerceIn(WELCOME_GREETINGS.indices)]
+    val greetingPair = WELCOME_GREETINGS[greetingIndex.coerceIn(WELCOME_GREETINGS.indices)]
+    val greeting = trUi(greetingPair.first, greetingPair.second)
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2373,13 +2553,13 @@ private fun WorkspaceDialog(
         containerColor = c.surfaceElevated,
         titleContentColor = c.textPrimary,
         textContentColor = c.textSecondary,
-        title = { Text("工作区与附加目录", fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+        title = { Text(trUi("工作区与附加目录", "Workspace & Extra Dirs"), fontSize = 18.sp, fontWeight = FontWeight.Medium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = path,
                     onValueChange = { path = it },
-                    label = { Text("主工作区") },
+                    label = { Text(trUi("主工作区", "Primary workspace")) },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -2403,7 +2583,7 @@ private fun WorkspaceDialog(
                     }
                 }
                 HorizontalDivider(thickness = 0.6.dp, color = c.border)
-                Text("附加目录 (--add-dir)", fontSize = 12.sp, color = c.accent, fontWeight = FontWeight.Medium)
+                Text(trUi("附加目录 (--add-dir)", "Additional dirs (--add-dir)"), fontSize = 12.sp, color = c.accent, fontWeight = FontWeight.Medium)
                 extraList.forEachIndexed { idx, dir ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2412,7 +2592,7 @@ private fun WorkspaceDialog(
                     ) {
                         Text(dir, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = c.textPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         IconButton(onClick = { extraList = extraList.filterIndexed { i, _ -> i != idx } }, modifier = Modifier.size(26.dp)) {
-                            Icon(Icons.Rounded.Close, contentDescription = "移除", tint = c.textMuted, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Close, contentDescription = trUi("移除", "Remove"), tint = c.textMuted, modifier = Modifier.size(15.dp))
                         }
                     }
                 }
@@ -2433,7 +2613,7 @@ private fun WorkspaceDialog(
                         },
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = c.accentContainer, contentColor = c.onAccentContainer)
-                    ) { Text("添加") }
+                    ) { Text(trUi("添加", "Add")) }
                 }
             }
         },
@@ -2442,10 +2622,10 @@ private fun WorkspaceDialog(
                 onClick = { onConfirm(path, extraList) },
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-            ) { Text("应用") }
+            ) { Text(trUi("应用", "Apply")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) }
+            TextButton(onClick = onDismiss) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
         }
     )
 }

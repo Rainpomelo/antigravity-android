@@ -29,14 +29,15 @@ class AgyEngineService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var phoneControlServer: PhoneControlServer? = null
 
-    private var liveShortStatus: String = "思考中"
+    private var liveShortStatus: String = ""
     private var liveTitle: String = "Antigravity"
-    private var liveDetail: String = "处理中..."
+    private var liveDetail: String = ""
     private var liveProgress: Int = -1
     private var liveRunning: Boolean = false
     private var hasUnviewedCompletedReply: Boolean = false
     private var lastPostTimeMs: Long = 0L
     private var isInForegroundMode: Boolean = false
+    private var foregroundNotifId: Int = 0
     private var isOverlayOpen: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -44,6 +45,7 @@ class AgyEngineService : Service() {
     override fun onCreate() {
         super.onCreate()
         isServiceAlive = true
+        AppI18n.apply(AppPrefs(this).appLanguage)
         createChannels()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AntigravityMobile::AcpWakeLock").apply {
@@ -56,20 +58,23 @@ class AgyEngineService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (taskDismissed && intent?.action != ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 liveRunning = false
                 hasUnviewedCompletedReply = false
-                isInForegroundMode = false
-                cancelLiveTaskNotification()
+                cancelAllForegroundNotifications()
                 onUserStopRequested?.invoke()
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_LIVE_UPDATE -> {
-                val shortStatus = intent.getStringExtra(EXTRA_SHORT_STATUS)?.ifBlank { null } ?: "执行中"
+                val shortStatus = intent.getStringExtra(EXTRA_SHORT_STATUS)?.ifBlank { null } ?: AppI18n.tr("执行中", "Running")
                 val title = intent.getStringExtra(EXTRA_TITLE)?.ifBlank { null } ?: "Antigravity"
-                val detail = intent.getStringExtra(EXTRA_DETAIL)?.ifBlank { null } ?: "正在处理..."
+                val detail = intent.getStringExtra(EXTRA_DETAIL)?.ifBlank { null } ?: AppI18n.tr("正在处理...", "Working...")
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, -1)
                 val isRunning = intent.getBooleanExtra(EXTRA_IS_RUNNING, true)
                 handleLiveUpdate(shortStatus, title, detail, progress, isRunning)
@@ -154,17 +159,44 @@ class AgyEngineService : Service() {
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID)
-        if (!isMainActivityForeground && !isOverlayOpen && (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled())) {
-            postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
+        if (!isMainActivityForeground && !isOverlayOpen) {
+            if (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled()) {
+                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
+            } else {
+                postKeepAliveNotification()
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        taskDismissed = true
+        isServiceAlive = false
+        liveRunning = false
+        hasUnviewedCompletedReply = false
+        isOverlayOpen = false
+        cancelAllForegroundNotifications()
+        runCatching { AgyAccessibilityService.instance?.hideFloatingOverlay() }
+        runCatching { LiveTaskStateHolder.clear() }
+        runCatching {
+            val cb = onTaskRemovedRequested ?: onUserStopRequested
+            cb?.invoke()
+        }
+        runCatching { phoneControlServer?.stop() }
+        phoneControlServer = null
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         isServiceAlive = false
         liveRunning = false
         hasUnviewedCompletedReply = false
-        cancelLiveTaskNotification()
+        cancelAllForegroundNotifications()
         phoneControlServer?.stop()
         phoneControlServer = null
         runCatching {
@@ -178,15 +210,26 @@ class AgyEngineService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val liveChannel = NotificationChannel(
             LIVE_CHANNEL_ID,
-            "Antigravity 实时任务",
+            AppI18n.tr("Antigravity 实时任务", "Antigravity Live Tasks"),
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "展示实时任务进度与超级岛状态"
+            description = AppI18n.tr("展示实时任务进度与超级岛状态", "Shows live task progress and Super Island status")
+            setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
+        }
+        val keepAliveChannel = NotificationChannel(
+            KEEPALIVE_CHANNEL_ID,
+            AppI18n.tr("Antigravity 后台保活", "Antigravity Background"),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = AppI18n.tr("切到后台时维持本地引擎连接，划掉任务自动退出", "Keeps the local engine connected in the background; swipe away to exit")
             setShowBadge(false)
             setSound(null, null)
             enableVibration(false)
         }
         nm.createNotificationChannel(liveChannel)
+        nm.createNotificationChannel(keepAliveChannel)
     }
 
     private fun isAlwaysShowIslandEnabled(): Boolean = AppPrefs(this).alwaysShowSuperIsland
@@ -196,10 +239,10 @@ class AgyEngineService : Service() {
 
     private fun syncIdleIslandState() {
         if (!liveRunning && !hasUnviewedCompletedReply) {
-            if (!isMainActivityForeground && !isOverlayOpen && isAlwaysShowIslandEnabled()) {
-                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
-            } else {
-                cancelLiveTaskNotification()
+            when {
+                isMainActivityForeground || isOverlayOpen -> cancelAllForegroundNotifications()
+                isAlwaysShowIslandEnabled() -> postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
+                else -> postKeepAliveNotification()
             }
         }
     }
@@ -207,11 +250,15 @@ class AgyEngineService : Service() {
     private fun handleOverlayVisibilityChanged(visible: Boolean) {
         if (visible) {
             isOverlayOpen = true
-            cancelLiveTaskNotification()
+            cancelAllForegroundNotifications()
         } else {
             isOverlayOpen = false
-            if (!isMainActivityForeground && (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled())) {
-                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
+            if (!isMainActivityForeground && !taskDismissed) {
+                if (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled()) {
+                    postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
+                } else {
+                    postKeepAliveNotification()
+                }
             }
         }
     }
@@ -221,8 +268,8 @@ class AgyEngineService : Service() {
             hasUnviewedCompletedReply = false
             isOverlayOpen = false
             AgyAccessibilityService.instance?.hideFloatingOverlay()
-            cancelLiveTaskNotification()
-        } else if (!isOverlayOpen) {
+            cancelAllForegroundNotifications()
+        } else if (!isOverlayOpen && !taskDismissed) {
             val snap = LiveTaskStateHolder.state.value
             val runningNow = liveRunning || snap.isRunning
             if (runningNow) {
@@ -236,6 +283,8 @@ class AgyEngineService : Service() {
                 postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
             } else if (isAlwaysShowIslandEnabled()) {
                 postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
+            } else {
+                postKeepAliveNotification()
             }
         }
     }
@@ -279,20 +328,69 @@ class AgyEngineService : Service() {
         }
     }
 
-    private fun cancelLiveTaskNotification() {
+    private fun cancelAllForegroundNotifications() {
         if (isInForegroundMode) {
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             isInForegroundMode = false
+            foregroundNotifId = 0
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(LIVE_NOTIF_ID)
+        nm.cancel(KEEPALIVE_NOTIF_ID)
         nm.cancel(NOTIF_ID)
     }
 
+    private fun cancelLiveTaskNotification() {
+        cancelAllForegroundNotifications()
+    }
+
+    private fun postKeepAliveNotification() {
+        if (taskDismissed) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val openAppIntent = PendingIntent.getActivity(
+            this, 20,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val exitIntent = PendingIntent.getService(
+            this, 21,
+            Intent(this, AgyEngineService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = Notification.Builder(this, KEEPALIVE_CHANNEL_ID)
+            .setContentTitle(AppI18n.tr("Antigravity 后台待命中", "Antigravity running in background"))
+            .setContentText(AppI18n.tr("切回应用继续对话，从最近任务划掉即退出", "Tap to return to chat; swipe from recents to exit"))
+            .setSmallIcon(R.drawable.ic_stat_gemini_star)
+            .setColor(0xFF1F2126.toInt())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openAppIntent)
+            .addAction(Notification.Action.Builder(null, AppI18n.tr("退出", "Exit"), exitIntent).build())
+            .build()
+        if (!isInForegroundMode || foregroundNotifId != KEEPALIVE_NOTIF_ID) {
+            val promoted = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(KEEPALIVE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(KEEPALIVE_NOTIF_ID, notif)
+                }
+                isInForegroundMode = true
+                foregroundNotifId = KEEPALIVE_NOTIF_ID
+                nm.cancel(LIVE_NOTIF_ID)
+            }
+            if (promoted.isSuccess) return
+            Log.w(TAG, "keepalive startForeground failed: ${promoted.exceptionOrNull()?.message}")
+        }
+        runCatching { nm.notify(KEEPALIVE_NOTIF_ID, notif) }
+    }
+
     private fun postLiveTaskNotification(colorBitmap: Bitmap, suppressFloat: Boolean = false) {
+        if (taskDismissed) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notif = buildSuperIslandNotification(colorBitmap, suppressFloat = suppressFloat)
-        if (!isInForegroundMode) {
+        if (!isInForegroundMode || foregroundNotifId != LIVE_NOTIF_ID) {
             val promoted = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(LIVE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -300,6 +398,8 @@ class AgyEngineService : Service() {
                     startForeground(LIVE_NOTIF_ID, notif)
                 }
                 isInForegroundMode = true
+                foregroundNotifId = LIVE_NOTIF_ID
+                nm.cancel(KEEPALIVE_NOTIF_ID)
                 lastPostTimeMs = System.currentTimeMillis()
             }
             if (promoted.isSuccess) return
@@ -328,12 +428,16 @@ class AgyEngineService : Service() {
         )
 
         val isStandby = isStandbyIslandMode()
-        val effectiveShortStatus = if (isStandby) "就绪" else liveShortStatus
+        val effectiveShortStatus = if (isStandby) {
+            AppI18n.tr("就绪", "Ready")
+        } else {
+            liveShortStatus.ifBlank { AppI18n.tr("思考中", "Thinking") }
+        }
         val snap = LiveTaskStateHolder.state.value
         val (resolvedTitle, resolvedBody) = when {
-            isStandby -> "Antigravity" to "点击随时发起对话"
+            isStandby -> "Antigravity" to AppI18n.tr("点击随时发起对话", "Tap anytime to start a chat")
             snap.startedAtMs > 0L -> LiveTaskStateHolder.buildCapsuleLines(snap)
-            else -> liveTitle to liveDetail
+            else -> liveTitle to liveDetail.ifBlank { AppI18n.tr("处理中...", "Working...") }
         }
 
         val colorIcon = Icon.createWithBitmap(colorBitmap)
@@ -359,14 +463,14 @@ class AgyEngineService : Service() {
 
         when {
             liveRunning -> {
-                builder.addAction(Notification.Action.Builder(null, "打断", takeoverIntent).build())
-                builder.addAction(Notification.Action.Builder(null, "查看思维链", overlayIntent).build())
+                builder.addAction(Notification.Action.Builder(null, AppI18n.tr("打断", "Stop"), takeoverIntent).build())
+                builder.addAction(Notification.Action.Builder(null, AppI18n.tr("查看思维链", "View"), overlayIntent).build())
             }
             isStandby -> {
-                builder.addAction(Notification.Action.Builder(null, "打开浮窗", overlayIntent).build())
+                builder.addAction(Notification.Action.Builder(null, AppI18n.tr("打开浮窗", "Overlay"), overlayIntent).build())
             }
             else -> {
-                builder.addAction(Notification.Action.Builder(null, "查看回复", overlayIntent).build())
+                builder.addAction(Notification.Action.Builder(null, AppI18n.tr("查看回复", "View Reply"), overlayIntent).build())
             }
         }
 
@@ -436,11 +540,11 @@ class AgyEngineService : Service() {
                         put("actions", JSONArray().apply {
                             put(JSONObject().apply {
                                 put("type", 0)
-                                put("actionTitle", "打断")
+                                put("actionTitle", AppI18n.tr("打断", "Stop"))
                             })
                             put(JSONObject().apply {
                                 put("type", 0)
-                                put("actionTitle", "查看思维链")
+                                put("actionTitle", AppI18n.tr("查看思维链", "View"))
                             })
                         })
                     }
@@ -448,7 +552,7 @@ class AgyEngineService : Service() {
                         put("actions", JSONArray().apply {
                             put(JSONObject().apply {
                                 put("type", 0)
-                                put("actionTitle", "打开浮窗")
+                                put("actionTitle", AppI18n.tr("打开浮窗", "Overlay"))
                             })
                         })
                     }
@@ -456,7 +560,7 @@ class AgyEngineService : Service() {
                         put("actions", JSONArray().apply {
                             put(JSONObject().apply {
                                 put("type", 0)
-                                put("actionTitle", "查看回复")
+                                put("actionTitle", AppI18n.tr("查看回复", "View Reply"))
                             })
                         })
                     }
@@ -469,8 +573,10 @@ class AgyEngineService : Service() {
     companion object {
         private const val TAG = "AgyEngineService"
         private const val LIVE_CHANNEL_ID = "agy_live_task_channel"
+        private const val KEEPALIVE_CHANNEL_ID = "agy_keepalive_channel"
         private const val NOTIF_ID = 1001
         private const val LIVE_NOTIF_ID = 1002
+        private const val KEEPALIVE_NOTIF_ID = 1003
         private const val PIC_KEY_STAR = "miui.focus.pic_star"
         private const val UPDATE_THROTTLE_MS = 1500L
 
@@ -504,7 +610,15 @@ class AgyEngineService : Service() {
         @Volatile
         private var isServiceAlive: Boolean = false
 
+        @Volatile
+        private var taskDismissed: Boolean = false
+
         var onUserStopRequested: (() -> Unit)? = null
+        var onTaskRemovedRequested: (() -> Unit)? = null
+
+        fun clearTaskDismissed() {
+            taskDismissed = false
+        }
         var onTaskCancelRequested: (() -> Unit)? = null
         var onFollowUpPromptRequested: ((String) -> Unit)? = null
         var onAudioPromptRequested: ((AttachedAudio) -> Unit)? = null
@@ -515,7 +629,10 @@ class AgyEngineService : Service() {
 
         fun setMainForeground(context: Context, inForeground: Boolean) {
             isMainActivityForeground = inForeground
-            if (!isServiceAlive) return
+            if (inForeground) {
+                taskDismissed = false
+            }
+            if (!isServiceAlive || (!inForeground && taskDismissed)) return
             val intent = Intent(context, AgyEngineService::class.java).apply {
                 action = ACTION_FOREGROUND_CHANGED
                 putExtra(EXTRA_IN_FOREGROUND, inForeground)
@@ -541,11 +658,11 @@ class AgyEngineService : Service() {
         }
 
         fun startOrUpdate(context: Context, statusText: String) {
+            if (taskDismissed) return
             val intent = Intent(context, AgyEngineService::class.java).apply {
                 putExtra(EXTRA_STATUS, statusText)
             }
-            val needsForegroundStart = !isMainActivityForeground &&
-                (AppPrefs(context).alwaysShowSuperIsland || LiveTaskStateHolder.state.value.isRunning)
+            val needsForegroundStart = !isMainActivityForeground
             if (needsForegroundStart) {
                 runCatching { context.startForegroundService(intent) }
                     .onFailure { runCatching { context.startService(intent) } }
@@ -562,6 +679,7 @@ class AgyEngineService : Service() {
             progress: Int = -1,
             isRunning: Boolean = true
         ) {
+            if (taskDismissed) return
             val intent = Intent(context, AgyEngineService::class.java).apply {
                 action = ACTION_LIVE_UPDATE
                 putExtra(EXTRA_SHORT_STATUS, shortStatus)
@@ -573,10 +691,10 @@ class AgyEngineService : Service() {
             runCatching { context.startService(intent) }
         }
 
-        fun finishLiveTask(context: Context, summary: String = "点击查看回复") {
+        fun finishLiveTask(context: Context, summary: String = AppI18n.tr("点击查看回复", "Tap to view reply")) {
             updateLiveTask(
                 context = context,
-                shortStatus = "回答完毕",
+                shortStatus = AppI18n.tr("回答完毕", "Done"),
                 title = "Antigravity",
                 detail = summary,
                 progress = 100,

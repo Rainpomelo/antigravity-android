@@ -199,7 +199,21 @@ enum class QuickPermissionPreset(val label: String, val subtitle: String) {
     TURBO("Turbo", "跳过全部审批，直接执行所有操作"),
     DEFAULT("默认询问", "执行敏感操作前先弹窗确认"),
     ACCEPT_EDITS("自动改文件", "自动保存代码改动，终端命令仍询问"),
-    PLAN("仅规划", "只读分析并输出方案，不修改文件")
+    PLAN("仅规划", "只读分析并输出方案，不修改文件");
+
+    fun label(isEn: Boolean): String = if (!isEn) label else when (this) {
+        TURBO -> "Turbo"
+        DEFAULT -> "Ask"
+        ACCEPT_EDITS -> "Auto-Edit"
+        PLAN -> "Plan Only"
+    }
+
+    fun subtitle(isEn: Boolean): String = if (!isEn) subtitle else when (this) {
+        TURBO -> "Skip all approvals and run actions directly"
+        DEFAULT -> "Ask before running sensitive operations"
+        ACCEPT_EDITS -> "Auto-save file edits; still ask for shell commands"
+        PLAN -> "Read-only analysis and planning without editing files"
+    }
 }
 
 data class PromptResult(
@@ -226,11 +240,15 @@ data class TurnUsageStats(
     val speedIsEstimated: Boolean = false,
     val speedSum: Double = 0.0,
     val speedCount: Int = 0,
+    val weightedSpeedTokens: Double = 0.0,
+    val weightedSpeedMs: Long = 0L,
     val ttftSumMs: Long = 0L,
     val ttftCount: Int = 0
 ) {
     val avgTokensPerSec: Double
-        get() = if (speedCount > 0) speedSum / speedCount else 0.0
+        get() = if (weightedSpeedMs > 0L && weightedSpeedTokens > 0.0) {
+            weightedSpeedTokens / (weightedSpeedMs.toDouble() / 1000.0)
+        } else 0.0
     val avgTtftMs: Long
         get() = if (ttftCount > 0) ttftSumMs / ttftCount else 0L
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.ModeColorPalette
 import com.antigravity.mobile.core.ThemeMode
 
@@ -193,34 +194,38 @@ private fun agyColorsFromDynamicScheme(dark: Boolean, scheme: ColorScheme): AgyC
 @Immutable
 data class ThemeColorPreset(
     val id: String,
-    val name: String,
+    val nameZh: String,
+    val nameEn: String,
     val accent: Long,
     val bg: Long,
     val surface: Long
-)
+) {
+    val name: String
+        get() = AppI18n.tr(nameZh, nameEn)
+}
 
 val LightThemePresets = listOf(
-    ThemeColorPreset("default", "Google 蓝", 0xFF0B57D0L, 0xFFFFFFFFL, 0xFFF8FAFDL),
-    ThemeColorPreset("warm_paper", "暖纸米白", 0xFF8C5319L, 0xFFFAF7F2L, 0xFFF2ECE1L),
-    ThemeColorPreset("sakura_rose", "樱花粉", 0xFFC2185BL, 0xFFFFF9FBL, 0xFFFCEEF4L),
-    ThemeColorPreset("mint_sage", "青柠薄荷", 0xFF006B54L, 0xFFF6FBF9L, 0xFFEAF4F0L),
-    ThemeColorPreset("lavender", "鸢尾紫", 0xFF6750A4L, 0xFFFDFBFFL, 0xFFF3EEFAL),
-    ThemeColorPreset("mono_ink", "极简水墨", 0xFF202124L, 0xFFFFFFFFL, 0xFFF4F5F7L)
+    ThemeColorPreset("default", "Google 蓝", "Google Blue", 0xFF0B57D0L, 0xFFFFFFFFL, 0xFFF8FAFDL),
+    ThemeColorPreset("warm_paper", "暖纸米白", "Warm Paper", 0xFF8C5319L, 0xFFFAF7F2L, 0xFFF2ECE1L),
+    ThemeColorPreset("sakura_rose", "樱花粉", "Sakura Rose", 0xFFC2185BL, 0xFFFFF9FBL, 0xFFFCEEF4L),
+    ThemeColorPreset("mint_sage", "青柠薄荷", "Mint Sage", 0xFF006B54L, 0xFFF6FBF9L, 0xFFEAF4F0L),
+    ThemeColorPreset("lavender", "鸢尾紫", "Lavender", 0xFF6750A4L, 0xFFFDFBFFL, 0xFFF3EEFAL),
+    ThemeColorPreset("mono_ink", "极简水墨", "Mono Ink", 0xFF202124L, 0xFFFFFFFFL, 0xFFF4F5F7L)
 )
 
 val DarkThemePresets = listOf(
-    ThemeColorPreset("default", "深空蓝", 0xFFA8C7FAL, 0xFF131314L, 0xFF1B1C1EL),
-    ThemeColorPreset("oled_black", "纯黑 OLED", 0xFF90CAF9L, 0xFF000000L, 0xFF121316L),
-    ThemeColorPreset("midnight_indigo", "午夜靛紫", 0xFFC4B5FDL, 0xFF0F111AL, 0xFF181B28L),
-    ThemeColorPreset("forest_night", "森林夜绿", 0xFF6EE7B7L, 0xFF0E1512L, 0xFF16201CL),
-    ThemeColorPreset("warm_espresso", "暖棕咖啡", 0xFFF5B971L, 0xFF171310L, 0xFF221C18L),
-    ThemeColorPreset("crimson_rose", "暗夜玫红", 0xFFF9A8D4L, 0xFF161014L, 0xFF21171EL)
+    ThemeColorPreset("default", "深空蓝", "Deep Space Blue", 0xFFA8C7FAL, 0xFF131314L, 0xFF1B1C1EL),
+    ThemeColorPreset("oled_black", "纯黑 OLED", "OLED Black", 0xFF90CAF9L, 0xFF000000L, 0xFF121316L),
+    ThemeColorPreset("midnight_indigo", "午夜靛紫", "Midnight Indigo", 0xFFC4B5FDL, 0xFF0F111AL, 0xFF181B28L),
+    ThemeColorPreset("forest_night", "森林夜绿", "Forest Night", 0xFF6EE7B7L, 0xFF0E1512L, 0xFF16201CL),
+    ThemeColorPreset("warm_espresso", "暖棕咖啡", "Warm Espresso", 0xFFF5B971L, 0xFF171310L, 0xFF221C18L),
+    ThemeColorPreset("crimson_rose", "暗夜玫红", "Crimson Rose", 0xFFF9A8D4L, 0xFF161014L, 0xFF21171EL)
 )
 
 fun resolvePresetLabel(dark: Boolean, palette: ModeColorPalette): String {
-    if (palette.isDefault) return "默认"
+    if (palette.isDefault) return AppI18n.tr("默认", "Default")
     val presets = if (dark) DarkThemePresets else LightThemePresets
-    return presets.firstOrNull { it.id == palette.presetId }?.name ?: "自定义"
+    return presets.firstOrNull { it.id == palette.presetId }?.name ?: AppI18n.tr("自定义", "Custom")
 }
 
 fun resolveCustomAgyColors(dark: Boolean, palette: ModeColorPalette): AgyColors {

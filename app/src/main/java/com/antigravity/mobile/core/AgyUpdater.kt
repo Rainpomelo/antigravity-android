@@ -86,7 +86,8 @@ data class BinaryLaunchSpec(
     val commandPrefix: List<String>,
     val binaryPath: String,
     val version: String,
-    val isHotUpdated: Boolean
+    val isHotUpdated: Boolean,
+    val isAvailable: Boolean = true
 )
 
 data class CliUpdateManifest(
@@ -104,13 +105,13 @@ data class CliChangelogSection(
 fun condenseChangelogBullet(raw: String): Pair<String, String> {
     val trimmed = raw.trim()
     val (tag, rest) = when {
-        trimmed.startsWith("Added ", ignoreCase = true) -> "新增" to trimmed.substring(6).trim()
-        trimmed.startsWith("Improved ", ignoreCase = true) -> "优化" to trimmed.substring(9).trim()
-        trimmed.startsWith("Fixed ", ignoreCase = true) -> "修复" to trimmed.substring(6).trim()
-        trimmed.startsWith("Changed ", ignoreCase = true) -> "调整" to trimmed.substring(8).trim()
-        trimmed.startsWith("Updated ", ignoreCase = true) -> "调整" to trimmed.substring(8).trim()
-        trimmed.startsWith("Removed ", ignoreCase = true) -> "调整" to trimmed.substring(8).trim()
-        else -> "调整" to trimmed
+        trimmed.startsWith("Added ", ignoreCase = true) -> AppI18n.tr("新增", "New") to trimmed.substring(6).trim()
+        trimmed.startsWith("Improved ", ignoreCase = true) -> AppI18n.tr("优化", "Improved") to trimmed.substring(9).trim()
+        trimmed.startsWith("Fixed ", ignoreCase = true) -> AppI18n.tr("修复", "Fixed") to trimmed.substring(6).trim()
+        trimmed.startsWith("Changed ", ignoreCase = true) -> AppI18n.tr("调整", "Changed") to trimmed.substring(8).trim()
+        trimmed.startsWith("Updated ", ignoreCase = true) -> AppI18n.tr("调整", "Changed") to trimmed.substring(8).trim()
+        trimmed.startsWith("Removed ", ignoreCase = true) -> AppI18n.tr("调整", "Changed") to trimmed.substring(8).trim()
+        else -> AppI18n.tr("调整", "Changed") to trimmed
     }
     val cleanText = rest
         .replace("`", "")
@@ -123,6 +124,7 @@ data class CliUpdateState(
     val currentVersion: String = BUNDLED_CLI_VERSION,
     val previousVersion: String? = null,
     val isHotUpdated: Boolean = false,
+    val isKernelMissing: Boolean = false,
     val latestVersion: String? = null,
     val hasUpdate: Boolean = false,
     val isChecking: Boolean = false,
@@ -215,32 +217,51 @@ object AgyBinaryResolver {
         }
     }
 
+    fun hasBundledBinary(context: Context): Boolean {
+        val bundledFile = File(context.applicationInfo.nativeLibraryDir, "libagy.so")
+        return bundledFile.isFile && bundledFile.length() >= MIN_VALID_ELF_BYTES
+    }
+
     fun resolve(context: Context): BinaryLaunchSpec {
-        val bundledPath = File(context.applicationInfo.nativeLibraryDir, "libagy.so").absolutePath
+        val bundledFile = File(context.applicationInfo.nativeLibraryDir, "libagy.so")
+        val bundledExists = bundledFile.isFile && bundledFile.length() >= MIN_VALID_ELF_BYTES
+        val bundledPath = bundledFile.absolutePath
         val hotFile = updatedBinaryFile(context)
         val verFile = updatedVersionFile(context)
         val hotVer = runCatching { verFile.readText().trim() }.getOrDefault("")
         if (hotFile.exists() &&
             hotFile.length() >= MIN_VALID_ELF_BYTES &&
             hotVer.isNotBlank() &&
-            compareSemVer(hotVer, BUNDLED_CLI_VERSION) >= 0
+            (!bundledExists || compareSemVer(hotVer, BUNDLED_CLI_VERSION) >= 0)
         ) {
             return BinaryLaunchSpec(
                 commandPrefix = listOf("/system/bin/linker64", hotFile.absolutePath),
                 binaryPath = hotFile.absolutePath,
                 version = hotVer,
-                isHotUpdated = true
+                isHotUpdated = true,
+                isAvailable = true
+            )
+        }
+        if (bundledExists) {
+            return BinaryLaunchSpec(
+                commandPrefix = listOf(bundledPath),
+                binaryPath = bundledPath,
+                version = BUNDLED_CLI_VERSION,
+                isHotUpdated = false,
+                isAvailable = true
             )
         }
         return BinaryLaunchSpec(
-            commandPrefix = listOf(bundledPath),
-            binaryPath = bundledPath,
-            version = BUNDLED_CLI_VERSION,
-            isHotUpdated = false
+            commandPrefix = listOf("/system/bin/linker64", hotFile.absolutePath),
+            binaryPath = hotFile.absolutePath,
+            version = "",
+            isHotUpdated = false,
+            isAvailable = false
         )
     }
 
     fun resetToBundled(context: Context) {
+        if (!hasBundledBinary(context)) return
         runCatching { updatedBinaryFile(context).delete() }
         runCatching { updatedVersionFile(context).delete() }
         runCatching { previousBinaryFile(context).delete() }
@@ -441,11 +462,12 @@ class AgyUpdater(private val context: Context) {
         proxyUrl: String
     ): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
+            if (AppI18n.isEnglish) return@runCatching emptyList()
             val condensed = items.map { condenseChangelogBullet(it) }
             if (condensed.isEmpty()) return@runCatching emptyList()
             translateViaGoogle(condensed, proxyUrl)
                 ?: translateViaMyMemory(condensed, proxyUrl)
-                ?: error("翻译服务暂不可达")
+                ?: error(AppI18n.tr("翻译服务暂不可达", "Translation service unavailable"))
         }
     }
 
@@ -460,7 +482,7 @@ class AgyUpdater(private val context: Context) {
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    error("检查应用更新失败 (HTTP $code)")
+                    error(AppI18n.tr("检查应用更新失败 (HTTP $code)", "Failed to check app updates (HTTP $code)"))
                 }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val arr = JSONArray(body)
@@ -478,20 +500,28 @@ class AgyUpdater(private val context: Context) {
                     var apkUrl: String? = null
                     var apkSha256: String? = null
                     var apkSizeBytes = 0L
+                    var selectedPriority = -1
                     if (assets != null) {
                         for (j in 0 until assets.length()) {
                             val asset = assets.optJSONObject(j) ?: continue
                             val name = asset.optString("name", "").lowercase()
                             val dl = asset.optString("browser_download_url", "").trim()
                             if (name.endsWith(".apk") && dl.isNotEmpty()) {
-                                apkUrl = dl
-                                apkSizeBytes = asset.optLong("size", 0L).coerceAtLeast(0L)
-                                val rawDigest = asset.optString("digest", "").trim()
-                                apkSha256 = rawDigest
-                                    .removePrefix("sha256:")
-                                    .trim()
-                                    .takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
-                                break
+                                val priority = when {
+                                    name.contains("-lite") -> 2
+                                    name.contains("-full") -> 1
+                                    else -> 0
+                                }
+                                if (priority > selectedPriority) {
+                                    selectedPriority = priority
+                                    apkUrl = dl
+                                    apkSizeBytes = asset.optLong("size", 0L).coerceAtLeast(0L)
+                                    val rawDigest = asset.optString("digest", "").trim()
+                                    apkSha256 = rawDigest
+                                        .removePrefix("sha256:")
+                                        .trim()
+                                        .takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
+                                }
                             }
                         }
                     }
@@ -532,7 +562,7 @@ class AgyUpdater(private val context: Context) {
         val finalFile = File(updateDir, "antigravity-v$safeVer.apk")
 
         try {
-            onProgress(0.02f, "正在连接下载源...")
+            onProgress(0.02f, AppI18n.tr("正在连接下载源...", "Connecting to download server..."))
             val conn = openConnection(url, proxyUrl).apply {
                 connectTimeout = 20_000
                 readTimeout = 120_000
@@ -543,7 +573,7 @@ class AgyUpdater(private val context: Context) {
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    error("下载失败 (HTTP $code)")
+                    error(AppI18n.tr("下载失败 (HTTP $code)", "Download failed (HTTP $code)"))
                 }
                 val totalBytes = conn.contentLengthLong
                 var downloaded = 0L
@@ -564,9 +594,9 @@ class AgyUpdater(private val context: Context) {
                                 if (totalBytes > 0L) {
                                     val mbTotal = String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))
                                     val frac = (downloaded.toFloat() / totalBytes.toFloat() * 0.94f).coerceIn(0.02f, 0.94f)
-                                    onProgress(frac, "正在下载 v$version ($mbDone / $mbTotal MB)")
+                                    onProgress(frac, AppI18n.tr("正在下载 v$version ($mbDone / $mbTotal MB)", "Downloading v$version ($mbDone / $mbTotal MB)"))
                                 } else {
-                                    onProgress(0.45f, "正在下载 v$version ($mbDone MB)")
+                                    onProgress(0.45f, AppI18n.tr("正在下载 v$version ($mbDone MB)", "Downloading v$version ($mbDone MB)"))
                                 }
                             }
                         }
@@ -577,21 +607,21 @@ class AgyUpdater(private val context: Context) {
             }
 
             if (!partFile.exists() || partFile.length() < 1024L * 1024L) {
-                error("安装包不完整或体积异常")
+                error(AppI18n.tr("安装包不完整或体积异常", "Installer package is incomplete or invalid size"))
             }
             val magic = ByteArray(4)
-            FileInputStream(partFile).use { if (it.read(magic) != 4) error("安装包读取失败") }
+            FileInputStream(partFile).use { if (it.read(magic) != 4) error(AppI18n.tr("安装包读取失败", "Failed to read installer package")) }
             val isZip = magic[0] == 'P'.code.toByte() && magic[1] == 'K'.code.toByte() &&
                 magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
             if (!isZip) {
-                error("下载内容不是有效的 APK 文件")
+                error(AppI18n.tr("下载内容不是有效的 APK 文件", "Downloaded file is not a valid APK"))
             }
 
             if (!expectedSha256.isNullOrBlank()) {
-                onProgress(0.96f, "正在校验 SHA-256...")
+                onProgress(0.96f, AppI18n.tr("正在校验 SHA-256...", "Verifying SHA-256..."))
                 val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
-                    error("SHA-256 校验失败，已删除损坏文件")
+                    error(AppI18n.tr("SHA-256 校验失败，已删除损坏文件", "SHA-256 verification failed; corrupted file deleted"))
                 }
             }
 
@@ -600,7 +630,7 @@ class AgyUpdater(private val context: Context) {
                 partFile.delete()
             }
             finalFile.setReadable(true, false)
-            onProgress(1.0f, "下载完成")
+            onProgress(1.0f, AppI18n.tr("下载完成", "Download complete"))
             Result.success(finalFile)
         } catch (e: Exception) {
             runCatching { partFile.delete() }
@@ -609,7 +639,9 @@ class AgyUpdater(private val context: Context) {
     }
 
     fun installDownloadedApk(apkFile: File): Result<Unit> = runCatching {
-        require(apkFile.isFile && apkFile.length() >= 1024L * 1024L) { "安装包不存在或已失效，请重新下载" }
+        require(apkFile.isFile && apkFile.length() >= 1024L * 1024L) {
+            AppI18n.tr("安装包不存在或已失效，请重新下载", "Installer package is missing or expired. Please download again.")
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
@@ -624,7 +656,7 @@ class AgyUpdater(private val context: Context) {
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    error("检查更新失败 (HTTP $code)")
+                    error(AppI18n.tr("检查更新失败 (HTTP $code)", "Update check failed (HTTP $code)"))
                 }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val json = JSONObject(body)
@@ -632,7 +664,7 @@ class AgyUpdater(private val context: Context) {
                 val url = json.getString("url").trim()
                 val sha512 = json.optString("sha512", "").trim()
                 if (version.isEmpty() || url.isEmpty()) {
-                    error("更新清单字段缺失")
+                    error(AppI18n.tr("更新清单字段缺失", "Update manifest is missing required fields"))
                 }
                 CliUpdateManifest(version = version, url = url, sha512 = sha512)
             } finally {
@@ -655,13 +687,13 @@ class AgyUpdater(private val context: Context) {
         val prevVer = File(binDir, "agy-bin.prev.version")
 
         try {
-            onProgress(0.02f, "正在连接下载服务器...")
+            onProgress(0.02f, AppI18n.tr("正在连接下载服务器...", "Connecting to download server..."))
             val conn = openConnection(manifest.url, proxyUrl)
             val digest = MessageDigest.getInstance("SHA-512")
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    error("下载失败 (HTTP $code)")
+                    error(AppI18n.tr("下载失败 (HTTP $code)", "Download failed (HTTP $code)"))
                 }
                 val totalBytes = conn.contentLengthLong
                 var downloaded = 0L
@@ -682,9 +714,9 @@ class AgyUpdater(private val context: Context) {
                                 if (totalBytes > 0L) {
                                     val mbTotal = String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))
                                     val frac = (downloaded.toFloat() / totalBytes.toFloat() * 0.85f).coerceIn(0.02f, 0.85f)
-                                    onProgress(frac, "正在下载 v${manifest.version} ($mbDone / $mbTotal MB)")
+                                    onProgress(frac, AppI18n.tr("正在下载 v${manifest.version} ($mbDone / $mbTotal MB)", "Downloading v${manifest.version} ($mbDone / $mbTotal MB)"))
                                 } else {
-                                    onProgress(0.45f, "正在下载 v${manifest.version} ($mbDone MB)")
+                                    onProgress(0.45f, AppI18n.tr("正在下载 v${manifest.version} ($mbDone MB)", "Downloading v${manifest.version} ($mbDone MB)"))
                                 }
                             }
                         }
@@ -694,20 +726,20 @@ class AgyUpdater(private val context: Context) {
                 conn.disconnect()
             }
 
-            onProgress(0.88f, "正在校验 SHA-512 完整性...")
+            onProgress(0.88f, AppI18n.tr("正在校验 SHA-512 完整性...", "Verifying SHA-512 integrity..."))
             if (manifest.sha512.isNotBlank()) {
                 val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!actualHex.equals(manifest.sha512.trim(), ignoreCase = true)) {
-                    error("SHA-512 校验不匹配，已中止安装")
+                    error(AppI18n.tr("SHA-512 校验不匹配，已中止安装", "SHA-512 checksum mismatch; installation aborted"))
                 }
             }
 
-            onProgress(0.92f, "正在解压 CLI 内核...")
+            onProgress(0.92f, AppI18n.tr("正在解压 CLI 内核...", "Extracting CLI kernel..."))
             extractLargestElfFromTarGz(tmpArchive, tmpBin)
             tmpBin.setReadable(true, false)
             tmpBin.setExecutable(true, false)
 
-            onProgress(0.97f, "正在校验新内核...")
+            onProgress(0.97f, AppI18n.tr("正在校验新内核...", "Verifying new kernel..."))
             val checkProc = ProcessBuilder("/system/bin/linker64", tmpBin.absolutePath, "--version")
                 .redirectErrorStream(true)
                 .start()
@@ -715,10 +747,10 @@ class AgyUpdater(private val context: Context) {
             val finished = checkProc.waitFor(10, TimeUnit.SECONDS)
             if (!finished) {
                 checkProc.destroyForcibly()
-                error("新内核启动自检超时")
+                error(AppI18n.tr("新内核启动自检超时", "New kernel self-check timed out"))
             }
             if (checkProc.exitValue() != 0) {
-                error("新内核自检失败 (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}")
+                error(AppI18n.tr("新内核自检失败 (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}", "New kernel self-check failed (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}"))
             }
 
             // Preserve currently installed hot-updated binary as one-step rollback backup
@@ -747,7 +779,7 @@ class AgyUpdater(private val context: Context) {
                 targetBin.setExecutable(true, false)
             }
             targetVer.writeText(manifest.version)
-            onProgress(1.0f, "更新完成")
+            onProgress(1.0f, AppI18n.tr("更新完成", "Update complete"))
             Result.success(manifest.version)
         } catch (e: Exception) {
             runCatching { tmpBin.delete() }
@@ -771,7 +803,7 @@ class AgyUpdater(private val context: Context) {
 
                 if (isRegular && size >= 4L && size > bestSize) {
                     val magic = ByteArray(4)
-                    if (!readExact(gis, magic, 4)) error("压缩包损坏：提前结束")
+                    if (!readExact(gis, magic, 4)) error(AppI18n.tr("压缩包损坏：提前结束", "Corrupted archive: unexpected end of file"))
                     val isElf = magic[0] == 0x7F.toByte() &&
                         magic[1] == 'E'.code.toByte() &&
                         magic[2] == 'L'.code.toByte() &&
@@ -784,7 +816,7 @@ class AgyUpdater(private val context: Context) {
                             while (remaining > 0L) {
                                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
                                 val n = gis.read(buf, 0, toRead)
-                                if (n <= 0) error("压缩包损坏：ELF 数据截断")
+                                if (n <= 0) error(AppI18n.tr("压缩包损坏：ELF 数据截断", "Corrupted archive: truncated ELF data"))
                                 out.write(buf, 0, n)
                                 remaining -= n
                             }
@@ -801,7 +833,7 @@ class AgyUpdater(private val context: Context) {
             }
         }
         if (bestSize < 10L * 1024L * 1024L || !destFile.exists()) {
-            error("未在安装包中找到有效的 ARM64 ELF 可执行文件")
+            error(AppI18n.tr("未在安装包中找到有效的 ARM64 ELF 可执行文件", "No valid ARM64 ELF binary found in archive"))
         }
     }
 

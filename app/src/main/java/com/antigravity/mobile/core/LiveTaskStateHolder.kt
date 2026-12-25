@@ -15,7 +15,7 @@ data class LiveToolStep(
 
 data class LiveTaskSnapshot(
     val isRunning: Boolean = false,
-    val shortStatus: String = "就绪",
+    val shortStatus: String = AppI18n.tr("就绪", "Ready"),
     val startedAtMs: Long = 0L,
     val thoughtText: String = "",
     val toolSteps: List<LiveToolStep> = emptyList(),
@@ -96,11 +96,11 @@ object LiveTaskStateHolder {
     }
 
     fun startTurn(userPrompt: String) {
-        val cleanSummary = userPrompt.trim().replace('\n', ' ').ifEmpty { "处理附件中" }.take(40)
+        val cleanSummary = userPrompt.trim().replace('\n', ' ').ifEmpty { AppI18n.tr("处理附件中", "Processing attachments") }.take(40)
         val prev = _state.value
         _state.value = LiveTaskSnapshot(
             isRunning = true,
-            shortStatus = "思考中",
+            shortStatus = AppI18n.tr("思考中", "Thinking"),
             startedAtMs = System.currentTimeMillis(),
             thoughtText = "",
             toolSteps = emptyList(),
@@ -119,7 +119,7 @@ object LiveTaskStateHolder {
         _state.update { cur ->
             val combined = (cur.thoughtText + chunk).takeLast(4000)
             cur.copy(
-                shortStatus = if (cur.toolSteps.any { !it.isDone }) cur.shortStatus else "思考中",
+                shortStatus = if (cur.toolSteps.any { !it.isDone }) cur.shortStatus else AppI18n.tr("思考中", "Thinking"),
                 thoughtText = combined,
                 progress = cur.progress.coerceAtLeast(30)
             )
@@ -149,7 +149,7 @@ object LiveTaskStateHolder {
                 (cur.toolSteps + nextStep).takeLast(30)
             }
             cur.copy(
-                shortStatus = "执行中",
+                shortStatus = AppI18n.tr("执行中", "Running"),
                 toolSteps = updatedList,
                 summaryText = friendly,
                 progress = cur.progress.coerceAtLeast(55)
@@ -177,11 +177,11 @@ object LiveTaskStateHolder {
         }
     }
 
-    fun finishTurn(summary: String = "点击查看回复") {
+    fun finishTurn(summary: String = AppI18n.tr("点击查看回复", "Tap to view reply")) {
         _state.update { cur ->
             cur.copy(
                 isRunning = false,
-                shortStatus = "回答完毕",
+                shortStatus = AppI18n.tr("回答完毕", "Done"),
                 toolSteps = cur.toolSteps.map { it.copy(isDone = true) },
                 summaryText = summary,
                 progress = 100
@@ -193,9 +193,9 @@ object LiveTaskStateHolder {
         _state.update { cur ->
             cur.copy(
                 isRunning = false,
-                shortStatus = "已停止",
+                shortStatus = AppI18n.tr("已停止", "Stopped"),
                 toolSteps = cur.toolSteps.map { it.copy(isDone = true) },
-                summaryText = "已手动停止"
+                summaryText = AppI18n.tr("已手动停止", "Stopped manually")
             )
         }
     }
@@ -262,31 +262,31 @@ object LiveTaskStateHolder {
             return when (action) {
                 "open" -> {
                     val target = rest.split(Regex("\\s+")).firstOrNull { it != "--vd" }?.trim('"', '\'').orEmpty()
-                    if (target.isNotEmpty()) "打开 ${target.substringAfterLast('/')}" else "打开应用"
+                    if (target.isNotEmpty()) AppI18n.tr("打开 ${target.substringAfterLast('/')}", "Open ${target.substringAfterLast('/')}") else AppI18n.tr("打开应用", "Open app")
                 }
-                "url" -> "打开链接"
-                "shot" -> if (lower.contains("--app")) "透视底层画面" else "查看屏幕画面"
-                "tree" -> "读取界面控件"
-                "click" -> "穿透点击控件"
-                "scroll-node" -> "穿透滚动页面"
-                "tap", "tap-norm" -> "点击屏幕"
+                "url" -> AppI18n.tr("打开链接", "Open URL")
+                "shot" -> if (lower.contains("--app")) AppI18n.tr("透视底层画面", "Capture app layer") else AppI18n.tr("查看屏幕画面", "Capture screen")
+                "tree" -> AppI18n.tr("读取界面控件", "Read UI tree")
+                "click" -> AppI18n.tr("穿透点击控件", "Click UI node")
+                "scroll-node" -> AppI18n.tr("穿透滚动页面", "Scroll UI node")
+                "tap", "tap-norm" -> AppI18n.tr("点击屏幕", "Tap screen")
                 "type" -> {
                     val txt = rest.removeSuffix("--vd").trim().trim('"', '\'').take(16)
-                    if (txt.isNotEmpty()) "输入：$txt" else "输入文字"
+                    if (txt.isNotEmpty()) AppI18n.tr("输入：$txt", "Type: $txt") else AppI18n.tr("输入文字", "Type text")
                 }
-                "scroll", "swipe" -> "滑动页面"
-                "apps" -> "查找应用"
-                "key" -> "按键操作"
-                "vd" -> if (rest.contains("to-front")) "切回主屏" else "调度后台屏"
-                "sys" -> "调节系统设置"
-                else -> "操控手机 ($action)"
+                "scroll", "swipe" -> AppI18n.tr("滑动页面", "Swipe screen")
+                "apps" -> AppI18n.tr("查找应用", "List apps")
+                "key" -> AppI18n.tr("按键操作", "Press key")
+                "vd" -> if (rest.contains("to-front")) AppI18n.tr("切回主屏", "Switch to main display") else AppI18n.tr("调度后台屏", "Manage virtual display")
+                "sys" -> AppI18n.tr("调节系统设置", "Adjust system setting")
+                else -> AppI18n.tr("操控手机 ($action)", "Control device ($action)")
             }
         }
 
         if ((lower.contains("read_file") || kind.equals("read", ignoreCase = true) || title.contains("File", ignoreCase = true)) &&
             (lower.contains("screen.jpg") || lower.contains("vd_shot.jpg") || lower.contains("/tmp/"))
         ) {
-            return "分析屏幕截图"
+            return AppI18n.tr("分析屏幕截图", "Inspect screenshot")
         }
 
         val cleanTitle = title
@@ -294,16 +294,16 @@ object LiveTaskStateHolder {
             .replace("/data/adb/agy-root/tmp/", "")
             .replace("/data/adb/agy-root/", "")
             .trim()
-        return cleanTitle.ifEmpty { kind.ifEmpty { "执行工具" } }.take(28)
+        return cleanTitle.ifEmpty { kind.ifEmpty { AppI18n.tr("执行工具", "Run tool") } }.take(28)
     }
 
     fun buildCapsuleLines(snap: LiveTaskSnapshot): Pair<String, String> {
         val stepCount = snap.toolSteps.size
         if (!snap.isRunning) {
-            return "Antigravity · ${snap.shortStatus}" to snap.summaryText.ifBlank { "点击查看回复" }
+            return "Antigravity · ${snap.shortStatus}" to snap.summaryText.ifBlank { AppI18n.tr("点击查看回复", "Tap to view reply") }
         }
         val title = if (snap.isRunning && stepCount > 0) {
-            "Antigravity · ${snap.shortStatus} (${stepCount}步)"
+            AppI18n.tr("Antigravity · ${snap.shortStatus} (${stepCount}步)", "Antigravity · ${snap.shortStatus} ($stepCount steps)")
         } else {
             "Antigravity · ${snap.shortStatus}"
         }
@@ -325,7 +325,7 @@ object LiveTaskStateHolder {
             recentTools.isNotEmpty() && lastThought.isNotEmpty() -> "$recentTools\n💭 $lastThought"
             recentTools.isNotEmpty() -> recentTools
             lastThought.isNotEmpty() -> "💭 $lastThought"
-            else -> snap.summaryText.ifBlank { "点击查看实时思维与工具链" }
+            else -> snap.summaryText.ifBlank { AppI18n.tr("点击查看实时思维与工具链", "Tap to view live thinking & tools") }
         }
         return title to body
     }

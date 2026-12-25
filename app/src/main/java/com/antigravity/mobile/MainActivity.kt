@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -31,8 +32,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.antigravity.mobile.core.AgyAccessibilityService
+import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.AppPrefs
 import com.antigravity.mobile.core.DevicePermissionHelper
+import com.antigravity.mobile.core.LocalAppLanguage
 import com.antigravity.mobile.core.ThemeMode
 import com.antigravity.mobile.ui.MainScreen
 import com.antigravity.mobile.ui.MainViewModel
@@ -72,6 +75,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppI18n.apply(AppPrefs(this).appLanguage)
+        com.antigravity.mobile.core.AgyEngineService.clearTaskDismissed()
         applyOverlayHandoffTransitionIfNeeded(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -109,6 +114,7 @@ class MainActivity : ComponentActivity() {
                 lightPalette = state.lightPalette,
                 darkPalette = state.darkPalette
             ) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalAppLanguage provides state.appLanguage) {
                 val revealAlpha = remember { Animatable(1f) }
                 LaunchedEffect(overlayRevealTick) {
                     if (overlayRevealTick > 0) {
@@ -129,6 +135,7 @@ class MainActivity : ComponentActivity() {
                         MainScreen(vm = viewModel)
                     }
                 }
+                }
             }
         }
     }
@@ -141,6 +148,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.antigravity.mobile.core.AgyEngineService.clearTaskDismissed()
         com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, true)
         if (AppPrefs(this).autoKeepAccessibility && AgyAccessibilityService.instance == null) {
             lifecycleScope.launch {
@@ -155,6 +163,16 @@ class MainActivity : ComponentActivity() {
             clearOverrideActivityTransition(OVERRIDE_TRANSITION_OPEN)
         }
         super.onPause()
+    }
+
+    override fun onStop() {
+        val focused = currentFocus ?: window?.decorView?.findFocus()
+        if (focused != null) {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+            focused.clearFocus()
+        }
+        super.onStop()
     }
 
     private fun applyOverlayHandoffTransitionIfNeeded(targetIntent: Intent?) {

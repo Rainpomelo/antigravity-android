@@ -111,6 +111,14 @@ class AgyCliManager(private val context: Context) {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val binSpec = AgyBinaryResolver.resolve(context)
+            if (!binSpec.isAvailable) {
+                error(
+                    AppI18n.tr(
+                        "当前为轻量升级包，尚未检测到本地 CLI 内核，请在「版本」中下载安装官方内核",
+                        "This is a lite build without a bundled CLI kernel. Download and install the official kernel under Versions."
+                    )
+                )
+            }
             val certFile = ensureCertFile()
             val proc = if (mode == ExecutionMode.ROOT) {
                 val execCmd = binSpec.commandPrefix.joinToString(" ") { shellEscape(it) }
@@ -180,13 +188,13 @@ class AgyCliManager(private val context: Context) {
                 }
             }
             if (!finished) {
-                error("命令执行超时 (${timeoutSec}s)")
+                error(AppI18n.tr("命令执行超时 (${timeoutSec}s)", "Command timed out (${timeoutSec}s)"))
             }
             val stdout = stripInitBanner(stdoutRaw)
             val stderr = stripInitBanner(stderrRaw)
             val rc = proc.exitValue()
             if (rc != 0) {
-                error(stderr.ifBlank { stdout.ifBlank { "执行失败 (exit=$rc)" } })
+                error(stderr.ifBlank { stdout.ifBlank { AppI18n.tr("执行失败 (exit=$rc)", "Execution failed (exit=$rc)") } })
             }
             stdout.ifBlank { stderr }
         }
@@ -225,7 +233,7 @@ class AgyCliManager(private val context: Context) {
                     val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
                     val out = p.inputStream.bufferedReader().readText()
                     val rc = p.waitFor()
-                    if (rc != 0) error(out.ifBlank { "Root 写入失败 (exit=$rc)" })
+                    if (rc != 0) error(out.ifBlank { AppI18n.tr("Root 写入失败 (exit=$rc)", "Root write failed (exit=$rc)") })
                 }
             }
         }
@@ -631,7 +639,7 @@ class AgyCliManager(private val context: Context) {
                 val script = "mkdir -p ${shellEscape("$base/$toDir")} && mv ${shellEscape("$base/$fromDir/$name")} ${shellEscape("$base/$toDir/$name")}"
                 val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
                 val out = p.inputStream.bufferedReader().readText()
-                if (p.waitFor() != 0) error(out.ifBlank { "切换技能状态失败" })
+                if (p.waitFor() != 0) error(out.ifBlank { AppI18n.tr("切换技能状态失败", "Failed to toggle skill state") })
             }
         }
     }
@@ -706,9 +714,9 @@ class AgyCliManager(private val context: Context) {
                     val wLower = windowRaw.lowercase()
                     val (wType, label) = when {
                         wLower.contains("five hour") || wLower.contains("5 hour") || wLower.contains("5h") ->
-                            "five_hour" to "每5小时剩余"
+                            "five_hour" to AppI18n.tr("每5小时剩余", "5-hour remaining")
                         wLower.contains("weekly") || wLower.contains("week") ->
-                            "weekly" to "每周剩余"
+                            "weekly" to AppI18n.tr("每周剩余", "Weekly remaining")
                         else -> "other" to windowRaw
                     }
                     groupsMap.getOrPut(groupName) { mutableListOf() }
@@ -718,8 +726,8 @@ class AgyCliManager(private val context: Context) {
 
         val groups = groupsMap.entries.map { (groupName, buckets) ->
             val display = when (groupName.trim().lowercase()) {
-                "gemini models" -> "Gemini 模型"
-                "claude and gpt models" -> "Claude / GPT 模型"
+                "gemini models" -> AppI18n.tr("Gemini 模型", "Gemini models")
+                "claude and gpt models" -> AppI18n.tr("Claude / GPT 模型", "Claude / GPT models")
                 else -> groupName
             }
             val five = buckets.firstOrNull { it.windowType == "five_hour" }
@@ -959,15 +967,15 @@ class AgyCliManager(private val context: Context) {
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val clean = rawPath.removePrefix("file://").trim()
-            require(clean.startsWith("/") && !clean.contains("..")) { "无效文件路径" }
+            require(clean.startsWith("/") && !clean.contains("..")) { AppI18n.tr("无效文件路径", "Invalid file path") }
             val direct = File(clean)
             if (direct.isFile && direct.canRead()) {
                 val len = direct.length()
-                require(len in 1L..maxBytes) { "文件大小超出预览限制" }
+                require(len in 1L..maxBytes) { AppI18n.tr("文件大小超出预览限制", "File size exceeds preview limit") }
                 return@runCatching direct
             }
             if (mode != ExecutionMode.ROOT) {
-                error("文件不存在或无读取权限：$clean")
+                error(AppI18n.tr("文件不存在或无读取权限：$clean", "File not found or unreadable: $clean"))
             }
             val cacheDir = File(context.cacheDir, "media_preview").apply { mkdirs() }
             // Keep cache tidy (drop files older than 24h)
@@ -988,8 +996,13 @@ class AgyCliManager(private val context: Context) {
             ).start()
             val sizeStr = sizeProc.inputStream.bufferedReader().readText().trim()
             sizeProc.waitFor(8, TimeUnit.SECONDS)
-            val fileSize = sizeStr.toLongOrNull() ?: error("文件不存在：$clean")
-            require(fileSize in 1L..maxBytes) { "文件过大（${fileSize / (1024 * 1024)} MB），请用外部播放器打开" }
+            val fileSize = sizeStr.toLongOrNull() ?: error(AppI18n.tr("文件不存在：$clean", "File not found: $clean"))
+            require(fileSize in 1L..maxBytes) {
+                AppI18n.tr(
+                    "文件过大（${fileSize / (1024 * 1024)} MB），请用外部播放器打开",
+                    "File too large (${fileSize / (1024 * 1024)} MB); open it with an external player"
+                )
+            }
 
             if (!target.exists() || target.length() != fileSize) {
                 val cpProc = ProcessBuilder(
@@ -1000,7 +1013,7 @@ class AgyCliManager(private val context: Context) {
                 val ok = cpProc.waitFor(30, TimeUnit.SECONDS)
                 if (!ok || cpProc.exitValue() != 0 || !target.exists() || !target.canRead()) {
                     target.delete()
-                    error("读取 Root 目录文件失败：${cpErr.ifBlank { clean }}")
+                    error(AppI18n.tr("读取 Root 目录文件失败：${cpErr.ifBlank { clean }}", "Failed to read file from Root storage: ${cpErr.ifBlank { clean }}"))
                 }
             }
             target
@@ -1122,7 +1135,7 @@ class AgyCliManager(private val context: Context) {
                         val meta = if (pendingSubagentInputs.isNotEmpty()) pendingSubagentInputs.removeFirst() else Triple("", "", "")
                         subagents += SubagentRef(
                             conversationId = cId,
-                            role = meta.first.ifBlank { "子智能体" },
+                            role = meta.first.ifBlank { AppI18n.tr("子智能体", "Subagent") },
                             typeName = meta.second,
                             prompt = meta.third,
                             logPath = lPath
