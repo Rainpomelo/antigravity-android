@@ -1084,6 +1084,7 @@ fun MainScreen(vm: MainViewModel) {
                                                     msg = msg,
                                                     canRetry = canRetryNow,
                                                     onRetry = { vm.retryAssistantMessage(msg.id) },
+                                                    autoExpandThinking = state.autoExpandThinking,
                                                     executionMode = state.mode,
                                                     sessionId = state.currentSessionId,
                                                     onInspectSubagent = { inspectedSubagent = it }
@@ -1115,6 +1116,26 @@ fun MainScreen(vm: MainViewModel) {
                             )
                         }
                         }
+
+                    // Non-blocking elicitation card inline above composer so chat above remains scrollable
+                    var cachedElicitation by remember { mutableStateOf<com.antigravity.mobile.core.ElicitationRequest?>(null) }
+                    LaunchedEffect(state.pendingElicitation) {
+                        if (state.pendingElicitation != null) cachedElicitation = state.pendingElicitation
+                    }
+                    AnimatedVisibility(
+                        visible = state.pendingElicitation != null,
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                    ) {
+                        val activeReq = state.pendingElicitation ?: cachedElicitation
+                        activeReq?.let { req ->
+                            ElicitationComposerCard(
+                                req = req,
+                                onSubmit = { content -> vm.respondElicitation("accept", content) },
+                                onCancel = { vm.respondElicitation("cancel", null) }
+                            )
+                        }
+                    }
 
                     // Slash commands auto-popup (only when typing /...)
                     AnimatedVisibility(
@@ -2130,14 +2151,6 @@ fun MainScreen(vm: MainViewModel) {
         PermissionApprovalDialog(req = req, onSelect = { vm.respondPermission(it) })
     }
 
-    state.pendingElicitation?.let { req ->
-        ElicitationFormDialog(
-            req = req,
-            onSubmit = { content -> vm.respondElicitation("accept", content) },
-            onCancel = { vm.respondElicitation("cancel", null) }
-        )
-    }
-
     if (showCwdDialog) {
         WorkspaceDialog(
             current = state.workspaceCwd,
@@ -2242,6 +2255,7 @@ fun MainScreen(vm: MainViewModel) {
                     onToggleDynamicColor = { vm.setUseDynamicColor(it) },
                     onToggleAlwaysShowSuperIsland = { vm.setAlwaysShowSuperIsland(it) },
                     onToggleShowContextIndicator = { vm.setShowContextIndicator(it) },
+                    onToggleAutoExpandThinking = { vm.setAutoExpandThinking(it) },
                     onOverlayConflictModeChange = { vm.setOverlayConflictMode(it) },
                     onVoiceTriggerModeChange = { vm.setVoiceTriggerMode(it) },
                     onLightPaletteChange = { vm.setLightPalette(it) },

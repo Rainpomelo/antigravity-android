@@ -69,6 +69,7 @@ data class MainUiState(
     val useDynamicColor: Boolean = false,
     val alwaysShowSuperIsland: Boolean = false,
     val showContextIndicator: Boolean = true,
+    val autoExpandThinking: Boolean = false,
     val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.WARN_CLOSE,
     val voiceTriggerMode: VoiceTriggerMode = VoiceTriggerMode.HOLD_TO_TALK,
     val lightPalette: ModeColorPalette = ModeColorPalette(),
@@ -127,6 +128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             useDynamicColor = prefs.useDynamicColor,
             alwaysShowSuperIsland = prefs.alwaysShowSuperIsland,
             showContextIndicator = prefs.showContextIndicator,
+            autoExpandThinking = prefs.autoExpandThinking,
             overlayConflictMode = prefs.getOverlayConflictMode(initialMode),
             voiceTriggerMode = prefs.voiceTriggerMode,
             lightPalette = prefs.lightPalette,
@@ -1991,7 +1993,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             mappedMessages
                         }
                         // Hydrate invoke_subagent conversationId/logAbsoluteUri stripped by agy acp replay
-                        val nextMessages = if (transcriptMeta.subagents.isNotEmpty()) {
+                        val hydratedMessages = if (transcriptMeta.subagents.isNotEmpty()) {
                             val remainingRefs = transcriptMeta.subagents.toMutableList()
                             splitMessages.map { msg ->
                                 if (msg !is ChatMessage.AssistantMessage || remainingRefs.isEmpty()) {
@@ -2025,6 +2027,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         } else {
                             splitMessages
+                        }
+                        val savedElicitations = prefs.loadSessionElicitationSteps(session.sessionId)
+                        val nextMessages = if (savedElicitations.isNotEmpty()) {
+                            mergePersistedElicitationSteps(hydratedMessages, savedElicitations)
+                        } else {
+                            hydratedMessages
                         }
                         if (replayGeneration == gen) {
                             replayingHistory = false
@@ -3119,7 +3127,160 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun respondElicitation(action: String, content: Map<String, Any>? = null) {
         val req = _uiState.value.pendingElicitation ?: return
         _uiState.update { it.copy(pendingElicitation = null) }
+        val stepBlock = buildElicitationToolCallBlock(req, action, content)
+        upsertToolCall(stepBlock)
+        val st = _uiState.value
+        persistElicitationStep(st.currentSessionId, st.messages, req, stepBlock)
         client.respondElicitation(req.rpcId, action, content)
+    }
+
+    private fun persistElicitationStep(
+        sessionId: String?,
+        messages: List<ChatMessage>,
+        req: ElicitationRequest,
+        stepBlock: AssistantBlock.ToolCallBlock
+    ) {
+        val sid = sessionId?.trim().orEmpty()
+        if (sid.isEmpty()) return
+        var aIdx = -1
+        var foundAIdx = -1
+        var foundBIdx = -1
+        for (m in messages) {
+            if (m !is ChatMessage.AssistantMessage) continue
+            aIdx++
+            val bi = m.blocks.indexOfLast {
+                it is AssistantBlock.ToolCallBlock && it.toolCallId == stepBlock.toolCallId
+            }
+            if (bi >= 0) {
+                foundAIdx = aIdx
+                foundBIdx = bi
+            }
+        }
+        val hint = req.fields
+            .firstOrNull { !isOtherFreeformField(it) }
+            ?.title?.trim().orEmpty()
+            .ifBlank { if (isBoilerplateElicitationMessage(req.message)) "" else req.message.trim() }
+            .take(60)
+        prefs.appendSessionElicitationStep(
+            sid,
+            PersistedElicitationStep(
+                toolCallId = stepBlock.toolCallId,
+                title = stepBlock.title,
+                status = stepBlock.status,
+                input = stepBlock.input,
+                output = stepBlock.output,
+                assistantIndex = foundAIdx,
+                blockIndex = foundBIdx,
+                afterAskToolHint = hint,
+                timestampMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private fun mergePersistedElicitationSteps(
+        messages: List<ChatMessage>,
+        savedSteps: List<PersistedElicitationStep>
+    ): List<ChatMessage> {
+        val mutable = messages.toMutableList()
+        val assistantListIndices = mutable.indices.filter { mutable[it] is ChatMessage.AssistantMessage }
+        if (assistantListIndices.isEmpty()) return messages
+
+        val existingIds = mutable.flatMap { msg ->
+            (msg as? ChatMessage.AssistantMessage)?.blocks.orEmpty()
+                .filterIsInstance<AssistantBlock.ToolCallBlock>()
+                .map { it.toolCallId }
+        }.toMutableSet()
+
+        savedSteps.sortedBy { it.timestampMs }.forEach { step ->
+            if (!existingIds.add(step.toolCallId)) return@forEach
+            // Keep replayed timestamps at 0L so ActivityTimelineGroup falls back to saved turn durationMs
+            val restoredBlock = AssistantBlock.ToolCallBlock(
+                toolCallId = step.toolCallId,
+                title = step.title,
+                kind = "elicitation",
+                status = step.status,
+                input = step.input,
+                output = step.output,
+                startedAtMs = 0L,
+                durationMs = 0L
+            )
+
+            var targetListIdx = -1
+            var insertBlockIdx = -1
+            val normHint = step.afterAskToolHint.replace(Regex("""\s+"""), " ").trim()
+            if (normHint.isNotEmpty()) {
+                val orderedSearch = buildList {
+                    assistantListIndices.getOrNull(step.assistantIndex)?.let { add(it) }
+                    assistantListIndices.forEach { if (it !in this) add(it) }
+                }
+                for (mi in orderedSearch) {
+                    val m = mutable[mi] as? ChatMessage.AssistantMessage ?: continue
+                    val matchBi = m.blocks.indexOfLast { b ->
+                        if (b !is AssistantBlock.ToolCallBlock || b.kind.equals("elicitation", ignoreCase = true)) {
+                            false
+                        } else {
+                            val hay = "${b.title}\n${b.input}\n${b.output}".replace(Regex("""\s+"""), " ")
+                            val isAsk = hay.contains("ask_question", ignoreCase = true)
+                            isAsk && hay.contains(normHint, ignoreCase = true)
+                        }
+                    }
+                    if (matchBi >= 0) {
+                        var pos = matchBi + 1
+                        while (pos < m.blocks.size &&
+                            (m.blocks[pos] as? AssistantBlock.ToolCallBlock)?.kind.equals("elicitation", ignoreCase = true)
+                        ) {
+                            pos++
+                        }
+                        targetListIdx = mi
+                        insertBlockIdx = pos
+                        break
+                    }
+                }
+                // Fallback match without requiring "ask_question" token if CLI replay renamed the tool title
+                if (targetListIdx < 0) {
+                    for (mi in orderedSearch) {
+                        val m = mutable[mi] as? ChatMessage.AssistantMessage ?: continue
+                        val matchBi = m.blocks.indexOfLast { b ->
+                            if (b !is AssistantBlock.ToolCallBlock || b.kind.equals("elicitation", ignoreCase = true)) {
+                                false
+                            } else {
+                                val hay = "${b.title}\n${b.input}".replace(Regex("""\s+"""), " ")
+                                hay.contains(normHint, ignoreCase = true)
+                            }
+                        }
+                        if (matchBi >= 0) {
+                            var pos = matchBi + 1
+                            while (pos < m.blocks.size &&
+                                (m.blocks[pos] as? AssistantBlock.ToolCallBlock)?.kind.equals("elicitation", ignoreCase = true)
+                            ) {
+                                pos++
+                            }
+                            targetListIdx = mi
+                            insertBlockIdx = pos
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (targetListIdx < 0) {
+                targetListIdx = assistantListIndices.getOrNull(step.assistantIndex)
+                    ?: assistantListIndices.last()
+                val targetMsg = mutable[targetListIdx] as ChatMessage.AssistantMessage
+                insertBlockIdx = if (step.blockIndex >= 0) {
+                    step.blockIndex.coerceIn(0, targetMsg.blocks.size)
+                } else {
+                    targetMsg.blocks.size
+                }
+            }
+
+            val targetMsg = mutable[targetListIdx] as ChatMessage.AssistantMessage
+            val updatedBlocks = targetMsg.blocks.toMutableList().apply {
+                add(insertBlockIdx.coerceIn(0, size), restoredBlock)
+            }
+            mutable[targetListIdx] = targetMsg.copy(blocks = updatedBlocks)
+        }
+        return mutable
     }
 
     fun syncRootAuth() {
@@ -3636,6 +3797,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setShowContextIndicator(enabled: Boolean) {
         prefs.showContextIndicator = enabled
         _uiState.update { it.copy(showContextIndicator = enabled) }
+    }
+
+    fun setAutoExpandThinking(enabled: Boolean) {
+        prefs.autoExpandThinking = enabled
+        _uiState.update { it.copy(autoExpandThinking = enabled) }
     }
 
     fun setOverlayConflictMode(mode: OverlayConflictMode) {

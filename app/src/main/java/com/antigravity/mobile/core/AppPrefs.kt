@@ -79,6 +79,18 @@ data class ModeColorPalette(
         get() = presetId == "default" && accentArgb == 0L && bgArgb == 0L && surfaceArgb == 0L
 }
 
+data class PersistedElicitationStep(
+    val toolCallId: String,
+    val title: String,
+    val status: String,
+    val input: String,
+    val output: String,
+    val assistantIndex: Int,
+    val blockIndex: Int = -1,
+    val afterAskToolHint: String = "",
+    val timestampMs: Long = 0L
+)
+
 class AppPrefs(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("agy_mobile_prefs", Context.MODE_PRIVATE)
@@ -147,6 +159,10 @@ class AppPrefs(context: Context) {
     var showContextIndicator: Boolean
         get() = prefs.getBoolean("show_context_indicator", true)
         set(value) = prefs.edit().putBoolean("show_context_indicator", value).apply()
+
+    var autoExpandThinking: Boolean
+        get() = prefs.getBoolean("auto_expand_thinking", false)
+        set(value) = prefs.edit().putBoolean("auto_expand_thinking", value).apply()
 
     var autoKeepAccessibility: Boolean
         get() = prefs.getBoolean("auto_keep_accessibility", true)
@@ -640,6 +656,72 @@ class AppPrefs(context: Context) {
             .apply()
     }
 
+    fun loadSessionElicitationSteps(sessionId: String): List<PersistedElicitationStep> {
+        val sid = sessionId.trim()
+        if (sid.isEmpty()) return emptyList()
+        val raw = prefs.getString("session_elicitation_steps_map", null) ?: return emptyList()
+        return runCatching {
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray(sid) ?: return emptyList()
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    if (id.isEmpty()) continue
+                    add(
+                        PersistedElicitationStep(
+                            toolCallId = id,
+                            title = obj.optString("title"),
+                            status = obj.optString("status", "completed"),
+                            input = obj.optString("input"),
+                            output = obj.optString("output"),
+                            assistantIndex = obj.optInt("assistantIndex", -1),
+                            blockIndex = obj.optInt("blockIndex", -1),
+                            afterAskToolHint = obj.optString("hint"),
+                            timestampMs = obj.optLong("ts", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun appendSessionElicitationStep(sessionId: String, step: PersistedElicitationStep) {
+        val sid = sessionId.trim()
+        if (sid.isEmpty() || step.toolCallId.isBlank()) return
+        val root = runCatching {
+            JSONObject(prefs.getString("session_elicitation_steps_map", "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+        val existing = root.optJSONArray(sid) ?: JSONArray()
+        val kept = mutableListOf<JSONObject>()
+        for (i in 0 until existing.length()) {
+            val obj = existing.optJSONObject(i) ?: continue
+            if (obj.optString("id") != step.toolCallId) kept.add(obj)
+        }
+        kept.add(JSONObject().apply {
+            put("id", step.toolCallId)
+            put("title", step.title.take(240))
+            put("status", step.status.ifBlank { "completed" })
+            put("input", step.input.take(2000))
+            put("output", step.output.take(2000))
+            put("assistantIndex", step.assistantIndex)
+            put("blockIndex", step.blockIndex)
+            put("hint", step.afterAskToolHint.take(80))
+            put("ts", step.timestampMs)
+        })
+        val nextArr = JSONArray()
+        kept.takeLast(30).forEach { nextArr.put(it) }
+        root.remove(sid)
+        root.put(sid, nextArr)
+        val keys = root.keys().asSequence().toList()
+        if (keys.size > 60) {
+            keys.take(keys.size - 60).forEach { root.remove(it) }
+        }
+        prefs.edit()
+            .putString("session_elicitation_steps_map", root.toString())
+            .apply()
+    }
+
     fun removeSessionUsageStats(sessionId: String) {
         val sid = sessionId.trim()
         if (sid.isEmpty()) return
@@ -658,6 +740,14 @@ class AppPrefs(context: Context) {
             if (root != null && root.has(sid)) {
                 root.remove(sid)
                 editor.putString("session_turn_durations_map", root.toString())
+                dirty = true
+            }
+        }
+        prefs.getString("session_elicitation_steps_map", null)?.let { raw ->
+            val root = runCatching { JSONObject(raw) }.getOrNull()
+            if (root != null && root.has(sid)) {
+                root.remove(sid)
+                editor.putString("session_elicitation_steps_map", root.toString())
                 dirty = true
             }
         }

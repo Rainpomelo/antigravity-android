@@ -104,6 +104,7 @@ fun SettingsScreen(
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
     onToggleShowContextIndicator: (Boolean) -> Unit,
+    onToggleAutoExpandThinking: (Boolean) -> Unit = {},
     onOverlayConflictModeChange: (OverlayConflictMode) -> Unit,
     onVoiceTriggerModeChange: (VoiceTriggerMode) -> Unit,
     onLightPaletteChange: (ModeColorPalette) -> Unit,
@@ -418,6 +419,8 @@ fun SettingsScreen(
                         onToggleAlwaysShowSuperIsland = onToggleAlwaysShowSuperIsland,
                         showContextIndicator = uiState.showContextIndicator,
                         onToggleShowContextIndicator = onToggleShowContextIndicator,
+                        autoExpandThinking = uiState.autoExpandThinking,
+                        onToggleAutoExpandThinking = onToggleAutoExpandThinking,
                         isRootMode = uiState.mode == ExecutionMode.ROOT,
                         overlayConflictMode = uiState.overlayConflictMode,
                         onOverlayConflictModeChange = onOverlayConflictModeChange,
@@ -880,6 +883,8 @@ private fun GeneralTab(
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
     showContextIndicator: Boolean,
     onToggleShowContextIndicator: (Boolean) -> Unit,
+    autoExpandThinking: Boolean,
+    onToggleAutoExpandThinking: (Boolean) -> Unit,
     isRootMode: Boolean,
     overlayConflictMode: OverlayConflictMode,
     onOverlayConflictModeChange: (OverlayConflictMode) -> Unit,
@@ -1027,6 +1032,13 @@ private fun GeneralTab(
                     subtitle = trUi("在输入栏显示上下文百分比圆环，关闭后仍可用 /context 查看", "Show context usage ring in the input bar (/context still works when off)"),
                     checked = showContextIndicator,
                     onCheckedChange = onToggleShowContextIndicator
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = trUi("运行时自动展开思考链", "Auto-expand Thinking While Running"),
+                    subtitle = trUi("开启后运行中自动展开思考链与步骤，关闭后保持折叠", "Expand thoughts and steps while running; keep collapsed when off"),
+                    checked = autoExpandThinking,
+                    onCheckedChange = onToggleAutoExpandThinking
                 )
                 Hairline()
                 SettingValueRow(

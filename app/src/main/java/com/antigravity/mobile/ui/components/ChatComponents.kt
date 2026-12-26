@@ -41,11 +41,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -60,6 +62,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -78,6 +81,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -548,7 +552,7 @@ private fun formatActivityDuration(durationMs: Long): String {
 }
 
 private enum class ToolCategory {
-    READ, EDIT, DELETE, SEARCH, LIST, COMMAND, WEB, PHONE, MCP, OTHER
+    READ, EDIT, DELETE, SEARCH, LIST, COMMAND, WEB, PHONE, MCP, USER_INPUT, OTHER
 }
 
 private data class ToolPresentation(
@@ -802,6 +806,24 @@ private fun presentToolCall(tc: AssistantBlock.ToolCallBlock): ToolPresentation 
     val added = countNonEmptyLines(tc.diffNew)
     val removed = countNonEmptyLines(tc.diffOld)
 
+    // 0. User elicitation / Q&A input recorded inside execution steps
+    if (kindLower == "elicitation") {
+        val isCanceled = statusLower == "canceled" || statusLower == "cancelled"
+        val verbText = if (isCanceled) {
+            AppI18n.tr("已取消补充", "Canceled")
+        } else {
+            AppI18n.tr("已补充", "Answered")
+        }
+        return ToolPresentation(
+            category = ToolCategory.USER_INPUT,
+            verb = verbText,
+            target = titleTrimmed.ifEmpty { AppI18n.tr("补充信息", "User input") },
+            isRunning = isRunning,
+            isFailed = isFailed,
+            useMonoTarget = false
+        )
+    }
+
     // 1. Diff / Edit tool calls
     if (tc.diffPath.isNotBlank()) {
         val base = basenameOfPath(tc.diffPath)
@@ -934,6 +956,7 @@ private fun toolCategoryIcon(cat: ToolCategory): ImageVector = when (cat) {
     ToolCategory.WEB -> Icons.Rounded.Language
     ToolCategory.PHONE -> Icons.Rounded.Smartphone
     ToolCategory.MCP -> Icons.Rounded.Extension
+    ToolCategory.USER_INPUT -> Icons.Rounded.QuestionAnswer
     ToolCategory.OTHER -> Icons.Rounded.Build
 }
 
@@ -956,10 +979,21 @@ private fun buildActivitySummary(
         val stepText = listOf(active.verb, active.target).filter { it.isNotBlank() }.joinToString(" ")
         return if (durText.isNotEmpty()) "${stepText.take(22)} · $durText" else "$stepText…"
     }
-    if (isActivelyStreaming) {
-        return if (durText.isNotEmpty()) AppI18n.tr("已运行 $durText", "Running · $durText") else AppI18n.tr("正在执行…", "Running…")
-    }
     val total = presentations.size
+    if (isActivelyStreaming) {
+        return when {
+            total > 0 && durText.isNotEmpty() -> AppI18n.tr(
+                "已执行 $total 步 · $durText",
+                "$total ${if (total == 1) "step" else "steps"} · $durText"
+            )
+            total > 0 -> AppI18n.tr(
+                "已执行 $total 步",
+                "$total ${if (total == 1) "step" else "steps"}"
+            )
+            durText.isNotEmpty() -> AppI18n.tr("已思考 $durText", "Thinking · $durText")
+            else -> AppI18n.tr("正在执行…", "Running…")
+        }
+    }
     if (total == 0) {
         return if (durText.isNotEmpty()) AppI18n.tr("已思考 $durText", "Thought for $durText") else AppI18n.tr("思考过程", "Thoughts")
     }
@@ -967,12 +1001,14 @@ private fun buildActivitySummary(
     val readCount = presentations.count { it.category == ToolCategory.READ || it.category == ToolCategory.LIST }
     val searchCount = presentations.count { it.category == ToolCategory.SEARCH }
     val cmdCount = presentations.count { it.category == ToolCategory.COMMAND || it.category == ToolCategory.PHONE }
+    val inputCount = presentations.count { it.category == ToolCategory.USER_INPUT }
 
     val breakdown = buildList {
         if (readCount > 0) add(AppI18n.tr("$readCount 文件", if (readCount == 1) "1 file" else "$readCount files"))
         if (searchCount > 0) add(AppI18n.tr("$searchCount 搜索", if (searchCount == 1) "1 search" else "$searchCount searches"))
         if (editCount > 0) add(AppI18n.tr("$editCount 修改", if (editCount == 1) "1 edit" else "$editCount edits"))
         if (cmdCount > 0) add(AppI18n.tr("$cmdCount 命令", if (cmdCount == 1) "1 cmd" else "$cmdCount cmds"))
+        if (inputCount > 0) add(AppI18n.tr("$inputCount 补充", if (inputCount == 1) "1 input" else "$inputCount inputs"))
     }.take(2).joinToString(" · ")
 
     return buildString {
@@ -994,6 +1030,7 @@ fun AssistantMessageCard(
     canRetry: Boolean,
     onRetry: () -> Unit,
     defaultExpandTimeline: Boolean = false,
+    autoExpandThinking: Boolean = defaultExpandTimeline,
     showActionRow: Boolean = true,
     executionMode: ExecutionMode = ExecutionMode.NORMAL,
     sessionId: String? = null,
@@ -1210,7 +1247,8 @@ fun AssistantMessageCard(
                                 } else singleBlock
                                 StandaloneThoughtCard(
                                     block = shownThought,
-                                    isActivelyStreaming = msg.isStreaming && isLastSegment && singleBlock.durationMs == 0L
+                                    isActivelyStreaming = msg.isStreaming && isLastSegment && singleBlock.durationMs == 0L,
+                                    autoExpandWhileRunning = autoExpandThinking
                                 )
                             } else {
                                 val allowFallback = timelineSegIndices.size == 1 || segIdx == lastTimelineSegIdx
@@ -1225,7 +1263,8 @@ fun AssistantMessageCard(
                                     isActivelyStreaming = msg.isStreaming && isLastSegment,
                                     startedAtMs = segStartedAtMs,
                                     totalDurationMs = segDurationMs,
-                                    defaultExpanded = defaultExpandTimeline
+                                    defaultExpanded = defaultExpandTimeline,
+                                    autoExpandWhileRunning = autoExpandThinking
                                 )
                                 val segSubagents = remember(segment.blocks, parentSubagents) {
                                     val claimedIds = mutableSetOf<String>()
@@ -1325,10 +1364,19 @@ fun AssistantMessageCard(
 @Composable
 private fun StandaloneThoughtCard(
     block: AssistantBlock.ThoughtBlock,
-    isActivelyStreaming: Boolean
+    isActivelyStreaming: Boolean,
+    autoExpandWhileRunning: Boolean = false
 ) {
     val c = agyColors()
-    var expanded by remember { mutableStateOf(false) }
+    var userToggled by remember(block.startedAtMs) { mutableStateOf(false) }
+    var expanded by remember(block.startedAtMs) {
+        mutableStateOf(isActivelyStreaming && autoExpandWhileRunning)
+    }
+    LaunchedEffect(isActivelyStreaming, autoExpandWhileRunning) {
+        if (!userToggled) {
+            expanded = isActivelyStreaming && autoExpandWhileRunning
+        }
+    }
     var liveElapsedMs by remember(block.startedAtMs) {
         mutableLongStateOf(
             if (isActivelyStreaming && block.startedAtMs > 0L) {
@@ -1369,7 +1417,10 @@ private fun StandaloneThoughtCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = block.text.isNotBlank()) { expanded = !expanded }
+                .clickable(enabled = block.text.isNotBlank()) {
+                    userToggled = true
+                    expanded = !expanded
+                }
                 .padding(horizontal = 11.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -1439,10 +1490,19 @@ private fun StandaloneThoughtCard(
 @Composable
 private fun InlineThoughtNoteRow(
     block: AssistantBlock.ThoughtBlock,
-    isActivelyStreaming: Boolean
+    isActivelyStreaming: Boolean,
+    autoExpandWhileRunning: Boolean = false
 ) {
     val c = agyColors()
-    var expanded by remember { mutableStateOf(false) }
+    var userToggled by remember(block.startedAtMs) { mutableStateOf(false) }
+    var expanded by remember(block.startedAtMs) {
+        mutableStateOf(isActivelyStreaming && autoExpandWhileRunning)
+    }
+    LaunchedEffect(isActivelyStreaming, autoExpandWhileRunning) {
+        if (!userToggled) {
+            expanded = isActivelyStreaming && autoExpandWhileRunning
+        }
+    }
     val preview = remember(block.text) { thoughtPreviewLine(block.text) }
     val dur = formatActivityDuration(block.durationMs)
     val headline = when {
@@ -1457,7 +1517,10 @@ private fun InlineThoughtNoteRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = block.text.isNotBlank()) { expanded = !expanded }
+                .clickable(enabled = block.text.isNotBlank()) {
+                    userToggled = true
+                    expanded = !expanded
+                }
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -1537,11 +1600,18 @@ private fun ActivityTimelineGroup(
     isActivelyStreaming: Boolean,
     startedAtMs: Long,
     totalDurationMs: Long,
-    defaultExpanded: Boolean = false
+    defaultExpanded: Boolean = false,
+    autoExpandWhileRunning: Boolean = defaultExpanded
 ) {
     val c = agyColors()
-    var expanded by remember(isActivelyStreaming, defaultExpanded) {
-        mutableStateOf(isActivelyStreaming || defaultExpanded)
+    var userToggled by remember(startedAtMs) { mutableStateOf(false) }
+    var expanded by remember(startedAtMs) {
+        mutableStateOf(if (isActivelyStreaming) autoExpandWhileRunning else defaultExpanded)
+    }
+    LaunchedEffect(isActivelyStreaming, autoExpandWhileRunning, defaultExpanded) {
+        if (!userToggled) {
+            expanded = if (isActivelyStreaming) autoExpandWhileRunning else defaultExpanded
+        }
     }
     var liveElapsedMs by remember(startedAtMs) {
         mutableLongStateOf(
@@ -1600,7 +1670,10 @@ private fun ActivityTimelineGroup(
                     color = if (failCount > 0) c.red.copy(alpha = 0.45f) else c.border.copy(alpha = 0.72f),
                     shape = RoundedCornerShape(11.dp)
                 )
-                .clickable { expanded = !expanded }
+                .clickable {
+                    userToggled = true
+                    expanded = !expanded
+                }
                 .padding(horizontal = 10.dp, vertical = 6.5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -1690,7 +1763,8 @@ private fun ActivityTimelineGroup(
                     when (block) {
                         is AssistantBlock.ThoughtBlock -> InlineThoughtNoteRow(
                             block = block,
-                            isActivelyStreaming = isLastInRun && block.durationMs == 0L
+                            isActivelyStreaming = isLastInRun && block.durationMs == 0L,
+                            autoExpandWhileRunning = autoExpandWhileRunning
                         )
                         is AssistantBlock.ToolCallBlock -> {
                             val pr = presByToolId[block.toolCallId] ?: presentToolCall(block)
@@ -2337,10 +2411,12 @@ private fun ToolStepRow(
         tc.diffPath.isNotBlank() ||
         tc.output.isNotBlank()
 
+    val isCanceled = tc.status.equals("canceled", ignoreCase = true) || tc.status.equals("cancelled", ignoreCase = true)
     val iconTint = when {
         pres.isFailed -> c.red
         pres.isRunning -> c.accent
         pres.category == ToolCategory.EDIT -> c.accent
+        pres.category == ToolCategory.USER_INPUT && !isCanceled -> c.accent
         pres.category == ToolCategory.DELETE -> c.red.copy(alpha = 0.85f)
         else -> c.textMuted
     }
@@ -2470,6 +2546,69 @@ private fun ToolStepRow(
                     .background(c.codeBg.copy(alpha = if (c.isDark) 0.94f else 0.98f))
                     .border(0.6.dp, c.border.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
             ) {
+                if (pres.category == ToolCategory.USER_INPUT) {
+                    if (tc.input.isNotBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(c.surfaceElevated.copy(alpha = 0.65f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = trUi("需要补充的要求", "Input requested"),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.textMuted
+                            )
+                            MiniCopyChip(textToCopy = tc.input)
+                        }
+                        Text(
+                            text = tc.input,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = c.textSecondary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                    if (tc.output.isNotBlank()) {
+                        if (tc.input.isNotBlank()) {
+                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(c.surfaceElevated.copy(alpha = 0.5f))
+                                .padding(horizontal = 10.dp, vertical = 4.5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = trUi("我的补充", "Your response"),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.textMuted
+                            )
+                            MiniCopyChip(textToCopy = tc.output)
+                        }
+                        Text(
+                            text = tc.output,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = if (isCanceled) c.textMuted else c.textPrimary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                } else {
                 if (pres.commandText.isNotBlank()) {
                     Row(
                         modifier = Modifier
@@ -2646,6 +2785,7 @@ private fun ToolStepRow(
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     )
+                }
                 }
             }
         }
@@ -3454,12 +3594,14 @@ fun ModelDropdownPopup(
 }
 
 @Composable
-fun ElicitationFormDialog(
+fun ElicitationComposerCard(
     req: ElicitationRequest,
     onSubmit: (Map<String, Any>) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val c = agyColors()
+    var collapsed by remember(req.rpcId) { mutableStateOf(false) }
     val textValues = remember(req.rpcId) {
         mutableStateMapOf<String, String>().apply {
             req.fields.filter { it.type == ElicitationFieldType.TEXT || it.type == ElicitationFieldType.SINGLE_SELECT }
@@ -3486,158 +3628,402 @@ fun ElicitationFormDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onCancel,
-        modifier = Modifier.appleDialogEntrance(),
-        shape = RoundedCornerShape(28.dp),
-        containerColor = c.surfaceElevated,
-        titleContentColor = c.textPrimary,
-        textContentColor = c.textSecondary,
-        title = { Text(trUi("请补充信息", "Additional input needed"), fontSize = 18.sp, fontWeight = FontWeight.Medium) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+    val totalMultiSelected = multiValues.values.sumOf { it.size }
+    val meaningfulMsg = remember(req.message) {
+        if (isBoilerplateElicitationMessage(req.message)) "" else req.message.trim()
+    }
+    val headerSummary = remember(req.fields, totalMultiSelected, meaningfulMsg) {
+        when {
+            totalMultiSelected > 0 -> AppI18n.tr("已选 $totalMultiSelected 项", "$totalMultiSelected selected")
+            meaningfulMsg.isNotBlank() -> meaningfulMsg
+            else -> req.fields.firstOrNull { !isOtherFreeformField(it) }?.title.orEmpty()
+        }
+    }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (collapsed) 0f else 180f,
+        animationSpec = AgyMotion.AppleChevronSpring,
+        label = "elicitationChevron"
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(top = 4.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(c.surfaceElevated)
+            .border(0.7.dp, c.borderStrong.copy(alpha = 0.42f), RoundedCornerShape(22.dp))
+    ) {
+        // Compact collapsible header (lets user tuck it away while reading context above)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { collapsed = !collapsed }
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(c.accentContainer),
+                contentAlignment = Alignment.Center
             ) {
-                Text(req.message, fontSize = 14.sp, lineHeight = 20.sp, color = c.textPrimary)
-                req.fields.forEach { field ->
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                    contentDescription = null,
+                    tint = c.onAccentContainer,
+                    modifier = Modifier.size(13.5.dp)
+                )
+            }
+            Text(
+                text = trUi("请补充信息", "Input needed"),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.textPrimary
+            )
+            if (collapsed && headerSummary.isNotBlank()) {
+                Text(
+                    text = headerSummary,
+                    fontSize = 12.sp,
+                    color = c.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else if (!collapsed && totalMultiSelected > 0) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.accentContainer)
+                        .padding(horizontal = 7.dp, vertical = 1.5.dp)
+                ) {
+                    Text(
+                        text = trUi("已选 $totalMultiSelected", "$totalMultiSelected"),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.onAccentContainer
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (collapsed) trUi("展开", "Expand") else trUi("收起", "Collapse"),
+                tint = c.textMuted,
+                modifier = Modifier
+                    .size(18.dp)
+                    .graphicsLayer { rotationZ = chevronRot }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = !collapsed,
+            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 264.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (meaningfulMsg.isNotBlank()) {
                         Text(
-                            text = if (field.required) "${field.title} *" else field.title,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = c.accent
+                            text = meaningfulMsg,
+                            fontSize = 13.sp,
+                            lineHeight = 18.5.sp,
+                            color = c.textSecondary,
+                            modifier = Modifier.padding(horizontal = 2.dp)
                         )
-                        if (field.description.isNotBlank()) {
-                            Text(field.description, fontSize = 11.5.sp, color = c.textMuted)
+                    }
+
+                    req.fields.forEach { field ->
+                        val isOther = isOtherFreeformField(field)
+                        val displayTitle = when {
+                            isOther -> trUi("其他补充", "Other")
+                            field.required -> "${field.title} *"
+                            else -> field.title
                         }
-                        when (field.type) {
-                            ElicitationFieldType.SINGLE_SELECT -> {
-                                val selectedVal = textValues[field.key].orEmpty()
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .background(c.surface)
-                                ) {
-                                    field.choices.forEachIndexed { idx, ch ->
-                                        val active = ch.value == selectedVal
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .background(if (active) c.accentContainer else androidx.compose.ui.graphics.Color.Transparent)
-                                                .clickable { textValues[field.key] = ch.value }
-                                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = ch.label,
-                                                fontSize = 13.5.sp,
-                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (active) c.onAccentContainer else c.textPrimary,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            if (active) {
-                                                Icon(Icons.Rounded.Check, contentDescription = null, tint = c.onAccentContainer, modifier = Modifier.size(16.dp))
+                        val displayDesc = if (isOther && field.description.trim().startsWith("Optional free-form answer", ignoreCase = true)) {
+                            ""
+                        } else {
+                            field.description.trim()
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            if (displayTitle.isNotBlank()) {
+                                Text(
+                                    text = displayTitle,
+                                    fontSize = if (isOther) 12.sp else 13.sp,
+                                    fontWeight = if (isOther) FontWeight.Medium else FontWeight.SemiBold,
+                                    color = if (isOther) c.textSecondary else c.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 2.dp)
+                                )
+                            }
+                            if (displayDesc.isNotBlank()) {
+                                Text(
+                                    text = displayDesc,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = c.textMuted,
+                                    modifier = Modifier.padding(horizontal = 2.dp)
+                                )
+                            }
+                            when (field.type) {
+                                ElicitationFieldType.SINGLE_SELECT -> {
+                                    val selectedVal = textValues[field.key].orEmpty()
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(c.surface)
+                                            .border(0.5.dp, c.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                    ) {
+                                        field.choices.forEachIndexed { idx, ch ->
+                                            val active = ch.value == selectedVal
+                                            val (isRec, cleanLabel) = splitRecommendedOption(ch.label)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(if (active) c.accentContainer.copy(alpha = 0.45f) else Color.Transparent)
+                                                    .clickable { textValues[field.key] = ch.value }
+                                                    .padding(horizontal = 12.dp, vertical = 9.5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (active) Icons.Rounded.RadioButtonChecked else Icons.Rounded.RadioButtonUnchecked,
+                                                    contentDescription = null,
+                                                    tint = if (active) c.accent else c.textMuted.copy(alpha = 0.7f),
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                                Row(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = cleanLabel,
+                                                        fontSize = 13.sp,
+                                                        lineHeight = 18.sp,
+                                                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                                        color = if (active) c.textPrimary else c.textSecondary,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (isRec) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(c.accentContainer)
+                                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = trUi("推荐", "Rec"),
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = c.onAccentContainer
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (idx < field.choices.lastIndex) {
+                                                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.45f))
                                             }
                                         }
-                                        if (idx < field.choices.lastIndex && !active) {
-                                            HorizontalDivider(thickness = 0.6.dp, color = c.border)
-                                        }
                                     }
                                 }
-                            }
-                            ElicitationFieldType.MULTI_SELECT -> {
-                                val currentSet = multiValues[field.key] ?: emptySet()
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .background(c.surface)
-                                ) {
-                                    field.choices.forEachIndexed { idx, ch ->
-                                        val active = ch.value in currentSet
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    multiValues[field.key] = if (active) currentSet - ch.value else currentSet + ch.value
+                                ElicitationFieldType.MULTI_SELECT -> {
+                                    val currentSet = multiValues[field.key] ?: emptySet()
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(c.surface)
+                                            .border(0.5.dp, c.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                    ) {
+                                        field.choices.forEachIndexed { idx, ch ->
+                                            val active = ch.value in currentSet
+                                            val (isRec, cleanLabel) = splitRecommendedOption(ch.label)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(if (active) c.accentContainer.copy(alpha = 0.36f) else Color.Transparent)
+                                                    .clickable {
+                                                        multiValues[field.key] = if (active) currentSet - ch.value else currentSet + ch.value
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (active) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                                    contentDescription = null,
+                                                    tint = if (active) c.accent else c.textMuted.copy(alpha = 0.65f),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    if (isRec) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(5.dp))
+                                                                .background(c.accentContainer)
+                                                                .padding(horizontal = 5.dp, vertical = 0.5.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = trUi("推荐", "Recommended"),
+                                                                fontSize = 9.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = c.onAccentContainer
+                                                            )
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = cleanLabel,
+                                                        fontSize = 13.sp,
+                                                        lineHeight = 18.sp,
+                                                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                                        color = c.textPrimary
+                                                    )
                                                 }
-                                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (active) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
-                                                contentDescription = null,
-                                                tint = if (active) c.accent else c.textMuted,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Text(ch.label, fontSize = 13.5.sp, color = c.textPrimary)
-                                        }
-                                        if (idx < field.choices.lastIndex) {
-                                            HorizontalDivider(thickness = 0.6.dp, color = c.border)
+                                            }
+                                            if (idx < field.choices.lastIndex) {
+                                                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.45f))
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            ElicitationFieldType.BOOLEAN -> {
-                                val checked = boolValues[field.key] ?: false
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .background(c.surface)
-                                        .clickable { boolValues[field.key] = !checked }
-                                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(if (checked) trUi("是", "Yes") else trUi("否", "No"), fontSize = 13.5.sp, color = c.textPrimary)
-                                    Switch(
-                                        checked = checked,
-                                        onCheckedChange = { boolValues[field.key] = it },
-                                        colors = agySwitchColors()
-                                    )
+                                ElicitationFieldType.BOOLEAN -> {
+                                    val checked = boolValues[field.key] ?: false
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(c.surface)
+                                            .border(0.5.dp, c.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                            .clickable { boolValues[field.key] = !checked }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (checked) trUi("是", "Yes") else trUi("否", "No"),
+                                            fontSize = 13.sp,
+                                            color = c.textPrimary
+                                        )
+                                        Switch(
+                                            checked = checked,
+                                            onCheckedChange = { boolValues[field.key] = it },
+                                            colors = agySwitchColors()
+                                        )
+                                    }
                                 }
-                            }
-                            ElicitationFieldType.TEXT -> {
-                                OutlinedTextField(
-                                    value = textValues[field.key].orEmpty(),
-                                    onValueChange = { textValues[field.key] = it },
-                                    singleLine = false,
-                                    maxLines = 4,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                ElicitationFieldType.TEXT -> {
+                                    val curVal = textValues[field.key].orEmpty()
+                                    val placeholder = if (isOther) {
+                                        trUi("补充其他说明（可选）", "Add a note (optional)…")
+                                    } else {
+                                        trUi("输入内容…", "Type answer…")
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 38.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(c.surface)
+                                            .border(0.5.dp, c.border.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        if (curVal.isEmpty()) {
+                                            Text(
+                                                text = placeholder,
+                                                fontSize = 13.sp,
+                                                color = c.textMuted.copy(alpha = 0.8f)
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = curVal,
+                                            onValueChange = { textValues[field.key] = it },
+                                            textStyle = TextStyle(
+                                                fontSize = 13.sp,
+                                                lineHeight = 18.sp,
+                                                color = c.textPrimary
+                                            ),
+                                            cursorBrush = SolidColor(c.accent),
+                                            maxLines = 3,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val result = mutableMapOf<String, Any>()
-                    req.fields.forEach { f ->
-                        when (f.type) {
-                            ElicitationFieldType.BOOLEAN -> result[f.key] = boolValues[f.key] ?: false
-                            ElicitationFieldType.MULTI_SELECT -> result[f.key] = (multiValues[f.key] ?: emptySet()).toList()
-                            ElicitationFieldType.SINGLE_SELECT, ElicitationFieldType.TEXT -> result[f.key] = textValues[f.key].orEmpty()
-                        }
+
+                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(
+                        onClick = onCancel,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = trUi("取消", "Cancel"),
+                            fontSize = 13.sp,
+                            color = c.textSecondary
+                        )
                     }
-                    onSubmit(result)
-                },
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-            ) { Text(trUi("提交", "Submit")) }
-        },
-        dismissButton = {
-            TextButton(onClick = onCancel) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
+                    Button(
+                        onClick = {
+                            val result = mutableMapOf<String, Any>()
+                            req.fields.forEach { f ->
+                                when (f.type) {
+                                    ElicitationFieldType.BOOLEAN -> result[f.key] = boolValues[f.key] ?: false
+                                    ElicitationFieldType.MULTI_SELECT -> result[f.key] = (multiValues[f.key] ?: emptySet()).toList()
+                                    ElicitationFieldType.SINGLE_SELECT, ElicitationFieldType.TEXT -> result[f.key] = textValues[f.key].orEmpty()
+                                }
+                            }
+                            onSubmit(result)
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = if (totalMultiSelected > 0) {
+                                trUi("提交 ($totalMultiSelected)", "Submit ($totalMultiSelected)")
+                            } else {
+                                trUi("提交", "Submit")
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
         }
-    )
+    }
 }
 
 internal fun formatCompactTokens(tokens: Long): String = when {

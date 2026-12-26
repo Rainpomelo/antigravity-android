@@ -106,6 +106,154 @@ data class ElicitationRequest(
     val fields: List<ElicitationField>
 )
 
+private val ELICITATION_RECOMMENDED_PREFIX_REGEX =
+    Regex("""^\s*(?:\(Recommended\)|（推荐）|\[Recommended])\s*""", RegexOption.IGNORE_CASE)
+
+internal fun splitRecommendedOption(raw: String): Pair<Boolean, String> {
+    val m = ELICITATION_RECOMMENDED_PREFIX_REGEX.find(raw)
+    return if (m != null) {
+        true to raw.substring(m.range.last + 1).trim().ifBlank { raw }
+    } else {
+        false to raw
+    }
+}
+
+internal fun isOtherFreeformField(field: ElicitationField): Boolean {
+    return field.type == ElicitationFieldType.TEXT && (
+        field.key.equals("other", ignoreCase = true) ||
+            field.title.trim().equals("other", ignoreCase = true) ||
+            field.description.trim().startsWith("Optional free-form answer", ignoreCase = true)
+        )
+}
+
+internal fun isBoilerplateElicitationMessage(raw: String): Boolean {
+    val m = raw.trim()
+    return m.isEmpty() ||
+        m.equals("The agent has a question.", ignoreCase = true) ||
+        m.equals("The agent has a question", ignoreCase = true)
+}
+
+internal fun buildElicitationToolCallBlock(
+    req: ElicitationRequest,
+    action: String,
+    content: Map<String, Any>?
+): AssistantBlock.ToolCallBlock {
+    val meaningfulMsg = if (isBoilerplateElicitationMessage(req.message)) "" else req.message.trim()
+    val nonOtherFields = req.fields.filterNot { isOtherFreeformField(it) }
+
+    val reqSections = mutableListOf<String>()
+    if (meaningfulMsg.isNotBlank() && nonOtherFields.none { it.title.trim() == meaningfulMsg }) {
+        reqSections.add(meaningfulMsg)
+    }
+    req.fields.forEach { field ->
+        val isOther = isOtherFreeformField(field)
+        if (isOther && nonOtherFields.isNotEmpty()) return@forEach
+        val lines = mutableListOf<String>()
+        val title = if (isOther) AppI18n.tr("其他补充", "Other") else field.title.trim()
+        if (title.isNotBlank()) lines.add(title)
+        val desc = if (isOther && field.description.trim().startsWith("Optional free-form answer", ignoreCase = true)) {
+            ""
+        } else {
+            field.description.trim()
+        }
+        if (desc.isNotBlank()) lines.add(desc)
+        field.choices.forEach { choice ->
+            val (isRec, cleanLabel) = splitRecommendedOption(choice.label)
+            val suffix = if (isRec) AppI18n.tr("（推荐）", " (Recommended)") else ""
+            lines.add("· $cleanLabel$suffix")
+        }
+        if (lines.isNotEmpty()) reqSections.add(lines.joinToString("\n"))
+    }
+    val inputText = reqSections.joinToString("\n\n").trim()
+        .ifBlank { AppI18n.tr("需要补充信息", "Additional input requested") }
+
+    val stepId = "elicitation_${java.util.UUID.randomUUID().toString().take(8)}_${req.rpcId}"
+    val isCanceled = action != "accept"
+    if (isCanceled) {
+        val preview = meaningfulMsg
+            .ifBlank { nonOtherFields.firstOrNull()?.title?.trim().orEmpty() }
+            .ifBlank { AppI18n.tr("补充信息", "Input request") }
+            .replace('\n', ' ')
+        return AssistantBlock.ToolCallBlock(
+            toolCallId = stepId,
+            title = preview,
+            kind = "elicitation",
+            status = "canceled",
+            input = inputText,
+            output = AppI18n.tr("已取消补充", "Canceled")
+        )
+    }
+
+    val colon = AppI18n.tr("：", ": ")
+    val answerSections = mutableListOf<String>()
+    val previewParts = mutableListOf<String>()
+    req.fields.forEach { field ->
+        val rawVal = content?.get(field.key) ?: return@forEach
+        val isOther = isOtherFreeformField(field)
+        val labelTitle = if (isOther) AppI18n.tr("其他补充", "Other") else field.title.trim()
+        val choiceMap = field.choices.associate { it.value to splitRecommendedOption(it.label).second }
+        when (field.type) {
+            ElicitationFieldType.MULTI_SELECT -> {
+                val items = (rawVal as? List<*>)
+                    ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+                    ?.map { choiceMap[it] ?: splitRecommendedOption(it).second }
+                    .orEmpty()
+                if (items.isNotEmpty()) {
+                    previewParts.addAll(items)
+                    if (items.size == 1) {
+                        answerSections.add(if (labelTitle.isNotBlank()) "$labelTitle$colon${items.first()}" else items.first())
+                    } else {
+                        val header = if (labelTitle.isNotBlank()) "$labelTitle\n" else ""
+                        answerSections.add(header + items.joinToString("\n") { "· $it" })
+                    }
+                }
+            }
+            ElicitationFieldType.SINGLE_SELECT -> {
+                val v = rawVal.toString().trim()
+                if (v.isNotEmpty()) {
+                    val clean = choiceMap[v] ?: splitRecommendedOption(v).second
+                    previewParts.add(clean)
+                    answerSections.add(if (labelTitle.isNotBlank()) "$labelTitle$colon$clean" else clean)
+                }
+            }
+            ElicitationFieldType.BOOLEAN -> {
+                if (rawVal is Boolean) {
+                    val boolText = if (rawVal) AppI18n.tr("是", "Yes") else AppI18n.tr("否", "No")
+                    previewParts.add(if (labelTitle.isNotBlank()) "$labelTitle$colon$boolText" else boolText)
+                    answerSections.add(if (labelTitle.isNotBlank()) "$labelTitle$colon$boolText" else boolText)
+                }
+            }
+            ElicitationFieldType.TEXT -> {
+                val v = rawVal.toString().trim()
+                if (v.isNotEmpty()) {
+                    previewParts.add(v)
+                    answerSections.add(if (labelTitle.isNotBlank()) "$labelTitle$colon$v" else v)
+                }
+            }
+        }
+    }
+
+    val outputText = answerSections.joinToString("\n").trim()
+        .ifBlank { AppI18n.tr("未填写内容", "No input provided") }
+    val preview = when (previewParts.size) {
+        0 -> AppI18n.tr("未填写内容", "No input provided")
+        1 -> previewParts.first().replace('\n', ' ').trim()
+        else -> {
+            val first = previewParts.first().replace('\n', ' ').trim()
+            val clipped = if (first.length > 18) first.take(18).trimEnd() + "…" else first
+            AppI18n.tr("$clipped 等 ${previewParts.size} 项", "$clipped +${previewParts.size - 1}")
+        }
+    }
+    return AssistantBlock.ToolCallBlock(
+        toolCallId = stepId,
+        title = preview,
+        kind = "elicitation",
+        status = "completed",
+        input = inputText,
+        output = outputText
+    )
+}
+
 data class AttachedImage(
     val base64: String,
     val mimeType: String,

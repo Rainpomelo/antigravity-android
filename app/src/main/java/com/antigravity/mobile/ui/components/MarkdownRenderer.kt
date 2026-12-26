@@ -43,8 +43,12 @@ import com.antigravity.mobile.core.isAppEn
 import com.antigravity.mobile.core.trUi
 import com.antigravity.mobile.ui.theme.AgyColors
 import com.antigravity.mobile.ui.theme.agyColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 internal fun decodePercentEncodedUtf8(raw: String): String {
     if ('%' !in raw) return raw
@@ -107,9 +111,9 @@ private val BULLET_ITEM_REGEX = Regex("^[-*+]\\s+(.*)$")
 private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.*)$")
 private val TABLE_SEP_CELL_REGEX = Regex("^:?-{2,}:?$")
 private val STANDALONE_MD_IMAGE_REGEX = Regex("^!\\[([^]]*)]\\(([^)]+)\\)$")
-private val STANDALONE_LOCAL_IMAGE_REGEX = Regex("^file://[^\\s]+\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#][^\\s]*)?$", RegexOption.IGNORE_CASE)
+private val STANDALONE_LOCAL_IMAGE_REGEX = Regex("^file://[^\\s]+\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg|html?|xhtml)(?:[?#][^\\s]*)?$", RegexOption.IGNORE_CASE)
 private val INLINE_MD_IMAGE_EXTRACT_REGEX = Regex("!\\[([^]]*)]\\(([^)]+)\\)")
-private val INLINE_FILE_IMAGE_EXTRACT_REGEX = Regex("file://[^\\s)>\"']+\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#][^\\s)>\"']*)?", RegexOption.IGNORE_CASE)
+private val INLINE_FILE_IMAGE_EXTRACT_REGEX = Regex("file://[^\\s)>\"']+\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg|html?|xhtml)(?:[?#][^\\s)>\"']*)?", RegexOption.IGNORE_CASE)
 
 private fun countLeadingIndentColumns(line: String): Int {
     var cols = 0
@@ -472,7 +476,8 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
     baseFontSizeSp: Float,
     previewController: MediaPreviewController?,
     isEn: Boolean = AppI18n.isEnglish,
-    insideLink: Boolean = false
+    insideLink: Boolean = false,
+    onOpenWebFile: ((String) -> Unit)? = null
 ) {
     val inlineCodeSize = (baseFontSizeSp - 2.0f).coerceAtLeast(11.5f).sp
     val inlineCodeBg = if (c.isDark) c.surfaceSubtle.copy(alpha = 0.68f) else c.surfaceSubtle.copy(alpha = 0.80f)
@@ -507,6 +512,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                         val (decodedPath, lineSuffix) = parseFileLinkTarget(urlRaw)
                         val baseName = decodedPath.trimEnd('/').substringAfterLast('/').ifBlank { decodedPath }
                         val (isImg, isVid) = classifyMediaPath(decodedPath)
+                        val isWebDoc = isHtmlPath(decodedPath) || isSvgPath(decodedPath)
                         val displayLabel = when {
                             labelRaw.isBlank() ||
                                 labelRaw.startsWith("file://", ignoreCase = true) ||
@@ -548,6 +554,8 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                                             )
                                         }
                                         previewController.open(listOf(item), 0)
+                                    } else if (isWebDoc && onOpenWebFile != null) {
+                                        onOpenWebFile(decodedPath)
                                     } else {
                                         copyTextToClipboard(context, "$decodedPath$lineSuffix")
                                         Toast.makeText(
@@ -665,7 +673,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf("***", i + 3)
             if (end > i + 3) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic, color = strongColor)) {
-                    appendInlineFormatted(raw.substring(i + 3, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
+                    appendInlineFormatted(raw.substring(i + 3, end), c, context, baseFontSizeSp, previewController, isEn, insideLink, onOpenWebFile)
                 }
                 i = end + 3
                 continue
@@ -677,7 +685,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf("**", i + 2)
             if (end > i + 2) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = strongColor)) {
-                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
+                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, isEn, insideLink, onOpenWebFile)
                 }
                 i = end + 2
                 continue
@@ -689,7 +697,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf("~~", i + 2)
             if (end > i + 2) {
                 withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = c.textMuted)) {
-                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
+                    appendInlineFormatted(raw.substring(i + 2, end), c, context, baseFontSizeSp, previewController, isEn, insideLink, onOpenWebFile)
                 }
                 i = end + 2
                 continue
@@ -701,7 +709,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf('*', i + 1)
             if (end > i + 1 && !raw[end - 1].isWhitespace()) {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
+                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, isEn, insideLink, onOpenWebFile)
                 }
                 i = end + 1
                 continue
@@ -713,7 +721,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf('_', i + 1)
             if (end > i + 1 && !raw[end - 1].isWhitespace() && !isWordChar(raw.getOrNull(end + 1))) {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, isEn, insideLink)
+                    appendInlineFormatted(raw.substring(i + 1, end), c, context, baseFontSizeSp, previewController, isEn, insideLink, onOpenWebFile)
                 }
                 i = end + 1
                 continue
@@ -725,13 +733,16 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
     }
 }
 
+private val LocalWebFilePreviewOpener = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
 @Composable
 private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedString {
     val c = agyColors()
     val context = LocalContext.current
     val previewController = LocalMediaPreviewState.current
     val isEn = isAppEn()
-    return remember(raw, c, baseFontSizeSp, previewController, isEn) {
+    val onOpenWebFile = LocalWebFilePreviewOpener.current
+    return remember(raw, c, baseFontSizeSp, previewController, isEn, onOpenWebFile) {
         buildAnnotatedString {
             appendInlineFormatted(
                 raw = raw,
@@ -739,7 +750,8 @@ private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedStr
                 context = context,
                 baseFontSizeSp = baseFontSizeSp,
                 previewController = previewController,
-                isEn = isEn
+                isEn = isEn,
+                onOpenWebFile = onOpenWebFile
             )
         }
     }
@@ -752,6 +764,44 @@ fun MarkdownText(
     hiddenImagePaths: Set<String> = emptySet()
 ) {
     val c = agyColors()
+    val context = LocalContext.current
+    val previewController = LocalMediaPreviewState.current
+    val scope = rememberCoroutineScope()
+    var activeWebPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val openWebFile = remember(previewController, context, scope) {
+        { path: String ->
+            val lang = if (isSvgPath(path)) "svg" else "html"
+            scope.launch {
+                val fileRes = if (previewController != null) {
+                    previewController.resolveFile(path, false)
+                } else {
+                    withContext(Dispatchers.IO) {
+                        val f = File(path)
+                        if (f.isFile && f.canRead()) Result.success(f)
+                        else Result.failure(IllegalStateException(AppI18n.tr("无法读取文件", "Unable to read file")))
+                    }
+                }
+                val contentRes = fileRes.mapCatching { file ->
+                    withContext(Dispatchers.IO) {
+                        if (file.length() > 2 * 1024 * 1024) error(AppI18n.tr("文件过大", "File too large"))
+                        val txt = file.readText(Charsets.UTF_8)
+                        if (txt.isBlank()) error(AppI18n.tr("文件为空", "File is empty"))
+                        txt
+                    }
+                }
+                contentRes.onSuccess { txt ->
+                    activeWebPreview = lang to txt
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: AppI18n.tr("预览失败", "Preview failed"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            Unit
+        }
+    }
     val blocks = remember(text, hiddenImagePaths) { parseMarkdownBlocks(text, hiddenImagePaths) }
     val bodySizeSp = 16f
     val bodyColor = if (c.isDark) Color(0xFFD2D5DA) else Color(0xFF282A2E)
@@ -770,6 +820,7 @@ fun MarkdownText(
         color = strongColor
     )
 
+    CompositionLocalProvider(LocalWebFilePreviewOpener provides openWebFile) {
     Column(modifier = modifier) {
         blocks.forEachIndexed { idx, block ->
             val prev = blocks.getOrNull(idx - 1)
@@ -925,6 +976,15 @@ fun MarkdownText(
             }
         }
     }
+    }
+
+    activeWebPreview?.let { (lang, content) ->
+        SandboxedCodePreviewDialog(
+            lang = lang,
+            code = content,
+            onDismiss = { activeWebPreview = null }
+        )
+    }
 }
 
 private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
@@ -1000,6 +1060,7 @@ private fun CodeBlockView(lang: String, code: String) {
     var showPreviewDialog by remember { mutableStateOf(false) }
     val canPreview = remember(lang, code) { isPreviewableCodeBlock(lang, code) }
     val isInlineSvg = remember(lang, code) { isSvgCodeBlock(lang, code) }
+    val isInlineHtml = remember(lang, code) { !isInlineSvg && isHtmlCodeBlock(lang, code) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -1088,6 +1149,13 @@ private fun CodeBlockView(lang: String, code: String) {
             InlineSvgPreviewCard(
                 svgCode = code,
                 title = trUi("放大查看", "Expand"),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                onOpenFull = { showPreviewDialog = true }
+            )
+        } else if (isInlineHtml) {
+            InlineHtmlPreviewCard(
+                htmlCode = code,
+                title = trUi("HTML 预览", "HTML preview"),
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                 onOpenFull = { showPreviewDialog = true }
             )

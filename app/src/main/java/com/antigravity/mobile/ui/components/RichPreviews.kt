@@ -3,12 +3,15 @@ package com.antigravity.mobile.ui.components
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.util.Base64
 import android.util.LruCache
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -61,6 +64,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,7 +73,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
+import androidx.core.view.WindowCompat
 import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.AssistantBlock
 import com.antigravity.mobile.core.isAppEn
@@ -77,6 +83,7 @@ import com.antigravity.mobile.core.trUi
 import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.agyColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -90,11 +97,36 @@ private val remoteImageCache = object : LruCache<String, ByteArray>(24 * 1024 * 
     override fun sizeOf(key: String, value: ByteArray): Int = value.size
 }
 
+private val webPreviewSnapshotCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+}
+
+private val htmlSnapshotHeightDpCache = LruCache<String, Float>(64)
+
+private fun isUniformBitmap(bmp: Bitmap): Boolean {
+    if (bmp.width < 4 || bmp.height < 4) return true
+    val base = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+    val pts = arrayOf(
+        bmp.width / 5 to bmp.height / 5,
+        bmp.width * 4 / 5 to bmp.height / 5,
+        bmp.width / 5 to bmp.height * 4 / 5,
+        bmp.width * 4 / 5 to bmp.height * 4 / 5,
+        bmp.width / 2 to bmp.height / 6,
+        bmp.width / 2 to bmp.height * 5 / 6
+    )
+    return pts.all { (x, y) -> bmp.getPixel(x, y) == base }
+}
+
 private val revealedImageKeys = mutableSetOf<String>()
 
 internal fun isSvgPath(rawPath: String): Boolean {
     val clean = rawPath.substringBefore('#').substringBefore('?').trim()
     return clean.lowercase(Locale.ROOT).endsWith(".svg")
+}
+
+internal fun isHtmlPath(rawPath: String): Boolean {
+    val clean = rawPath.substringBefore('#').substringBefore('?').trim().lowercase(Locale.ROOT)
+    return clean.endsWith(".html") || clean.endsWith(".htm") || clean.endsWith(".xhtml")
 }
 
 internal fun isPreviewableCodeBlock(lang: String, code: String): Boolean {
@@ -103,7 +135,9 @@ internal fun isPreviewableCodeBlock(lang: String, code: String): Boolean {
     return when (norm) {
         "html", "htm", "xhtml", "svg", "mermaid" -> trimmed.isNotEmpty()
         "xml" -> trimmed.contains("<svg", ignoreCase = true)
-        else -> trimmed.startsWith("<svg", ignoreCase = true) && trimmed.contains("</svg>", ignoreCase = true)
+        else -> (trimmed.startsWith("<svg", ignoreCase = true) && trimmed.contains("</svg>", ignoreCase = true)) ||
+            trimmed.startsWith("<!doctype html", ignoreCase = true) ||
+            (trimmed.startsWith("<html", ignoreCase = true) && trimmed.contains("</html>", ignoreCase = true))
     }
 }
 
@@ -113,6 +147,14 @@ internal fun isSvgCodeBlock(lang: String, code: String): Boolean {
     if (norm == "svg") return trimmed.contains("<svg", ignoreCase = true)
     if (norm == "xml") return trimmed.contains("<svg", ignoreCase = true) && trimmed.contains("</svg>", ignoreCase = true)
     return trimmed.startsWith("<svg", ignoreCase = true) && trimmed.contains("</svg>", ignoreCase = true)
+}
+
+internal fun isHtmlCodeBlock(lang: String, code: String): Boolean {
+    val norm = lang.trim().lowercase(Locale.ROOT)
+    if (norm in setOf("html", "htm", "xhtml")) return code.trim().isNotEmpty()
+    val trimmed = code.trimStart()
+    return trimmed.startsWith("<!doctype html", ignoreCase = true) ||
+        (trimmed.startsWith("<html", ignoreCase = true) && trimmed.contains("</html>", ignoreCase = true))
 }
 
 private fun sanitizeSvgMarkup(raw: String): String {
@@ -129,30 +171,61 @@ private fun sanitizeSvgMarkup(raw: String): String {
     return out
 }
 
+private fun parseSvgAspectRatio(svgRaw: String): Float {
+    val svgTag = Regex("<svg\\b[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .find(svgRaw)?.value ?: return 1.5f
+    val viewBoxMatch = Regex("""\bviewBox\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(svgTag)
+    if (viewBoxMatch != null) {
+        val nums = viewBoxMatch.groupValues[1].trim().split(Regex("""[\s,]+""")).mapNotNull { it.toFloatOrNull() }
+        if (nums.size >= 4 && nums[2] > 0f && nums[3] > 0f) {
+            return (nums[2] / nums[3]).coerceIn(0.35f, 3.2f)
+        }
+    }
+    val wMatch = Regex("""(?:^|\s)width\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)(px|pt|mm|cm|in|em|rem)?\s*["']""", RegexOption.IGNORE_CASE).find(svgTag)
+    val hMatch = Regex("""(?:^|\s)height\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)(px|pt|mm|cm|in|em|rem)?\s*["']""", RegexOption.IGNORE_CASE).find(svgTag)
+    if (wMatch != null && hMatch != null) {
+        val w = wMatch.groupValues[1].toFloatOrNull() ?: 0f
+        val h = hMatch.groupValues[1].toFloatOrNull() ?: 0f
+        val wu = wMatch.groupValues[2].lowercase(Locale.ROOT)
+        val hu = hMatch.groupValues[2].lowercase(Locale.ROOT)
+        if (w > 0f && h > 0f && wu == hu) {
+            return (w / h).coerceIn(0.35f, 3.2f)
+        }
+    }
+    return 1.5f
+}
+
 private fun wrapSvgInSandboxedHtml(svgRaw: String, isDark: Boolean, interactiveFit: Boolean): String {
-    val bgHex = if (isDark) "#16181C" else "#F7F8FA"
+    val bgHex = when {
+        interactiveFit -> "#000000"
+        isDark -> "#16181C"
+        else -> "#FFFFFF"
+    }
     val safeSvg = sanitizeSvgMarkup(svgRaw.trim())
-    val minH = if (interactiveFit) "100vh" else "100%"
+    val viewport = if (interactiveFit) {
+        "width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=8.0, user-scalable=yes"
+    } else {
+        "width=device-width, initial-scale=1.0, user-scalable=no"
+    }
+    val bodyOverflow = if (interactiveFit) "auto" else "hidden"
     return """
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=${if (interactiveFit) "yes" else "no"}"/>
+<meta name="viewport" content="$viewport"/>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';"/>
 <style>
 html, body {
-  margin: 0; padding: 8px; box-sizing: border-box;
-  width: 100%; height: $minH; min-height: $minH;
+  margin: 0; padding: 0; box-sizing: border-box;
+  width: 100%; height: 100%;
   background: $bgHex;
   display: flex; align-items: center; justify-content: center;
-  overflow: ${if (interactiveFit) "auto" else "hidden"};
+  overflow: $bodyOverflow;
 }
 svg {
-  max-width: 100%;
-  max-height: ${if (interactiveFit) "92vh" else "170px"};
-  height: auto;
-  width: auto;
+  width: 100%;
+  height: 100%;
   display: block;
 }
 </style>
@@ -162,27 +235,45 @@ svg {
 """.trimIndent()
 }
 
-private fun wrapHtmlForSandbox(rawHtml: String, isDark: Boolean): String {
+private fun wrapHtmlForSandbox(rawHtml: String, isDark: Boolean, inlineThumbnail: Boolean = false): String {
     val csp = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';"/>"""
+    val inlineOverride = if (inlineThumbnail) {
+        """<style>html,body{height:auto!important;min-height:0!important;max-height:none!important;overflow:hidden!important;}body{justify-content:flex-start!important;}</style>"""
+    } else ""
     val trimmed = rawHtml.trim()
+    val hasViewport = trimmed.contains(Regex("""<meta\b[^>]*name\s*=\s*["']?viewport["']?""", RegexOption.IGNORE_CASE))
+    val viewportMeta = if (hasViewport) "" else """<meta name="viewport" content="width=device-width, initial-scale=1.0"/>"""
+    val injectedHead = if (viewportMeta.isNotEmpty()) "$viewportMeta\n$csp" else csp
     val hasDoctypeOrHtml = trimmed.contains("<html", ignoreCase = true) || trimmed.contains("<!doctype", ignoreCase = true)
     return if (hasDoctypeOrHtml) {
-        val headIdx = trimmed.indexOf("<head", ignoreCase = true)
-        if (headIdx >= 0) {
-            val closeBracket = trimmed.indexOf('>', headIdx)
-            if (closeBracket > headIdx) {
-                trimmed.substring(0, closeBracket + 1) + "\n" + csp + "\n" + trimmed.substring(closeBracket + 1)
+        val withHead = run {
+            val headIdx = trimmed.indexOf("<head", ignoreCase = true)
+            if (headIdx >= 0) {
+                val closeBracket = trimmed.indexOf('>', headIdx)
+                if (closeBracket > headIdx) {
+                    trimmed.substring(0, closeBracket + 1) + "\n" + injectedHead + "\n" + trimmed.substring(closeBracket + 1)
+                } else {
+                    injectedHead + "\n" + trimmed
+                }
             } else {
-                csp + "\n" + trimmed
+                val htmlIdx = trimmed.indexOf("<html", ignoreCase = true)
+                val closeBracket = trimmed.indexOf('>', htmlIdx)
+                if (closeBracket > htmlIdx) {
+                    trimmed.substring(0, closeBracket + 1) + "\n<head><meta charset=\"utf-8\"/>$injectedHead</head>\n" + trimmed.substring(closeBracket + 1)
+                } else {
+                    injectedHead + "\n" + trimmed
+                }
+            }
+        }
+        if (inlineOverride.isNotEmpty()) {
+            val closeHeadRegex = Regex("</head>", RegexOption.IGNORE_CASE)
+            if (closeHeadRegex.containsMatchIn(withHead)) {
+                withHead.replaceFirst(closeHeadRegex, "$inlineOverride\n</head>")
+            } else {
+                "$inlineOverride\n$withHead"
             }
         } else {
-            val htmlIdx = trimmed.indexOf("<html", ignoreCase = true)
-            val closeBracket = trimmed.indexOf('>', htmlIdx)
-            if (closeBracket > htmlIdx) {
-                trimmed.substring(0, closeBracket + 1) + "\n<head><meta charset=\"utf-8\"/>$csp</head>\n" + trimmed.substring(closeBracket + 1)
-            } else {
-                csp + "\n" + trimmed
-            }
+            withHead
         }
     } else {
         val bgHex = if (isDark) "#16181C" else "#FFFFFF"
@@ -197,6 +288,7 @@ $csp
 <style>
 body { margin: 12px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: $bgHex; color: $fgHex; }
 </style>
+$inlineOverride
 </head>
 <body>
 $trimmed
@@ -440,18 +532,29 @@ function renderSequence(lines) {
 }
 
 @Suppress("DEPRECATION")
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 private fun createSandboxedWebView(
     context: android.content.Context,
     enableJs: Boolean,
-    bgColor: Int
+    bgColor: Int,
+    enableZoom: Boolean = enableJs,
+    onMeasureContentHeight: ((Float) -> Boolean)? = null,
+    onSnapshotCaptured: ((Bitmap) -> Unit)? = null
 ): WebView = WebView(context).apply {
     layoutParams = FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT
     )
     setBackgroundColor(bgColor)
-    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+    setLayerType(if (enableZoom) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE, null)
+    if (!enableZoom) {
+        isClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isVerticalScrollBarEnabled = false
+        isHorizontalScrollBarEnabled = false
+        setOnTouchListener { _, _ -> false }
+    }
     settings.apply {
         javaScriptEnabled = enableJs
         allowFileAccess = false
@@ -464,10 +567,11 @@ private fun createSandboxedWebView(
         domStorageEnabled = false
         databaseEnabled = false
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        builtInZoomControls = enableJs
+        setSupportZoom(enableZoom)
+        builtInZoomControls = enableZoom
         displayZoomControls = false
-        loadWithOverviewMode = true
-        useWideViewPort = true
+        loadWithOverviewMode = enableZoom
+        useWideViewPort = enableZoom
         setSupportMultipleWindows(false)
         javaScriptCanOpenWindowsAutomatically = false
         setGeolocationEnabled(false)
@@ -477,8 +581,70 @@ private fun createSandboxedWebView(
         override fun shouldInterceptRequest(
             view: WebView?,
             request: WebResourceRequest?
-        ): WebResourceResponse {
+        ): WebResourceResponse? {
+            val scheme = request?.url?.scheme?.lowercase(Locale.ROOT)
+            if (scheme == "data" || scheme == "about" || (enableJs && scheme == "blob")) {
+                return null
+            }
             return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            val cb = onSnapshotCaptured ?: return
+            val wv = view ?: return
+            val expectedTag = wv.tag ?: return
+            val captured = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun tryCapture(attempt: Int) {
+                if (captured.get() || !wv.isAttachedToWindow || wv.tag != expectedTag || wv.width <= 0 || wv.height <= 0) return
+                val targetW = wv.width.coerceAtMost(1440)
+                val targetH = wv.height.coerceAtMost(2400)
+                val bmp = runCatching {
+                    val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(out)
+                    if (targetW != wv.width || targetH != wv.height) {
+                        canvas.scale(targetW.toFloat() / wv.width.toFloat(), targetH.toFloat() / wv.height.toFloat())
+                    }
+                    wv.draw(canvas)
+                    out
+                }.getOrNull() ?: return
+                if (attempt < 2 && isUniformBitmap(bmp)) {
+                    bmp.recycle()
+                    wv.postDelayed({ tryCapture(attempt + 1) }, 160L)
+                    return
+                }
+                if (captured.compareAndSet(false, true)) {
+                    cb(bmp)
+                } else {
+                    bmp.recycle()
+                }
+            }
+            val measured = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun startCapture() {
+                wv.postVisualStateCallback(
+                    expectedTag.hashCode().toLong(),
+                    object : WebView.VisualStateCallback() {
+                        override fun onComplete(requestId: Long) {
+                            wv.postDelayed({ tryCapture(0) }, if (enableJs) 120L else 60L)
+                        }
+                    }
+                )
+                // Fallback in case software-layered WebView omits VisualStateCallback.
+                wv.postDelayed({ tryCapture(0) }, if (enableJs) 320L else 280L)
+            }
+            if (onMeasureContentHeight != null && enableJs) {
+                wv.postDelayed({
+                    if (!measured.compareAndSet(false, true) || !wv.isAttachedToWindow || wv.tag != expectedTag) return@postDelayed
+                    wv.evaluateJavascript(
+                        "(function(){var b=document.body;return b?Math.ceil(b.getBoundingClientRect().height):0;})()"
+                    ) { raw ->
+                        val cssH = raw?.trim()?.trim('"')?.toFloatOrNull() ?: 0f
+                        val resized = if (cssH >= 40f) onMeasureContentHeight(cssH) else false
+                        wv.postDelayed({ startCapture() }, if (resized) 160L else 40L)
+                    }
+                }, 160L)
+            } else {
+                startCapture()
+            }
         }
     }
 }
@@ -486,77 +652,214 @@ private fun createSandboxedWebView(
 @Composable
 internal fun InlineSvgPreviewCard(
     svgCode: String,
-    title: String = trUi("SVG 矢量预览", "SVG preview"),
+    title: String = "",
     modifier: Modifier = Modifier,
+    showCaptionBelow: Boolean = false,
     onOpenFull: (() -> Unit)? = null
 ) {
     val c = agyColors()
+    val aspect = remember(svgCode) { parseSvgAspectRatio(svgCode) }
     val html = remember(svgCode, c.isDark) {
         wrapSvgInSandboxedHtml(svgCode, isDark = c.isDark, interactiveFit = false)
     }
-    val bgInt = if (c.isDark) AndroidColor.parseColor("#16181C") else AndroidColor.parseColor("#F7F8FA")
+    val cacheKey = remember(svgCode, c.isDark) {
+        "svg_${svgCode.hashCode()}_${svgCode.length}_${c.isDark}"
+    }
+    var cachedBmp by remember(cacheKey) { mutableStateOf(webPreviewSnapshotCache.get(cacheKey)) }
+    val imageBitmap = remember(cachedBmp) { cachedBmp?.takeIf { !it.isRecycled }?.asImageBitmap() }
+    val bgInt = if (c.isDark) AndroidColor.parseColor("#16181C") else AndroidColor.parseColor("#FFFFFF")
+    val cardShape = RoundedCornerShape(14.dp)
+    val sizeMod = if (aspect >= 0.72f) {
+        Modifier.fillMaxWidth().aspectRatio(aspect)
+    } else {
+        Modifier.heightIn(max = 380.dp).aspectRatio(aspect, matchHeightConstraintsFirst = true)
+    }
 
     DisableSelection {
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .height(190.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (c.isDark) Color(0xFF16181C) else Color(0xFFF7F8FA))
-                .border(0.6.dp, c.border.copy(alpha = 0.72f), RoundedCornerShape(14.dp))
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    createSandboxedWebView(ctx, enableJs = false, bgColor = bgInt).apply {
-                        tag = html.hashCode()
-                        loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-                    }
-                },
-                update = { wv ->
-                    val hKey = html.hashCode()
-                    if (wv.tag != hKey) {
-                        wv.tag = hKey
-                        wv.setBackgroundColor(bgInt)
-                        wv.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-                    }
-                },
-                onRelease = { wv ->
-                    runCatching {
-                        wv.stopLoading()
-                        wv.loadUrl("about:blank")
-                        wv.destroy()
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-            if (onOpenFull != null) {
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.CenterStart
+            ) {
                 Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.56f))
-                        .clickable { onOpenFull() }
-                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                    modifier = sizeMod
+                        .clip(cardShape)
+                        .background(if (c.isDark) Color(0xFF16181C) else Color(0xFFFFFFFF))
+                        .border(0.6.dp, c.border.copy(alpha = 0.72f), cardShape)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.OpenInFull,
-                            contentDescription = trUi("全屏预览", "Expand"),
-                            tint = Color.White,
-                            modifier = Modifier.size(11.5.dp)
+                    if (imageBitmap != null) {
+                        Image(
+                            bitmap = imageBitmap,
+                            contentDescription = title.ifBlank { trUi("SVG 预览", "SVG preview") },
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
                         )
-                        Text(
-                            text = title,
-                            fontSize = 10.5.sp,
-                            color = Color.White,
-                            maxLines = 1
+                    } else {
+                        AndroidView(
+                            factory = { ctx ->
+                                createSandboxedWebView(
+                                    ctx,
+                                    enableJs = false,
+                                    bgColor = bgInt,
+                                    enableZoom = false,
+                                    onSnapshotCaptured = { bmp ->
+                                        webPreviewSnapshotCache.put(cacheKey, bmp)
+                                        cachedBmp = bmp
+                                    }
+                                ).apply {
+                                    tag = html.hashCode()
+                                    loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                                }
+                            },
+                            update = { wv ->
+                                val hKey = html.hashCode()
+                                if (wv.tag != hKey) {
+                                    wv.tag = hKey
+                                    wv.setBackgroundColor(bgInt)
+                                    wv.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                                }
+                            },
+                            onRelease = { wv ->
+                                runCatching {
+                                    wv.tag = null
+                                    wv.stopLoading()
+                                    wv.loadUrl("about:blank")
+                                    wv.destroy()
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    if (onOpenFull != null) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable(onClick = onOpenFull)
                         )
                     }
                 }
+            }
+            if (showCaptionBelow && title.isNotBlank() && !title.startsWith("file://", ignoreCase = true) && title.length <= 60) {
+                Text(
+                    text = title,
+                    fontSize = 11.5.sp,
+                    color = c.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InlineHtmlPreviewCard(
+    htmlCode: String,
+    title: String = "",
+    modifier: Modifier = Modifier,
+    showCaptionBelow: Boolean = false,
+    onOpenFull: (() -> Unit)? = null
+) {
+    val c = agyColors()
+    val html = remember(htmlCode, c.isDark) {
+        wrapHtmlForSandbox(htmlCode, isDark = c.isDark, inlineThumbnail = true)
+    }
+    val cacheKey = remember(htmlCode, c.isDark) {
+        "html_${htmlCode.hashCode()}_${htmlCode.length}_${c.isDark}"
+    }
+    var cardHeightDp by remember(cacheKey) {
+        mutableFloatStateOf(htmlSnapshotHeightDpCache.get(cacheKey) ?: 260f)
+    }
+    var cachedBmp by remember(cacheKey) { mutableStateOf(webPreviewSnapshotCache.get(cacheKey)) }
+    val imageBitmap = remember(cachedBmp) { cachedBmp?.takeIf { !it.isRecycled }?.asImageBitmap() }
+    val bgInt = if (c.isDark) AndroidColor.parseColor("#16181C") else AndroidColor.parseColor("#FFFFFF")
+    val cardShape = RoundedCornerShape(14.dp)
+
+    DisableSelection {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(cardHeightDp.dp)
+                    .clip(cardShape)
+                    .background(if (c.isDark) Color(0xFF16181C) else Color(0xFFFFFFFF))
+                    .border(0.6.dp, c.border.copy(alpha = 0.72f), cardShape)
+            ) {
+                if (imageBitmap != null) {
+                    Image(
+                        bitmap = imageBitmap,
+                        contentDescription = title.ifBlank { trUi("HTML 预览", "HTML preview") },
+                        contentScale = ContentScale.Crop,
+                        alignment = Alignment.TopCenter,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            createSandboxedWebView(
+                                ctx,
+                                enableJs = true,
+                                bgColor = bgInt,
+                                enableZoom = false,
+                                onMeasureContentHeight = { cssH ->
+                                    val clamped = cssH.coerceIn(120f, 440f)
+                                    htmlSnapshotHeightDpCache.put(cacheKey, clamped)
+                                    val changed = kotlin.math.abs(clamped - cardHeightDp) > 6f
+                                    if (changed) cardHeightDp = clamped
+                                    changed
+                                },
+                                onSnapshotCaptured = { bmp ->
+                                    webPreviewSnapshotCache.put(cacheKey, bmp)
+                                    cachedBmp = bmp
+                                }
+                            ).apply {
+                                tag = html.hashCode()
+                                loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                            }
+                        },
+                        update = { wv ->
+                            val hKey = html.hashCode()
+                            if (wv.tag != hKey) {
+                                wv.tag = hKey
+                                wv.setBackgroundColor(bgInt)
+                                wv.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                            }
+                        },
+                        onRelease = { wv ->
+                            runCatching {
+                                wv.tag = null
+                                wv.stopLoading()
+                                wv.loadUrl("about:blank")
+                                wv.destroy()
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                if (onOpenFull != null) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .clickable(onClick = onOpenFull)
+                    )
+                }
+            }
+            if (showCaptionBelow && title.isNotBlank() && !title.startsWith("file://", ignoreCase = true) && title.length <= 60) {
+                Text(
+                    text = title,
+                    fontSize = 11.5.sp,
+                    color = c.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 2.dp)
+                )
             }
         }
     }
@@ -590,92 +893,186 @@ internal fun SandboxedCodePreviewDialog(
     val allowIsolatedJs = !isSvg
     val bgInt = if (c.isDark) AndroidColor.parseColor("#16181C") else AndroidColor.parseColor("#FFFFFF")
 
+    if (isSvg) {
+        val scope = rememberCoroutineScope()
+        var isClosing by remember { mutableStateOf(false) }
+        val backdropAlpha = remember { Animatable(0f) }
+        val contentScale = remember { Animatable(0.92f) }
+
+        LaunchedEffect(Unit) {
+            launch { backdropAlpha.animateTo(1f, tween(200)) }
+            launch { contentScale.animateTo(1f, AgyMotion.ApplePopupScaleSpring) }
+        }
+
+        fun requestDismiss() {
+            if (isClosing) return
+            isClosing = true
+            scope.launch {
+                val j1 = launch { backdropAlpha.animateTo(0f, tween(160)) }
+                val j2 = launch { contentScale.animateTo(0.92f, AgyMotion.ApplePopupExitSpring) }
+                j1.join()
+                j2.join()
+                onDismiss()
+            }
+        }
+
+        Dialog(
+            onDismissRequest = { requestDismiss() },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                dialogWindow?.apply {
+                    setDimAmount(0f)
+                    clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                    setBackgroundDrawable(ColorDrawable(AndroidColor.TRANSPARENT))
+                    setWindowAnimations(0)
+                    setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    @Suppress("DEPRECATION")
+                    statusBarColor = AndroidColor.TRANSPARENT
+                    @Suppress("DEPRECATION")
+                    navigationBarColor = AndroidColor.TRANSPARENT
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = backdropAlpha.value.coerceIn(0f, 1f)))
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        createSandboxedWebView(ctx, enableJs = false, bgColor = AndroidColor.BLACK, enableZoom = true).apply {
+                            tag = htmlPayload.hashCode()
+                            loadDataWithBaseURL(null, htmlPayload, "text/html", "UTF-8", null)
+                        }
+                    },
+                    update = { wv ->
+                        val key = htmlPayload.hashCode()
+                        if (wv.tag != key) {
+                            wv.tag = key
+                            wv.loadDataWithBaseURL(null, htmlPayload, "text/html", "UTF-8", null)
+                        }
+                    },
+                    onRelease = { wv ->
+                        runCatching {
+                            wv.stopLoading()
+                            wv.loadUrl("about:blank")
+                            wv.destroy()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val s = contentScale.value
+                            scaleX = s
+                            scaleY = s
+                            alpha = backdropAlpha.value.coerceIn(0f, 1f)
+                        }
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(14.dp)
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.16f))
+                        .clickable { requestDismiss() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = trUi("关闭", "Close"),
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+        return
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 28.dp),
-            shape = RoundedCornerShape(22.dp),
-            color = c.surface,
-            border = BorderStroke(0.6.dp, c.border.copy(alpha = 0.8f))
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.surfaceElevated)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = when {
-                                isSvg -> trUi("SVG 预览", "SVG preview")
-                                isMermaid -> trUi("Mermaid 图表", "Mermaid diagram")
-                                else -> "${normLang.ifEmpty { "HTML" }.uppercase(Locale.ROOT)} ${trUi("预览", "preview")}"
-                            },
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = c.textPrimary
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(c.greenBg)
-                                .padding(horizontal = 7.dp, vertical = 2.5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = null,
-                                tint = c.green,
-                                modifier = Modifier.size(10.5.dp)
-                            )
-                            Text(
-                                text = trUi("沙箱 · 已禁网", "Sandbox · Offline"),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.green
-                            )
-                        }
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.apply {
+                setDimAmount(0f)
+                clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    attributes = attributes.apply {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        IconButton(
-                            onClick = { showRawSource = !showRawSource },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (showRawSource) Icons.Rounded.Visibility else Icons.Rounded.Code,
-                                contentDescription = if (showRawSource) trUi("显示预览", "Show preview") else trUi("查看源码", "View source"),
-                                tint = c.textSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = trUi("关闭", "Close"),
-                                tint = c.textSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    attributes = attributes.apply {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                     }
                 }
+                WindowCompat.setDecorFitsSystemWindows(this, false)
+                setBackgroundDrawable(ColorDrawable(bgInt))
+                setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                @Suppress("DEPRECATION")
+                statusBarColor = AndroidColor.TRANSPARENT
+                @Suppress("DEPRECATION")
+                navigationBarColor = AndroidColor.TRANSPARENT
+                val controller = WindowCompat.getInsetsController(this, decorView)
+                controller.isAppearanceLightStatusBars = !c.isDark
+                controller.isAppearanceLightNavigationBars = !c.isDark
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(c.surface)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.surfaceElevated)
+                    .statusBarsPadding()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(
+                        onClick = { showRawSource = !showRawSource },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showRawSource) Icons.Rounded.Visibility else Icons.Rounded.Code,
+                            contentDescription = if (showRawSource) trUi("显示预览", "Show preview") else trUi("查看源码", "View source"),
+                            tint = c.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = trUi("关闭", "Close"),
+                            tint = c.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
 
                 if (showRawSource) {
                     Text(
@@ -688,12 +1085,13 @@ internal fun SandboxedCodePreviewDialog(
                             .fillMaxSize()
                             .background(c.codeBg)
                             .verticalScroll(rememberScrollState())
+                            .navigationBarsPadding()
                             .padding(14.dp)
                     )
                 } else {
                     AndroidView(
                         factory = { ctx ->
-                            createSandboxedWebView(ctx, enableJs = allowIsolatedJs, bgColor = bgInt).apply {
+                            createSandboxedWebView(ctx, enableJs = allowIsolatedJs, bgColor = bgInt, enableZoom = true).apply {
                                 tag = htmlPayload.hashCode()
                                 loadDataWithBaseURL(null, htmlPayload, "text/html", "UTF-8", null)
                             }
@@ -715,7 +1113,6 @@ internal fun SandboxedCodePreviewDialog(
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-            }
         }
     }
 }
@@ -777,6 +1174,7 @@ private sealed class LoadedInlineVisual {
         val aspectRatio: Float = 1.5f
     ) : LoadedInlineVisual()
     data class Svg(val code: String) : LoadedInlineVisual()
+    data class Html(val code: String) : LoadedInlineVisual()
     data class Failed(val reason: String) : LoadedInlineVisual()
 }
 
@@ -810,6 +1208,20 @@ internal fun InlineMarkdownImageCard(
                 }.getOrNull()
                 if (!decoded.isNullOrBlank()) LoadedInlineVisual.Svg(decoded)
                 else LoadedInlineVisual.Failed(AppI18n.tr("SVG 数据无效", "Invalid SVG data"))
+            }
+            lower.startsWith("data:text/html") -> {
+                val decoded = runCatching {
+                    val idx = cleanTarget.indexOf(',')
+                    val header = cleanTarget.substring(0, idx)
+                    val payload = cleanTarget.substring(idx + 1)
+                    if (header.contains(";base64", ignoreCase = true)) {
+                        String(Base64.decode(payload, Base64.DEFAULT), Charsets.UTF_8)
+                    } else {
+                        decodePercentEncodedUtf8(payload)
+                    }
+                }.getOrNull()
+                if (!decoded.isNullOrBlank()) LoadedInlineVisual.Html(decoded)
+                else LoadedInlineVisual.Failed(AppI18n.tr("HTML 数据无效", "Invalid HTML data"))
             }
             lower.startsWith("data:image/") -> {
                 val res = withContext(Dispatchers.IO) {
@@ -872,6 +1284,22 @@ internal fun InlineMarkdownImageCard(
                             }
                             if (!svgText.isNullOrBlank()) LoadedInlineVisual.Svg(svgText)
                             else LoadedInlineVisual.Failed(AppI18n.tr("SVG 读取失败", "Failed to read SVG"))
+                        } else if (isHtmlPath(decodedPath)) {
+                            val htmlText = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    if (file.length() > 2 * 1024 * 1024) error(AppI18n.tr("HTML 文件过大", "HTML file too large"))
+                                    file.readText(Charsets.UTF_8)
+                                }
+                            }
+                            htmlText.fold(
+                                onSuccess = { txt ->
+                                    if (txt.isNotBlank()) LoadedInlineVisual.Html(txt)
+                                    else LoadedInlineVisual.Failed(AppI18n.tr("HTML 文件为空", "HTML file is empty"))
+                                },
+                                onFailure = { err ->
+                                    LoadedInlineVisual.Failed(err.message ?: AppI18n.tr("HTML 读取失败", "Failed to read HTML"))
+                                }
+                            )
                         } else {
                             val bmp = withContext(Dispatchers.IO) { decodeSampledFileForCard(file) }
                             if (bmp != null) {
@@ -916,12 +1344,25 @@ internal fun InlineMarkdownImageCard(
             is LoadedInlineVisual.Svg -> {
                 InlineSvgPreviewCard(
                     svgCode = cur.code,
-                    title = alt.ifBlank { trUi("SVG 预览", "SVG preview") },
+                    title = alt.ifBlank { cleanTarget.substringAfterLast('/').substringBefore('?') },
                     modifier = modifier,
+                    showCaptionBelow = true,
                     onOpenFull = { openSvgDialog = true }
                 )
                 if (openSvgDialog) {
                     SandboxedCodePreviewDialog(lang = "svg", code = cur.code, onDismiss = { openSvgDialog = false })
+                }
+            }
+            is LoadedInlineVisual.Html -> {
+                InlineHtmlPreviewCard(
+                    htmlCode = cur.code,
+                    title = alt.ifBlank { cleanTarget.substringAfterLast('/').substringBefore('?') },
+                    modifier = modifier,
+                    showCaptionBelow = true,
+                    onOpenFull = { openSvgDialog = true }
+                )
+                if (openSvgDialog) {
+                    SandboxedCodePreviewDialog(lang = "html", code = cur.code, onDismiss = { openSvgDialog = false })
                 }
             }
             is LoadedInlineVisual.Raster -> Column(
