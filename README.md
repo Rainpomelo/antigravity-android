@@ -8,7 +8,7 @@ Antigravity CLI 的原生 Android 客户端（Jetpack Compose，ARM64）。
 
 | 主界面 | 模型与推理强度 | 侧边栏与额度 | 设置中心 |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/home.jpg" width="190" alt="主界面" /> | <img src="docs/screenshots/models.jpg" width="190" alt="模型与推理强度" /> | <img src="docs/screenshots/drawer.png" width="190" alt="侧边栏与额度" /> | <img src="docs/screenshots/settings.jpg" width="190" alt="设置中心" /> |
+| <img src="docs/screenshots/home-v2.jpg" width="190" alt="主界面" /> | <img src="docs/screenshots/models.jpg" width="190" alt="模型与推理强度" /> | <img src="docs/screenshots/drawer-v2.png" width="190" alt="侧边栏与额度" /> | <img src="docs/screenshots/settings.jpg" width="190" alt="设置中心" /> |
 
 ## 主要功能
 
