@@ -4999,30 +4999,12 @@ fun CliUpdateSheet(
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(trUi("内核版本", "CLI kernel version"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "v${state.currentVersion}",
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = c.textMuted
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(if (state.isHotUpdated) c.accentContainer else c.surfaceSubtle)
-                                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                                ) {
-                                    Text(
-                                        text = if (state.isHotUpdated) trUi("热更新版", "Hot-updated") else trUi("内置版", "Bundled"),
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (state.isHotUpdated) c.onAccentContainer else c.textSecondary
-                                    )
-                                }
-                            }
+                            Text(
+                                text = "v${state.currentVersion}",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = c.textMuted
+                            )
                         }
                     }
                     Row(

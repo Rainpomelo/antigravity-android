@@ -695,11 +695,9 @@ class AgyCliManager(private val context: Context) {
         proxyUrl: String,
         apiKey: String
     ): Result<QuotaSummary> = runCatching {
-        val (usageRaw, creditsRaw) = coroutineScope {
-            val usageDef = async { runCli(mode, listOf("-p", "/usage"), proxyUrl, apiKey, timeoutSec = 25) }
-            val creditsDef = async { runCli(mode, listOf("-p", "/credits"), proxyUrl, apiKey, timeoutSec = 15) }
-            usageDef.await().getOrThrow() to creditsDef.await().getOrNull()
-        }
+        // Run /usage and /credits sequentially to avoid spawning two concurrent ~220 MB agy-bin processes
+        val usageRaw = runCli(mode, listOf("-p", "/usage"), proxyUrl, apiKey, timeoutSec = 25).getOrThrow()
+        val creditsRaw = runCli(mode, listOf("-p", "/credits"), proxyUrl, apiKey, timeoutSec = 15).getOrNull()
         val groupsMap = linkedMapOf<String, MutableList<QuotaBucket>>()
         usageRaw.lineSequence()
             .map { it.trim() }

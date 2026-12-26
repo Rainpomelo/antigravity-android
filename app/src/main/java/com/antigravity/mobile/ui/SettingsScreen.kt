@@ -4144,7 +4144,6 @@ private fun AccountAndLogsTab(
                     subtitle = trUi("应用 v${appUpdate.currentVersion} · 内核 v${cliUpdate.currentVersion}", "App v${appUpdate.currentVersion} · Kernel v${cliUpdate.currentVersion}"),
                     valueText = when {
                         appUpdate.hasUpdate || cliUpdate.hasUpdate -> trUi("有新版本", "Update Available")
-                        cliUpdate.isHotUpdated -> trUi("热更新内核", "Hot-Updated")
                         else -> trUi("已最新", "Up to Date")
                     },
                     onClick = onOpenCliUpdate

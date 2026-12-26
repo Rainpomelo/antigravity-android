@@ -112,7 +112,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         MainUiState(
             mode = initialMode,
-            statusText = if (initialIsEn) "Starting local ACP engine..." else "正在启动本地 ACP 引擎...",
+            statusText = if (initialIsEn) "Waking engine" else "唤醒引擎",
             currentSessionTitle = if (initialIsEn) "New chat" else "新对话",
             slashCommands = AppI18n.localizeSlashCommands(DEFAULT_SLASH_COMMANDS, initialIsEn),
             workspaceCwd = prefs.workspaceCwd,
@@ -720,10 +720,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
         }
         observeEvents()
-        refreshAccountAndQuota(force = true)
+        autoUpdateChecked = true
+        connectAndReady()
         checkAppUpdate(silent = true)
         checkCliUpdate(silent = true)
-        connectAndReady()
     }
 
     private fun observeEvents() {
@@ -1008,10 +1008,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTING,
-                        statusText = AppI18n.tr(
-                            "正在启动 $modeLabel 模式本地引擎...",
-                            "Starting local $modeLabel engine..."
-                        ),
+                        statusText = AppI18n.tr("唤醒引擎", "Waking engine"),
                         bannerMessage = null,
                         authUrl = null,
                         cliUpdate = it.cliUpdate.copy(isKernelMissing = false)
@@ -1061,7 +1058,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                _uiState.update { it.copy(engineVersion = client.agentVersion) }
+                _uiState.update {
+                    it.copy(
+                        engineVersion = client.agentVersion,
+                        statusText = AppI18n.tr("同步会话", "Syncing session")
+                    )
+                }
                 AgyEngineService.startOrUpdate(
                     getApplication(),
                     AppI18n.tr(
@@ -1130,7 +1132,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         autoUpdateChecked = true
                         checkCliUpdate(silent = true)
                     }
-                    refreshAccountAndQuota(force = false)
+                    // Defer /usage & /credits CLI spawns until after session/list settles so cold start isn't competing with 2 extra agy-bin processes
+                    viewModelScope.launch {
+                        kotlinx.coroutines.delay(1200L)
+                        if (_uiState.value.connectionState == ConnectionState.READY && _uiState.value.mode == st.mode) {
+                            refreshAccountAndQuota(force = false)
+                        }
+                    }
                 } else {
                     savedCliDeferred.cancel()
                     val err = newRes.exceptionOrNull()
@@ -1214,7 +1222,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 messages = emptyList()
             )
         }
-        refreshAccountAndQuota(force = true)
         connectAndReady()
     }
 

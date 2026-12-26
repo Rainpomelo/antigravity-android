@@ -8,9 +8,18 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -18,6 +27,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -49,11 +60,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -76,6 +91,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -106,6 +122,8 @@ import com.antigravity.mobile.ui.components.*
 import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.agyColors
 import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlin.random.Random
 
 private val WELCOME_GREETINGS = listOf(
@@ -1062,7 +1080,11 @@ fun MainScreen(vm: MainViewModel) {
                                         .fillMaxSize()
                                         .padding(top = topBarClearanceDp)
                                 ) {
-                                    MinimalEmptyState(greetingIndex = greetingIndex)
+                                    MinimalEmptyState(
+                                        greetingIndex = greetingIndex,
+                                        isReady = state.connectionState == ConnectionState.READY,
+                                        replayNonce = newChatNonce
+                                    )
                                 }
                                 else -> {
                                     val canRetryNow = state.connectionState == ConnectionState.READY && !state.isStreaming
@@ -2055,16 +2077,15 @@ fun MainScreen(vm: MainViewModel) {
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .alpha(if (isModeBusy) 0.55f else 1f)
+                                    .alpha(if (isModeBusy) 0.82f else 1f)
                                     .padding(horizontal = 13.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                if (isModeBusy) {
-                                    CircularProgressIndicator(
+                                if (isModeBusy && state.isSwitchingMode) {
+                                    TriDotOrbitLoader(
                                         modifier = Modifier.size(12.dp),
-                                        strokeWidth = 1.6.dp,
-                                        color = c.textPrimary
+                                        color = c.accent
                                     )
                                 } else if (isRoot) {
                                     Icon(
@@ -2085,9 +2106,58 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
 
-                // Actionable status / auth banner directly below floating header
+                // Sleek floating boot capsule while connecting (+ crisp Ready flash) vs full alert card for errors/auth
+                val isConnectingOnly = state.connectionState == ConnectionState.CONNECTING &&
+                    state.bannerMessage == null &&
+                    state.authUrl == null
+                var wasConnectingForCapsule by remember { mutableStateOf(isConnectingOnly) }
+                var showReadyFlash by remember { mutableStateOf(false) }
+                LaunchedEffect(state.connectionState, state.bannerMessage, state.authUrl) {
+                    when {
+                        isConnectingOnly -> {
+                            wasConnectingForCapsule = true
+                            showReadyFlash = false
+                        }
+                        wasConnectingForCapsule && state.connectionState == ConnectionState.READY &&
+                            state.bannerMessage == null && state.authUrl == null -> {
+                            wasConnectingForCapsule = false
+                            showReadyFlash = true
+                            kotlinx.coroutines.delay(420L)
+                            showReadyFlash = false
+                        }
+                        else -> {
+                            wasConnectingForCapsule = false
+                            showReadyFlash = false
+                        }
+                    }
+                }
+                val showBootCapsule = isConnectingOnly || showReadyFlash
                 AnimatedVisibility(
-                    visible = state.connectionState != ConnectionState.READY || state.bannerMessage != null || state.authUrl != null,
+                    visible = showBootCapsule,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
+                        fadeIn(tween(160)) +
+                        scaleIn(initialScale = 0.92f, animationSpec = tween(180)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
+                        fadeOut(tween(150)) +
+                        scaleOut(targetScale = 0.94f, animationSpec = tween(150))
+                ) {
+                    EngineBootCapsule(
+                        phaseLabel = if (showReadyFlash) trUi("已就绪", "Ready") else state.statusText,
+                        isDone = showReadyFlash,
+                        isSyncing = !showReadyFlash && (
+                            state.statusText.contains("同步") ||
+                                state.statusText.contains("Sync", ignoreCase = true)
+                            ),
+                        modifier = Modifier.padding(top = 2.dp, bottom = 4.dp)
+                    )
+                }
+
+                // Actionable status / auth banner directly below floating header
+                val showAlertBanner = !showBootCapsule &&
+                    (state.connectionState != ConnectionState.READY || state.bannerMessage != null || state.authUrl != null)
+                AnimatedVisibility(
+                    visible = showAlertBanner,
                     enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
                     exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
                 ) {
@@ -2500,6 +2570,145 @@ private fun ComposerAddMenuItem(
 }
 
 @Composable
+private fun EngineBootCapsule(
+    phaseLabel: String,
+    isDone: Boolean,
+    isSyncing: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val c = agyColors()
+    val progress = remember { Animatable(0.08f) }
+    LaunchedEffect(isSyncing, isDone) {
+        when {
+            isDone -> progress.animateTo(1f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
+            isSyncing -> progress.animateTo(
+                targetValue = 0.90f,
+                animationSpec = tween(durationMillis = 2400, easing = CubicBezierEasing(0.18f, 0.86f, 0.28f, 1f))
+            )
+            else -> {
+                if (progress.value > 0.42f) progress.snapTo(0.08f)
+                progress.animateTo(0.38f, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+
+    val shimmer = rememberInfiniteTransition(label = "bootCapsuleShimmer")
+    val shimmerPhase by shimmer.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "bootShimmerPhase"
+    )
+    val pillBg = if (c.isDark) c.surfaceElevated.copy(alpha = 0.92f) else Color.White.copy(alpha = 0.96f)
+    val railBlue = Color(0xFF4F86F7)
+    val railViolet = Color(0xFF8C6FF0)
+    val railCoral = Color(0xFFE06C75)
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = pillBg,
+        shadowElevation = if (c.isDark) 2.dp else 4.dp,
+        border = BorderStroke(
+            width = 0.65.dp,
+            color = if (isDone) c.green.copy(alpha = 0.40f) else c.border.copy(alpha = if (c.isDark) 0.72f else 0.55f)
+        )
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 12.dp, end = 14.dp, top = 7.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                AnimatedContent(
+                    targetState = isDone,
+                    transitionSpec = {
+                        (fadeIn(tween(150)) + scaleIn(initialScale = 0.65f, animationSpec = tween(170))) togetherWith
+                            (fadeOut(tween(110)) + scaleOut(targetScale = 0.7f, animationSpec = tween(110)))
+                    },
+                    label = "bootIcon"
+                ) { done ->
+                    if (done) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = c.green,
+                            modifier = Modifier.size(13.5.dp)
+                        )
+                    } else {
+                        TriDotOrbitLoader(
+                            modifier = Modifier.size(13.5.dp),
+                            color = railBlue
+                        )
+                    }
+                }
+                AnimatedContent(
+                    targetState = phaseLabel,
+                    transitionSpec = {
+                        (fadeIn(tween(160)) + slideInVertically(tween(180)) { it / 2 }) togetherWith
+                            (fadeOut(tween(110)) + slideOutVertically(tween(140)) { -it / 2 })
+                    },
+                    label = "bootPhaseText"
+                ) { label ->
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isDone) c.green else c.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Crisp inset Gemini-spectrum shimmer rail (GPU-drawn, zero layout thrash)
+            Canvas(
+                modifier = Modifier
+                    .padding(start = 14.dp, end = 14.dp, bottom = 5.dp)
+                    .width(76.dp)
+                    .height(2.5.dp)
+            ) {
+                val r = size.height / 2f
+                val corner = androidx.compose.ui.geometry.CornerRadius(r, r)
+                drawRoundRect(
+                    color = c.border.copy(alpha = if (c.isDark) 0.40f else 0.48f),
+                    cornerRadius = corner,
+                    size = size
+                )
+                val fillW = (size.width * progress.value.coerceIn(0f, 1f))
+                if (fillW > 0f) {
+                    val clampedW = fillW.coerceAtLeast(size.height)
+                    if (isDone) {
+                        drawRoundRect(
+                            color = c.green,
+                            cornerRadius = corner,
+                            size = androidx.compose.ui.geometry.Size(clampedW, size.height)
+                        )
+                    } else {
+                        val bandCenter = clampedW * shimmerPhase
+                        val bandHalf = (size.width * 0.28f).coerceAtLeast(18f)
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(railBlue, railViolet, railCoral, railViolet, railBlue),
+                                startX = bandCenter - bandHalf,
+                                endX = bandCenter + bandHalf
+                            ),
+                            cornerRadius = corner,
+                            size = androidx.compose.ui.geometry.Size(clampedW, size.height)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SmallActionPill(
     label: String,
     primary: Boolean,
@@ -2523,28 +2732,351 @@ private fun SmallActionPill(
 }
 
 @Composable
-private fun MinimalEmptyState(greetingIndex: Int) {
+private fun MinimalEmptyState(
+    greetingIndex: Int,
+    isReady: Boolean = true,
+    replayNonce: Int = 0
+) {
     val c = agyColors()
+    val density = LocalDensity.current
     val greetingPair = WELCOME_GREETINGS[greetingIndex.coerceIn(WELCOME_GREETINGS.indices)]
     val greeting = trUi(greetingPair.first, greetingPair.second)
-    Column(
+    val textMeasurer = rememberTextMeasurer()
+
+    // Frame-locked render channels (read strictly in graphicsLayer / drawWithContent -> zero recomposition, zero frame lag)
+    var starAlpha by remember { mutableFloatStateOf(0f) }
+    var starX by remember { mutableFloatStateOf(0f) }
+    var starY by remember { mutableFloatStateOf(0f) }
+    var starScaleX by remember { mutableFloatStateOf(0.18f) }
+    var starScaleY by remember { mutableFloatStateOf(0.18f) }
+    var starRot by remember { mutableFloatStateOf(-110f) }
+    var revealEndFrac by remember { mutableFloatStateOf(0f) }
+    var haloProgress by remember { mutableFloatStateOf(0f) }
+    var animFullySettled by remember { mutableStateOf(false) }
+
+    val starRestDp = 42.dp
+    val starRollDp = 24.dp
+    val starGapDp = 14.dp
+    val rollScale = starRollDp.value / starRestDp.value
+    // Material 3 emphasized curves + true physics constants
+    val emphasizedDecel = remember { CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f) }
+    val rollEase = remember { CubicBezierEasing(0.32f, 0f, 0.22f, 1f) }
+    val softEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .padding(start = 24.dp, end = 24.dp, bottom = 22.dp),
-        verticalArrangement = Arrangement.Bottom,
-        horizontalAlignment = Alignment.CenterHorizontally
+        contentAlignment = Alignment.BottomCenter
     ) {
-        GeminiSparkleIcon(size = 42.dp)
-        Spacer(Modifier.height(14.dp))
-        Text(
-            text = greeting,
-            fontSize = 25.sp,
-            lineHeight = 33.sp,
-            fontWeight = FontWeight.Normal,
-            letterSpacing = (-0.3).sp,
-            color = c.textPrimary,
-            textAlign = TextAlign.Center
+        val maxTextWidthPx = with(density) { constraints.maxWidth.toFloat().coerceAtLeast(120f) }
+        val baseStyle = remember(c.textPrimary) {
+            TextStyle(
+                fontSize = 25.sp,
+                lineHeight = 33.sp,
+                fontWeight = FontWeight.Normal,
+                letterSpacing = (-0.3).sp,
+                color = c.textPrimary,
+                textAlign = TextAlign.Center
+            )
+        }
+        val measuredBase = remember(greeting, baseStyle, textMeasurer) {
+            textMeasurer.measure(greeting, style = baseStyle, maxLines = 1, softWrap = false)
+        }
+        val fittedFontSizeSp = remember(measuredBase.size.width, maxTextWidthPx) {
+            if (measuredBase.size.width > maxTextWidthPx && measuredBase.size.width > 0) {
+                (25f * maxTextWidthPx / measuredBase.size.width).coerceIn(16f, 25f)
+            } else 25f
+        }
+        val fittedStyle = remember(fittedFontSizeSp, baseStyle) {
+            baseStyle.copy(
+                fontSize = fittedFontSizeSp.sp,
+                lineHeight = (fittedFontSizeSp * 1.32f).sp
+            )
+        }
+        val measuredText = remember(greeting, fittedStyle, textMeasurer) {
+            textMeasurer.measure(greeting, style = fittedStyle, maxLines = 1, softWrap = false)
+        }
+
+        val textW = measuredText.size.width.toFloat().coerceAtLeast(1f)
+        val textH = measuredText.size.height.toFloat().coerceAtLeast(1f)
+        val starRestPx = with(density) { starRestDp.toPx() }
+        val starRollPx = with(density) { starRollDp.toPx() }
+        val gapPx = with(density) { starGapDp.toPx() }
+        val dropOffsetPx = with(density) { 74.dp.toPx() }
+        val hopAmpPx = with(density) { 4.dp.toPx() }
+        val leapPeakAboveRestPx = with(density) { 38.dp.toPx() }
+        // Wide photographic smoothstep fade trail (~48% of line width, clamped 84–136 dp) for silky light-to-deep reveal
+        val trailW = (textW * 0.48f).coerceIn(
+            with(density) { 84.dp.toPx() },
+            with(density) { 136.dp.toPx() }
         )
+
+        // Coordinate origin = center of resting star slot (x=0 center, y=0 resting star center)
+        val textCenterY = starRestPx / 2f + gapPx + textH / 2f
+        val startRollX = -textW / 2f + starRollPx * 0.10f
+        val endRollX = textW / 2f + starRollPx * 0.45f
+        // Physical no-slip rolling angle (circumference = PI * diameter)
+        val rollDistPx = (endRollX - startRollX).coerceAtLeast(1f)
+        val naturalRollDeg = (rollDistPx / (PI.toFloat() * starRollPx)) * 360f
+
+        LaunchedEffect(isReady, greeting, replayNonce) {
+            animFullySettled = false
+            haloProgress = 0f
+            revealEndFrac = 0f
+            starAlpha = 0f
+            starScaleX = 0.24f
+            starScaleY = 0.24f
+            starRot = -120f
+            starX = startRollX
+            starY = textCenterY - dropOffsetPx
+
+            // Keep center completely blank until engine is READY
+            if (!isReady) return@LaunchedEffect
+
+            // Unhurried pause so the green ✓ capsule settles cleanly first
+            kotlinx.coroutines.delay(180L)
+
+            val clock = Animatable(0f)
+
+            // 1. True gravity free-fall (y = u^2) with slow smoothstep fade-in (light -> deep) & downward stretch (520ms)
+            clock.snapTo(0f)
+            clock.animateTo(1f, tween(520, easing = LinearEasing)) {
+                val u = value
+                val grav = u * u
+                // Gentle cubic smoothstep fade: stays translucent near top, deepens gradually into impact (~0.88)
+                val fade = u * u * (3f - 2f * u) * 0.88f
+                val grow = softEase.transform(u)
+                val stretch = sin(u * PI).toFloat() * 0.14f
+                starAlpha = fade
+                starX = startRollX
+                starY = (textCenterY - dropOffsetPx) + dropOffsetPx * grav
+                val baseSc = 0.24f + (rollScale - 0.24f) * grow
+                // Volume-preserving stretch (sx * sy ≈ 1)
+                starScaleX = baseSc / (1f + stretch)
+                starScaleY = baseSc * (1f + stretch)
+                starRot = -120f * (1f - grow)
+            }
+
+            // 1b. Volume-preserving impact squash & organic rebound (190ms) — star finishes deepening to 1.0
+            val squashSink = starRollPx * 0.13f
+            clock.snapTo(0f)
+            clock.animateTo(1f, tween(80, easing = emphasizedDecel)) {
+                val u = value
+                val sy = 1f - 0.22f * u
+                starScaleY = rollScale * sy
+                starScaleX = rollScale / sy
+                starY = textCenterY + squashSink * u
+                starAlpha = 0.88f + 0.06f * u
+            }
+            clock.snapTo(0f)
+            clock.animateTo(1f, tween(110, easing = softEase)) {
+                val u = value
+                val sy = 0.78f + 0.22f * u
+                starScaleY = rollScale * sy
+                starScaleX = rollScale / sy
+                starY = textCenterY + squashSink * (1f - u)
+                starAlpha = 0.94f + 0.06f * u
+            }
+            starAlpha = 1f
+
+            // 2 + 3. Single unified clock from roll -> quarter-pipe bank turn -> parabolic arc home -> halo settle
+            // (Zero parallel Animatables, zero dead stop, C0+tangent continuous trajectory at 120 Hz)
+            val rollMs = ((textW / with(density) { 1.dp.toPx() }) * 4.2f).coerceIn(1150f, 1480f)
+            val leapMs = 860f
+            val haloStartOffsetMs = rollMs + leapMs * 0.74f
+            val haloDurMs = 660f
+            val totalFlightMs = maxOf(rollMs + leapMs, haloStartOffsetMs + haloDurMs)
+
+            val maxRevealPx = textW + trailW
+            val rollEndRevealFrac = ((endRollX + textW / 2f + trailW * 0.22f) / maxRevealPx).coerceIn(0f, 1f)
+            val bankOutX = endRollX + with(density) { 26.dp.toPx() }
+            val bankOutY = textCenterY - with(density) { 2.dp.toPx() }
+            val apexX = endRollX * 0.22f
+            val apexY = -leapPeakAboveRestPx
+            // Roll right = clockwise (+); leap back left = counter-clockwise (-), landing upright at 0° mod 360°
+            val leapAlignedDeg = (kotlin.math.floor((naturalRollDeg - 80f) / 360f) * 360f)
+            val leapEase = CubicBezierEasing(0.36f, 0f, 0.22f, 1f)
+            val rotSettleEase = CubicBezierEasing(0.28f, 0f, 0.24f, 1f)
+            val inkTailEase = CubicBezierEasing(0.25f, 0f, 0.20f, 1f)
+
+            val flightClock = Animatable(0f)
+            flightClock.animateTo(
+                targetValue = totalFlightMs,
+                animationSpec = tween(durationMillis = totalFlightMs.toInt(), easing = LinearEasing)
+            ) {
+                val ms = value
+                if (ms <= rollMs) {
+                    val s = (ms / rollMs).coerceIn(0f, 1f)
+                    val t = rollEase.transform(s)
+                    val curX = startRollX + rollDistPx * t
+                    // Exact integer bounce count (2.0) guarantees star lands flush on textCenterY at s=0 and s=1
+                    val hopPhase = (t * 2f) % 1f
+                    val env = sin(t * PI).toFloat()
+                    val hop = 4f * hopPhase * (1f - hopPhase) * hopAmpPx * env
+                    starX = curX
+                    starY = textCenterY - hop
+                    starScaleX = rollScale
+                    starScaleY = rollScale
+                    starRot = naturalRollDeg * t
+                    val maskHeadPx = (curX + textW / 2f + trailW * 0.22f).coerceIn(0f, maxRevealPx)
+                    revealEndFrac = maskHeadPx / maxRevealPx
+                } else {
+                    val rawU = ((ms - rollMs) / leapMs).coerceIn(0f, 1f)
+                    val u = leapEase.transform(rawU)
+                    val inv = 1f - u
+                    // Single cubic Bezier carving rightward out of the roll, curving up and gliding home to (0, 0)
+                    val b0 = inv * inv * inv
+                    val b1 = 3f * inv * inv * u
+                    val b2 = 3f * inv * u * u
+                    starX = b0 * endRollX + b1 * bankOutX + b2 * apexX
+                    starY = b0 * textCenterY + b1 * bankOutY + b2 * apexY
+
+                    // Reverse momentum into counter-clockwise glide back to upright 0° mod 360°
+                    val rT = rotSettleEase.transform(rawU)
+                    starRot = naturalRollDeg + (leapAlignedDeg - naturalRollDeg) * rT
+
+                    // Smooth growth rollScale -> 1.0 with subtle elastic cushion on arrival (no competing spring coroutine)
+                    val gT = softEase.transform(rawU)
+                    val baseSc = rollScale + (1f - rollScale) * gT
+                    val turnSquash = if (rawU < 0.28f) {
+                        sin((rawU / 0.28f) * PI).toFloat() * 0.08f
+                    } else 0f
+                    val landBounce = if (rawU > 0.72f) {
+                        val lv = (rawU - 0.72f) / 0.28f
+                        sin(lv * PI).toFloat() * 0.055f * (1f - lv * 0.4f)
+                    } else 0f
+                    val syMod = 1f - turnSquash + landBounce
+                    starScaleY = baseSc * syMod
+                    starScaleX = baseSc / syMod
+
+                    // Final characters softly deepen to 100% ink over the first 580ms of the leap
+                    val inkU = ((ms - rollMs) / 580f).coerceIn(0f, 1f)
+                    revealEndFrac = rollEndRevealFrac + (1f - rollEndRevealFrac) * inkTailEase.transform(inkU)
+                }
+
+                haloProgress = if (ms >= haloStartOffsetMs) {
+                    emphasizedDecel.transform(((ms - haloStartOffsetMs) / haloDurMs).coerceIn(0f, 1f))
+                } else 0f
+            }
+            starRot = 0f
+            starX = 0f
+            starY = 0f
+            starScaleX = 1f
+            starScaleY = 1f
+            revealEndFrac = 1f
+            haloProgress = 1f
+            animFullySettled = true
+        }
+
+        // Fixed stage holding resting icon slot + gap + single-line greeting (zero jump or re-measure)
+        Box(contentAlignment = Alignment.TopCenter) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Spacer(Modifier.size(starRestDp))
+                Spacer(Modifier.height(starGapDp))
+
+                Text(
+                    text = greeting,
+                    style = fittedStyle,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .graphicsLayer {
+                            compositingStrategy = if (animFullySettled) {
+                                CompositingStrategy.Auto
+                            } else {
+                                CompositingStrategy.Offscreen
+                            }
+                            alpha = if (isReady) 1f else 0f
+                        }
+                        .drawWithContent {
+                            if (animFullySettled) {
+                                drawContent()
+                            } else {
+                                val maskHeadPx = revealEndFrac * (size.width + trailW)
+                                if (maskHeadPx > 0f) {
+                                    drawContent()
+                                    val fadeStart = maskHeadPx - trailW
+                                    if (fadeStart < size.width) {
+                                        val drawL = fadeStart.coerceIn(0f, size.width)
+                                        val drawR = maskHeadPx.coerceIn(0f, size.width)
+                                        if (drawR > drawL) {
+                                            // True cubic smoothstep alpha stops (1 -> 0.84 -> 0.50 -> 0.16 -> 0)
+                                            drawRect(
+                                                brush = Brush.horizontalGradient(
+                                                    colorStops = arrayOf(
+                                                        0.00f to Color.Black,
+                                                        0.25f to Color.Black.copy(alpha = 0.84f),
+                                                        0.50f to Color.Black.copy(alpha = 0.50f),
+                                                        0.75f to Color.Black.copy(alpha = 0.16f),
+                                                        1.00f to Color.Transparent
+                                                    ),
+                                                    startX = fadeStart,
+                                                    endX = maskHeadPx.coerceAtLeast(fadeStart + 1f)
+                                                ),
+                                                topLeft = Offset(drawL, 0f),
+                                                size = androidx.compose.ui.geometry.Size(drawR - drawL, size.height),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                        }
+                                        if (maskHeadPx < size.width) {
+                                            drawRect(
+                                                color = Color.Transparent,
+                                                topLeft = Offset(maskHeadPx.coerceAtLeast(0f), 0f),
+                                                size = androidx.compose.ui.geometry.Size(
+                                                    (size.width - maskHeadPx.coerceAtLeast(0f)).coerceAtLeast(0f),
+                                                    size.height
+                                                ),
+                                                blendMode = BlendMode.Clear
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                )
+            }
+
+            // Soft Gemini-spectrum halo bloom centered on resting star slot
+            Canvas(
+                modifier = Modifier
+                    .size(starRestDp)
+                    .graphicsLayer { clip = false }
+            ) {
+                val p = haloProgress
+                if (p > 0f && p < 1f) {
+                    val alpha = (1f - p) * (if (c.isDark) 0.42f else 0.30f)
+                    val radius = size.minDimension * (0.62f + 0.90f * p)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF4F86F7).copy(alpha = alpha),
+                                Color(0xFF8C6FF0).copy(alpha = alpha * 0.65f),
+                                Color(0xFFE06C75).copy(alpha = alpha * 0.30f),
+                                Color.Transparent
+                            ),
+                            center = center,
+                            radius = radius
+                        ),
+                        center = center,
+                        radius = radius
+                    )
+                }
+            }
+
+            // Rolling & leaping Gemini star drawn directly in graphicsLayer
+            GeminiSparkleIcon(
+                size = starRestDp,
+                modifier = Modifier.graphicsLayer {
+                    translationX = starX
+                    translationY = starY
+                    scaleX = starScaleX
+                    scaleY = starScaleY
+                    rotationZ = starRot
+                    alpha = starAlpha
+                }
+            )
+        }
     }
 }
 
