@@ -27,6 +27,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -38,6 +40,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -50,13 +53,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -1184,16 +1192,6 @@ private fun GeneralTab(
                 )
                 Hairline()
                 SettingValueRow(
-                    title = trUi("浮窗冲突处理", "Overlay Conflict Handling"),
-                    subtitle = trUi(
-                        "当前${if (isRootMode) "ROOT" else "普通"}模式 · ${overlayConflictMode.shortHint(false)}",
-                        "${if (isRootMode) "ROOT" else "Standard"} mode · ${overlayConflictMode.shortHint(true)}"
-                    ),
-                    valueText = overlayConflictMode.label(isEn),
-                    onClick = { activePicker = "overlayConflict" }
-                )
-                Hairline()
-                SettingValueRow(
                     title = trUi("浮窗语音触发方式", "Overlay Voice Trigger"),
                     subtitle = voiceTriggerMode.shortHint(isEn),
                     valueText = voiceTriggerMode.label(isEn),
@@ -1309,25 +1307,6 @@ private fun GeneralTab(
             options = AppLanguage.entries.map { it.name to it.label(isEn) },
             selected = currentLanguage.name,
             onSelect = { onAppLanguageChange(AppLanguage.valueOf(it)) },
-            onDismiss = { activePicker = null }
-        )
-        "overlayConflict" -> OptionPickerDialog(
-            title = trUi(
-                "浮窗冲突处理（${if (isRootMode) "ROOT" else "普通"}模式）",
-                "Overlay Conflict (${if (isRootMode) "ROOT" else "Standard"} Mode)"
-            ),
-            options = listOf(
-                OverlayConflictMode.WARN_CLOSE.name to trUi(
-                    "提示关闭 · 拦住误点并等关窗",
-                    "Ask to Close · Block taps & wait to close"
-                ),
-                OverlayConflictMode.PASSTHROUGH.name to trUi(
-                    "穿透避让 · 无需关浮窗自动穿透",
-                    "Pass-through · Tap through without closing"
-                )
-            ),
-            selected = overlayConflictMode.name,
-            onSelect = { onOverlayConflictModeChange(OverlayConflictMode.valueOf(it)) },
             onDismiss = { activePicker = null }
         )
         "voiceTrigger" -> OptionPickerDialog(
@@ -2186,12 +2165,8 @@ private fun ThemePaletteEditorDialog(
     val presets: List<ThemeColorPreset> = if (isDark) DarkThemePresets else LightThemePresets
     val previewColors = remember(isDark, palette) { resolveCustomAgyColors(isDark, palette) }
 
-    var selectedRole by remember { mutableIntStateOf(0) } // 0=accent, 1=bg, 2=surface
-    val roleColor = when (selectedRole) {
-        0 -> previewColors.accent
-        1 -> previewColors.bg
-        else -> previewColors.surface
-    }
+    var selectedRole by remember { mutableIntStateOf(0) } // 0=accent, 1=bg (card/surface derives neutrally from bg)
+    val roleColor = if (selectedRole == 0) previewColors.accent else previewColors.bg
     var localHsv by remember(selectedRole, isDark) {
         mutableStateOf(FloatArray(3).also { android.graphics.Color.colorToHSV(roleColor.toArgb(), it) })
     }
@@ -2214,42 +2189,37 @@ private fun ThemePaletteEditorDialog(
         val base = previewColors
         val nextAccent = if (selectedRole == 0) argbLong else (palette.accentArgb.takeIf { it != 0L } ?: base.accent.toArgb().toLong() and 0xFFFFFFFFL)
         val nextBg = if (selectedRole == 1) argbLong else (palette.bgArgb.takeIf { it != 0L } ?: base.bg.toArgb().toLong() and 0xFFFFFFFFL)
-        val nextSurface = if (selectedRole == 2) argbLong else (palette.surfaceArgb.takeIf { it != 0L } ?: base.surface.toArgb().toLong() and 0xFFFFFFFFL)
         onChange(
             ModeColorPalette(
                 presetId = "custom",
                 accentArgb = nextAccent,
                 bgArgb = nextBg,
-                surfaceArgb = nextSurface
+                surfaceArgb = 0L
             )
         )
     }
 
     val quickSwatches = remember(selectedRole, isDark) {
-        when (selectedRole) {
-            0 -> if (isDark) {
-                listOf(0xFFA8C7FAL, 0xFF90CAF9L, 0xFFC4B5FDL, 0xFF6EE7B7L, 0xFFF5B971L, 0xFFF9A8D4L, 0xFF80CBC4L, 0xFFE5E7EBL)
+        if (selectedRole == 0) {
+            if (isDark) {
+                listOf(0xFFA8C7FAL, 0xFF64B5F6L, 0xFFC4B5FDL, 0xFF6EE7B7L, 0xFFF5B971L, 0xFFF9A8D4L, 0xFF80CBC4L, 0xFFE5E7EBL)
             } else {
                 listOf(0xFF0B57D0L, 0xFF006B54L, 0xFF6750A4L, 0xFFC2185BL, 0xFF8C5319L, 0xFF0284C7L, 0xFFD97706L, 0xFF202124L)
             }
-            1 -> if (isDark) {
-                listOf(0xFF131314L, 0xFF000000L, 0xFF0F111AL, 0xFF0E1512L, 0xFF171310L, 0xFF161014L, 0xFF101820L, 0xFF1C1C1EL)
+        } else {
+            if (isDark) {
+                listOf(0xFF000000L, 0xFF0D0D0DL, 0xFF121212L, 0xFF181818L, 0xFF1F1F1FL, 0xFF0F111AL, 0xFF101512L, 0xFF181310L)
             } else {
-                listOf(0xFFFFFFFFL, 0xFFFAF7F2L, 0xFFF6FBF9L, 0xFFFDFBFFL, 0xFFFFF9FBL, 0xFFF4F6F9L, 0xFFF8F8F6L, 0xFFFEFCE8L)
-            }
-            else -> if (isDark) {
-                listOf(0xFF1B1C1EL, 0xFF121316L, 0xFF181B28L, 0xFF16201CL, 0xFF221C18L, 0xFF21171EL, 0xFF19222DL, 0xFF242426L)
-            } else {
-                listOf(0xFFF8FAFDL, 0xFFF2ECE1L, 0xFFEAF4F0L, 0xFFF3EEFAL, 0xFFFCEEF4L, 0xFFEFF3F8L, 0xFFF0F0ECL, 0xFFFEF9C3L)
+                listOf(0xFFFFFFFFL, 0xFFF8F8F8L, 0xFFF2F2F2L, 0xFFFAF7F2L, 0xFFF6FBF9L, 0xFFFDFBFFL, 0xFFFFF9FBL, 0xFFFEFCE8L)
             }
         }
     }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
-            shape = RoundedCornerShape(24.dp),
+            shape = RoundedCornerShape(22.dp),
             color = c.surfaceElevated,
-            border = androidx.compose.foundation.BorderStroke(0.8.dp, c.borderStrong),
+            border = androidx.compose.foundation.BorderStroke(0.7.dp, c.borderStrong),
             modifier = Modifier
                 .fillMaxWidth()
                 .appleDialogEntrance()
@@ -2258,99 +2228,52 @@ private fun ThemePaletteEditorDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)
             ) {
                 Text(
                     text = if (isDark) trUi("深色模式配色", "Dark Palette") else trUi("浅色模式配色", "Light Palette"),
-                    fontSize = 17.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.textPrimary
                 )
 
-                // Live Preview Card
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(previewColors.bg)
-                        .border(0.8.dp, previewColors.borderStrong, RoundedCornerShape(16.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(trUi("设置", "Settings"), fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = previewColors.textPrimary)
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(previewColors.accentContainer)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text("ROOT", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = previewColors.onAccentContainer)
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(previewColors.accent)
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text(trUi("保存", "Save"), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = previewColors.onAccent)
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(previewColors.surface)
-                            .border(0.6.dp, previewColors.border, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(trUi("界面卡片与正文预览", "Card & body text preview"), fontSize = 12.sp, color = previewColors.textSecondary)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(previewColors.accentContainer)
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Text(trUi("气泡", "Bubble"), fontSize = 11.sp, color = previewColors.onAccentContainer)
-                        }
-                    }
-                }
-
-                // Preset Chips (2 columns)
-                Text(trUi("预设方案", "Presets"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    presets.chunked(2).forEach { pair ->
+                // Compact 3-column presets grid — uniform dialog neutral surface, own accent ring + soft tint when selected
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    presets.chunked(3).forEach { rowPresets ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            pair.forEach { preset ->
+                            rowPresets.forEach { preset ->
                                 val selected = if (palette.isDefault) {
                                     preset.id == "default"
                                 } else {
                                     palette.presetId == preset.id
                                 }
+                                val pAccent = Color(preset.accent)
+                                val pBg = Color(preset.bg)
+                                val pRing = when {
+                                    c.isDark && pAccent.luminance() < 0.06f -> Color.White.copy(alpha = 0.72f)
+                                    !c.isDark && pAccent.luminance() > 0.85f -> Color.Black.copy(alpha = 0.55f)
+                                    else -> pAccent
+                                }
+                                val pChipBg = if (selected) {
+                                    if (c.isDark && pAccent.luminance() < 0.06f) Color.White.copy(alpha = 0.10f)
+                                    else pAccent.copy(alpha = if (c.isDark) 0.14f else 0.10f)
+                                } else {
+                                    c.surface
+                                }
                                 Row(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (selected) c.accentContainer else c.surface)
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(pChipBg)
                                         .border(
-                                            width = if (selected) 1.2.dp else 0.7.dp,
-                                            color = if (selected) c.accent else c.border,
-                                            shape = RoundedCornerShape(12.dp)
+                                            width = if (selected) 1.25.dp else 0.65.dp,
+                                            color = if (selected) pRing else c.border,
+                                            shape = RoundedCornerShape(10.dp)
                                         )
                                         .clickable {
                                             val next = if (preset.id == "default") {
@@ -2360,71 +2283,106 @@ private fun ThemePaletteEditorDialog(
                                                     presetId = preset.id,
                                                     accentArgb = preset.accent,
                                                     bgArgb = preset.bg,
-                                                    surfaceArgb = preset.surface
+                                                    surfaceArgb = 0L
                                                 )
                                             }
                                             onChange(next)
-                                            val targetColor = when (selectedRole) {
-                                                0 -> Color(preset.accent)
-                                                1 -> Color(preset.bg)
-                                                else -> Color(preset.surface)
-                                            }
+                                            val targetColor = if (selectedRole == 0) pAccent else pBg
                                             localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(targetColor.toArgb(), it) }
                                             hexInput = String.format("%06X", targetColor.toArgb() and 0xFFFFFF)
                                         }
-                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                        .padding(horizontal = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(16.dp)
+                                            .size(11.dp)
                                             .clip(CircleShape)
-                                            .background(Color(preset.accent))
-                                            .border(1.5.dp, Color(preset.bg), CircleShape)
+                                            .background(pAccent)
+                                            .border(
+                                                0.7.dp,
+                                                if (c.isDark) Color.White.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.18f),
+                                                CircleShape
+                                            )
                                     )
                                     Text(
                                         text = themePresetLabel(preset.id, isDark, preset.name, isEn),
-                                        fontSize = 12.5.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) c.onAccentContainer else c.textPrimary,
+                                        color = c.textPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                            if (pair.size == 1) {
+                            repeat(3 - rowPresets.size) {
                                 Spacer(Modifier.weight(1f))
                             }
                         }
                     }
                 }
 
-                // Custom Role Editor
-                Text(trUi("精细微调", "Fine-Tune"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
+                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.6f))
+
+                // 2-role segmented pill (Accent / Background) + inline compact Hex editor
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(trUi("强调色", "Accent"), trUi("背景色", "Background"), trUi("卡片色", "Surface")).forEachIndexed { idx, title ->
-                        val active = selectedRole == idx
+                    AgySegmentedPill(
+                        options = listOf(
+                            "0" to trUi("强调色", "Accent"),
+                            "1" to trUi("背景色", "Background")
+                        ),
+                        selected = selectedRole.toString(),
+                        onSelect = { selectedRole = it.toIntOrNull() ?: 0 },
+                        modifier = Modifier.weight(1f)
+                    )
+                    // Inline compact Hex input pill
+                    Row(
+                        modifier = Modifier
+                            .width(98.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(c.surface)
+                            .border(0.7.dp, c.border, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (active) c.accent else c.surface)
-                                .border(0.7.dp, if (active) c.accent else c.border, RoundedCornerShape(10.dp))
-                                .clickable { selectedRole = idx }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = title,
+                                .size(11.dp)
+                                .clip(CircleShape)
+                                .background(roleColor)
+                                .border(0.6.dp, c.borderStrong, CircleShape)
+                        )
+                        Text("#", fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = c.textMuted)
+                        BasicTextField(
+                            value = hexInput,
+                            onValueChange = { raw ->
+                                val cleaned = raw.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }.take(6)
+                                hexInput = cleaned
+                                if (cleaned.length == 6) {
+                                    runCatching {
+                                        val parsed = android.graphics.Color.parseColor("#$cleaned")
+                                        localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(parsed, it) }
+                                        applyRoleColor(parsed.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontFamily = FontFamily.Monospace,
                                 fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (active) c.onAccent else c.textSecondary
-                            )
-                        }
+                                fontWeight = FontWeight.Medium,
+                                color = c.textPrimary
+                            ),
+                            cursorBrush = SolidColor(c.accent),
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
 
@@ -2437,12 +2395,12 @@ private fun ThemePaletteEditorDialog(
                         val isMatch = (roleColor.toArgb().toLong() and 0xFFFFFFL) == (argb and 0xFFFFFFL)
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                .size(24.dp)
                                 .clip(CircleShape)
                                 .background(Color(argb))
                                 .border(
-                                    width = if (isMatch) 2.dp else 0.8.dp,
-                                    color = if (isMatch) c.accent else c.borderStrong,
+                                    width = if (isMatch) 2.dp else 0.7.dp,
+                                    color = if (isMatch) c.textPrimary else c.borderStrong,
                                     shape = CircleShape
                                 )
                                 .clickable {
@@ -2454,105 +2412,160 @@ private fun ThemePaletteEditorDialog(
                     }
                 }
 
-                // HSV Sliders
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(trUi("色相", "Hue"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
-                        Slider(
-                            value = localHsv[0],
-                            onValueChange = { h ->
-                                val s = if (selectedRole == 0 && localHsv[1] < 0.05f) 0.55f else localHsv[1]
-                                val v = if (selectedRole == 0 && localHsv[2] < 0.15f) 0.75f else localHsv[2]
-                                val nextHsv = floatArrayOf(h, s, v)
-                                localHsv = nextHsv
-                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
-                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
-                                applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
-                            },
-                            valueRange = 0f..360f,
-                            modifier = Modifier.weight(1f)
+                // Sleek custom gradient HSV sliders
+                val hueBrush = remember {
+                    Brush.horizontalGradient(
+                        listOf(
+                            Color(0xFFFF0000),
+                            Color(0xFFFFFF00),
+                            Color(0xFF00FF00),
+                            Color(0xFF00FFFF),
+                            Color(0xFF0000FF),
+                            Color(0xFFFF00FF),
+                            Color(0xFFFF0000)
                         )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(trUi("饱和", "Sat"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
-                        Slider(
-                            value = localHsv[1],
-                            onValueChange = { s ->
-                                val nextHsv = floatArrayOf(localHsv[0], s, localHsv[2])
-                                localHsv = nextHsv
-                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
-                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
-                                applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
-                            },
-                            valueRange = 0f..1f,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(trUi("明度", "Val"), fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(34.dp))
-                        Slider(
-                            value = localHsv[2],
-                            onValueChange = { v ->
-                                val nextHsv = floatArrayOf(localHsv[0], localHsv[1], v)
-                                localHsv = nextHsv
-                                val intCol = android.graphics.Color.HSVToColor(nextHsv)
-                                hexInput = String.format("%06X", intCol and 0xFFFFFF)
-                                applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
-                            },
-                            valueRange = 0f..1f,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+                    )
+                }
+                val pureHueColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(localHsv[0], 1f, localHsv[2].coerceAtLeast(0.2f))))
+                val satStartColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(localHsv[0], 0f, localHsv[2].coerceAtLeast(0.2f))))
+                val valEndColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(localHsv[0], localHsv[1], 1f)))
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactColorGradientSlider(
+                        label = trUi("色相", "Hue"),
+                        fraction = (localHsv[0] / 360f).coerceIn(0f, 1f),
+                        trackBrush = hueBrush,
+                        thumbColor = roleColor,
+                        onFractionChange = { frac ->
+                            val h = frac * 360f
+                            val s = if (selectedRole == 0 && localHsv[1] < 0.05f) 0.55f else localHsv[1]
+                            val v = if (selectedRole == 0 && localHsv[2] < 0.15f) 0.75f else localHsv[2]
+                            val nextHsv = floatArrayOf(h, s, v)
+                            localHsv = nextHsv
+                            val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                            hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                            applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                        }
+                    )
+                    CompactColorGradientSlider(
+                        label = trUi("饱和", "Sat"),
+                        fraction = localHsv[1].coerceIn(0f, 1f),
+                        trackBrush = Brush.horizontalGradient(listOf(satStartColor, pureHueColor)),
+                        thumbColor = roleColor,
+                        onFractionChange = { s ->
+                            val nextHsv = floatArrayOf(localHsv[0], s, localHsv[2])
+                            localHsv = nextHsv
+                            val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                            hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                            applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                        }
+                    )
+                    CompactColorGradientSlider(
+                        label = trUi("明度", "Val"),
+                        fraction = localHsv[2].coerceIn(0f, 1f),
+                        trackBrush = Brush.horizontalGradient(listOf(Color.Black, valEndColor)),
+                        thumbColor = roleColor,
+                        onFractionChange = { v ->
+                            val nextHsv = floatArrayOf(localHsv[0], localHsv[1], v)
+                            localHsv = nextHsv
+                            val intCol = android.graphics.Color.HSVToColor(nextHsv)
+                            hexInput = String.format("%06X", intCol and 0xFFFFFF)
+                            applyRoleColor(intCol.toLong() and 0xFFFFFFFFL or 0xFF000000L)
+                        }
+                    )
                 }
 
-                // Hex input row
-                OutlinedTextField(
-                    value = hexInput,
-                    onValueChange = { raw ->
-                        val cleaned = raw.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }.take(6)
-                        hexInput = cleaned
-                        if (cleaned.length == 6) {
-                            runCatching {
-                                val parsed = android.graphics.Color.parseColor("#$cleaned")
-                                localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(parsed, it) }
-                                applyRoleColor(parsed.toLong() and 0xFFFFFFFFL or 0xFF000000L)
-                            }
-                        }
-                    },
-                    prefix = { Text("#", fontFamily = FontFamily.Monospace) },
-                    label = { Text(trUi("十六进制颜色 (Hex)", "Hex Color")) },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                // Footer buttons
+                // Compact footer buttons
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = {
-                        onChange(ModeColorPalette())
-                        val def = if (isDark) DarkThemePresets.first() else LightThemePresets.first()
-                        val target = when (selectedRole) {
-                            0 -> def.accent
-                            1 -> def.bg
-                            else -> def.surface
+                    AgyCompactButton(
+                        text = trUi("恢复默认", "Reset"),
+                        style = AgyCompactButtonStyle.Text,
+                        onClick = {
+                            onChange(ModeColorPalette())
+                            val def = if (isDark) DarkThemePresets.first() else LightThemePresets.first()
+                            val target = if (selectedRole == 0) def.accent else def.bg
+                            localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(target.toInt(), it) }
+                            hexInput = String.format("%06X", target.toInt() and 0xFFFFFF)
                         }
-                        localHsv = FloatArray(3).also { android.graphics.Color.colorToHSV(target.toInt(), it) }
-                        hexInput = String.format("%06X", target.toInt() and 0xFFFFFF)
-                    }) {
-                        Text(trUi("恢复默认", "Reset Default"), color = c.textSecondary)
-                    }
-                    Button(
-                        onClick = onDismiss,
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                    ) {
-                        Text(trUi("完成", "Done"))
-                    }
+                    )
+                    AgyCompactButton(
+                        text = trUi("完成", "Done"),
+                        style = AgyCompactButtonStyle.Primary,
+                        onClick = onDismiss
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CompactColorGradientSlider(
+    label: String,
+    fraction: Float,
+    trackBrush: Brush,
+    thumbColor: Color,
+    onFractionChange: (Float) -> Unit
+) {
+    val c = agyColors()
+    val safeFrac = fraction.coerceIn(0f, 1f)
+    val latestCallback by rememberUpdatedState(onFractionChange)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(label, fontSize = 11.5.sp, color = c.textMuted, modifier = Modifier.width(30.dp))
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .pointerInput(Unit) {
+                    detectTapGestures { pos ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        latestCallback((pos.x / w).coerceIn(0f, 1f))
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures { change, _ ->
+                        change.consume()
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        latestCallback((change.position.x / w).coerceIn(0f, 1f))
+                    }
+                },
+            contentAlignment = Alignment.CenterStart
+        ) {
+            val thumbSize = 16.dp
+            val maxTravel = (maxWidth - thumbSize).coerceAtLeast(0.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(CircleShape)
+                    .background(trackBrush)
+                    .border(
+                        0.6.dp,
+                        if (c.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.10f),
+                        CircleShape
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = maxTravel * safeFrac)
+                    .size(thumbSize)
+                    .clip(CircleShape)
+                    .background(thumbColor)
+                    .border(2.dp, Color.White, CircleShape)
+                    .border(0.6.dp, Color.Black.copy(alpha = 0.25f), CircleShape)
+            )
         }
     }
 }
@@ -4838,22 +4851,22 @@ private fun themePresetLabel(id: String, dark: Boolean, fallback: String, isEn: 
     if (!isEn) return fallback
     return if (dark) {
         when (id) {
-            "default" -> "Deep Space"
-            "oled_black" -> "OLED Black"
-            "midnight_indigo" -> "Midnight Indigo"
-            "forest_night" -> "Forest Night"
-            "warm_espresso" -> "Warm Espresso"
-            "crimson_rose" -> "Crimson Rose"
+            "default" -> "Soft Blue"
+            "oled_black" -> "Sky Blue"
+            "midnight_indigo" -> "Lavender"
+            "forest_night" -> "Mint Green"
+            "warm_espresso" -> "Amber"
+            "crimson_rose" -> "Pink"
             else -> fallback
         }
     } else {
         when (id) {
-            "default" -> "Google Blue"
-            "warm_paper" -> "Warm Paper"
-            "sakura_rose" -> "Sakura Rose"
-            "mint_sage" -> "Mint Sage"
-            "lavender" -> "Lavender"
-            "mono_ink" -> "Minimal Ink"
+            "default" -> "Blue"
+            "warm_paper" -> "Brown"
+            "sakura_rose" -> "Rose"
+            "mint_sage" -> "Teal Green"
+            "lavender" -> "Purple"
+            "mono_ink" -> "Charcoal"
             else -> fallback
         }
     }

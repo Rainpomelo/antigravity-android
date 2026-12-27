@@ -98,6 +98,7 @@ object GeminiRainbowStarRenderer {
         waistFactor: Float = 0.46f,
         monochrome: Boolean = false
     ) {
+        if (radius <= 0f || !radius.isFinite()) return
         val path = buildOfficialGeminiStarPath(radius, waistFactor)
         canvas.save()
         canvas.translate(cx, cy)

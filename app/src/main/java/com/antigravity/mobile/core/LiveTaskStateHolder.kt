@@ -26,10 +26,13 @@ data class LiveTaskSnapshot(
     val summaryText: String = "",
     val progress: Int = 0,
     val executionMode: ExecutionMode = ExecutionMode.NORMAL,
-    val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.WARN_CLOSE,
+    val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.PASSTHROUGH,
     val voiceTriggerMode: VoiceTriggerMode = VoiceTriggerMode.HOLD_TO_TALK,
     val activeModelName: String = "",
-    val overlayFeedback: String = ""
+    val overlayFeedback: String = "",
+    val sessions: List<SessionSummary> = emptyList(),
+    val currentSessionId: String? = null,
+    val isLoadingSession: Boolean = false
 )
 
 data class OverlayVisibilityState(
@@ -110,7 +113,10 @@ object LiveTaskStateHolder {
             executionMode = prev.executionMode,
             overlayConflictMode = prev.overlayConflictMode,
             voiceTriggerMode = prev.voiceTriggerMode,
-            activeModelName = prev.activeModelName
+            activeModelName = prev.activeModelName,
+            sessions = prev.sessions,
+            currentSessionId = prev.currentSessionId,
+            isLoadingSession = prev.isLoadingSession
         )
     }
 
@@ -204,13 +210,19 @@ object LiveTaskStateHolder {
         messages: List<ChatMessage>,
         isStreaming: Boolean,
         attachedImages: List<AttachedImage> = _state.value.attachedImages,
-        attachedFiles: List<AttachedFile> = _state.value.attachedFiles
+        attachedFiles: List<AttachedFile> = _state.value.attachedFiles,
+        sessions: List<SessionSummary> = _state.value.sessions,
+        currentSessionId: String? = _state.value.currentSessionId,
+        isLoadingSession: Boolean = _state.value.isLoadingSession
     ) {
         _state.update { cur ->
             if (cur.messages === messages &&
                 cur.isRunning == isStreaming &&
                 cur.attachedImages === attachedImages &&
-                cur.attachedFiles === attachedFiles
+                cur.attachedFiles === attachedFiles &&
+                cur.sessions === sessions &&
+                cur.currentSessionId == currentSessionId &&
+                cur.isLoadingSession == isLoadingSession
             ) {
                 cur
             } else {
@@ -218,7 +230,10 @@ object LiveTaskStateHolder {
                     messages = messages,
                     isRunning = isStreaming,
                     attachedImages = attachedImages,
-                    attachedFiles = attachedFiles
+                    attachedFiles = attachedFiles,
+                    sessions = sessions,
+                    currentSessionId = currentSessionId,
+                    isLoadingSession = isLoadingSession
                 )
             }
         }
@@ -231,7 +246,10 @@ object LiveTaskStateHolder {
                 executionMode = cur.executionMode,
                 overlayConflictMode = cur.overlayConflictMode,
                 voiceTriggerMode = cur.voiceTriggerMode,
-                activeModelName = cur.activeModelName
+                activeModelName = cur.activeModelName,
+                sessions = cur.sessions,
+                currentSessionId = cur.currentSessionId,
+                isLoadingSession = cur.isLoadingSession
             )
         }
     }

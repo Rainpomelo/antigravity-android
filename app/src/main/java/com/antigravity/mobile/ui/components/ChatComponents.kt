@@ -1097,18 +1097,14 @@ fun AssistantMessageCard(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            GeminiSparkleIcon(size = 18.dp)
-            val isThinkingTitle = msg.isStreaming && msg.blocks.isEmpty()
+        val isThinkingTitle = msg.isStreaming && msg.blocks.isEmpty()
+        if (isThinkingTitle) {
             AnimatedEllipsisText(
-                text = if (isThinkingTitle) trUi("正在思考...", "Thinking...") else "Antigravity",
+                text = trUi("正在思考...", "Thinking..."),
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = c.textSecondary,
-                animate = isThinkingTitle
+                animate = true
             )
         }
 
@@ -3289,6 +3285,7 @@ private fun EffortParticleSlider(
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val center = Offset(size.width * 0.5f, size.height * 0.5f)
                     val r = size.minDimension * 0.5f
+                    if (r <= 0f || !r.isFinite()) return@Canvas
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(

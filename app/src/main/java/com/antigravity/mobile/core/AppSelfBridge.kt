@@ -87,7 +87,7 @@ object AppSelfBridge {
         "context_indicator" -> "true"
         "auto_expand_thinking" -> "false"
         "auto_keep_accessibility" -> "true"
-        "overlay_conflict" -> if (mode == ExecutionMode.ROOT) "passthrough" else "warn_close"
+        "overlay_conflict" -> "passthrough"
         "voice_trigger" -> "hold_to_talk"
         "group_sessions" -> "true"
         "particle" -> """{"scope":"welcome_only","presetId":"official","chatAlpha":0.42,"showInOverlay":false}"""
@@ -179,10 +179,11 @@ object AppSelfBridge {
 
     private fun buildDoctorJson(context: Context, h: Handler?): JSONObject {
         val prefs = AppPrefs(context)
-        val rootGranted = probeRootGranted()
+        val isRootSession = prefs.executionMode == ExecutionMode.ROOT
+        val appRootAvailable = probeRootGranted()
         val perms = DevicePermissionHelper.inspectSyncPermissions(
             context = context,
-            rootGranted = rootGranted,
+            rootGranted = appRootAvailable,
             autoKeepEnabled = prefs.autoKeepAccessibility
         )
         val permsArr = JSONArray()
@@ -213,7 +214,9 @@ object AppSelfBridge {
             put("overlayNote", "Uses TYPE_ACCESSIBILITY_OVERLAY when Accessibility is enabled; SYSTEM_ALERT_WINDOW is only a fallback.")
             put("accessibilityServiceBound", AgyAccessibilityService.instance != null)
             put("autoKeepAccessibility", prefs.autoKeepAccessibility)
-            put("rootGranted", rootGranted)
+            put("sessionIsRoot", isRootSession)
+            put("appRootAvailable", appRootAvailable)
+            put("capabilities", CapabilityIsolator.buildCapabilitiesJson(context, prefs.executionMode, appRootAvailable))
             put("overlayVisible", ov.visible)
             put("overlayPolicy", prefs.getOverlayConflictMode(prefs.executionMode).name.lowercase())
             put("network", JSONObject().apply {
@@ -350,7 +353,10 @@ object AppSelfBridge {
         return when (action) {
             "status" -> {
                 val base = h?.snapshotJson() ?: fallbackSnapshotJson(context)
+                val prefs = AppPrefs(context)
                 base.put("ok", true)
+                base.put("sessionIsRoot", prefs.executionMode == ExecutionMode.ROOT)
+                base.put("capabilities", CapabilityIsolator.buildCapabilitiesJson(context, prefs.executionMode, appRootAvailable = null))
                 base.put("undoAvailable", lastUndo != null)
                 200 to base
             }
@@ -474,6 +480,9 @@ object AppSelfBridge {
                 }
                 val prefs = AppPrefs(context)
                 val isRoot = prefs.executionMode == ExecutionMode.ROOT
+                if (!isRoot && CleanupCategory.ROOT_ENV in requested) {
+                    return jsonErr(403, "root_env cleanup is only available in ROOT mode.")
+                }
                 val bd = runBlocking { StorageCleanupHelper.measure(context, checkRoot = isRoot || CleanupCategory.ROOT_ENV in requested) }
                 val estBytes = bd.estimateFreedBytes(requested)
                 val estText = StorageCleanupHelper.formatBytes(estBytes)

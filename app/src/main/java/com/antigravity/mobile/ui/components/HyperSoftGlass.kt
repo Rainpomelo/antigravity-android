@@ -242,7 +242,7 @@ private fun buildApi31BlurRenderEffect(blurPx: Float): RenderEffect =
  */
 @Composable
 fun HyperSoftGlassSurface(
-    backdrop: SoftGlassBackdropState,
+    backdrop: SoftGlassBackdropState?,
     isDark: Boolean,
     baseBg: Color,
     shape: Shape = RoundedCornerShape(999.dp),
@@ -288,6 +288,7 @@ fun HyperSoftGlassSurface(
     }
 
     val backdropRenderEffect: RenderEffect? = when {
+        backdrop == null -> null
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             pillSize.width > 0 && pillSize.height > 0 -> {
             val sizeF = Size(pillSize.width.toFloat(), pillSize.height.toFloat())
@@ -364,8 +365,8 @@ fun HyperSoftGlassSurface(
             ),
         contentAlignment = contentAlignment
     ) {
-        // Step 2: Real-time blurred & dome-refracted backdrop layer
-        if (backdropRenderEffect != null) {
+        // Step 2: Real-time blurred & dome-refracted backdrop layer (or smoked crystal fill when backdrop is null)
+        if (backdrop != null && backdropRenderEffect != null) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
@@ -398,6 +399,26 @@ fun HyperSoftGlassSurface(
                         )
                 )
             }
+        } else if (backdrop == null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        brush = Brush.verticalGradient(
+                            if (isDark) {
+                                listOf(
+                                    Color.White.copy(alpha = 0.09f + pressGlow * 0.06f),
+                                    Color.White.copy(alpha = 0.02f + pressGlow * 0.03f)
+                                )
+                            } else {
+                                listOf(
+                                    Color.White.copy(alpha = 0.85f),
+                                    Color(0xFFEBEBEB).copy(alpha = 0.65f)
+                                )
+                            }
+                        )
+                    )
+            )
         } else {
             // API 29-30 pure Compose crystal glass fallback
             Box(

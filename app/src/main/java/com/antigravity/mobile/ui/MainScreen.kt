@@ -616,7 +616,7 @@ fun MainScreen(vm: MainViewModel) {
                                 text = if (state.groupSessionsByWorkspace) trUi("按工作区", "By folder") else trUi("全部列表", "All"),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = if (state.groupSessionsByWorkspace) c.accent else c.textMuted
+                                color = c.textMuted
                             )
                         }
                     }
@@ -1730,14 +1730,17 @@ fun MainScreen(vm: MainViewModel) {
                                     )
                                 }
                             } else {
-                                Box(
+                                HyperSoftGlassSurface(
+                                    backdrop = null,
+                                    isDark = isDarkTheme,
+                                    baseBg = c.surfaceElevated,
+                                    shape = CircleShape,
+                                    cornerRadiusDp = btnSize / 2,
+                                    enabled = isEngineReady,
+                                    onClick = { onMicButtonClick() },
                                     modifier = Modifier
                                         .size(btnSize)
                                         .alpha(if (isEngineReady) 1f else 0.45f)
-                                        .clip(CircleShape)
-                                        .background(c.surfaceSubtle)
-                                        .appleSpringPress(pressedScale = 0.88f, enabled = isEngineReady) { onMicButtonClick() },
-                                    contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         Icons.Rounded.Mic,
@@ -3519,20 +3522,22 @@ private fun MinimalEmptyState(
                 if (p > 0f && p < 1f) {
                     val alpha = (1f - p) * (if (c.isDark) 0.42f else 0.30f)
                     val radius = size.minDimension * (0.62f + 0.90f * p)
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF4F86F7).copy(alpha = alpha),
-                                Color(0xFF8C6FF0).copy(alpha = alpha * 0.65f),
-                                Color(0xFFE06C75).copy(alpha = alpha * 0.30f),
-                                Color.Transparent
+                    if (radius > 0f && radius.isFinite()) {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0xFF4F86F7).copy(alpha = alpha),
+                                    Color(0xFF8C6FF0).copy(alpha = alpha * 0.65f),
+                                    Color(0xFFE06C75).copy(alpha = alpha * 0.30f),
+                                    Color.Transparent
+                                ),
+                                center = center,
+                                radius = radius
                             ),
                             center = center,
                             radius = radius
-                        ),
-                        center = center,
-                        radius = radius
-                    )
+                        )
+                    }
                 }
             }
 

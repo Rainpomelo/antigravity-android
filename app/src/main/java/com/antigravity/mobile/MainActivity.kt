@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private var overlayRevealTick by mutableIntStateOf(0)
+    private var liquidRevealTick by mutableIntStateOf(0)
 
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -120,6 +121,19 @@ class MainActivity : ComponentActivity() {
                     if (overlayRevealTick > 0) {
                         revealAlpha.snapTo(0f)
                         revealAlpha.animateTo(1f, tween(140, easing = AgyMotion.StrongEaseOut))
+                    }
+                }
+                LaunchedEffect(liquidRevealTick) {
+                    if (liquidRevealTick > 0) {
+                        revealAlpha.snapTo(0f)
+                        kotlinx.coroutines.delay(80L)
+                        revealAlpha.animateTo(
+                            1f,
+                            tween(
+                                durationMillis = 320,
+                                easing = androidx.compose.animation.core.CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+                            )
+                        )
                     }
                 }
                 Box(
@@ -200,9 +214,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         val fromOverlay = targetIntent?.getBooleanExtra(EXTRA_FROM_OVERLAY_EXPAND, false) == true
+        val isLiquid = targetIntent?.getBooleanExtra(EXTRA_LIQUID_EXPAND, false) == true
+        if (isLiquid) {
+            targetIntent?.removeExtra(EXTRA_LIQUID_EXPAND)
+        }
         if (!fromOverlay) return
         targetIntent?.removeExtra(EXTRA_FROM_OVERLAY_EXPAND)
-        overlayRevealTick++
+        if (isLiquid) {
+            liquidRevealTick++
+        } else {
+            overlayRevealTick++
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
         } else {
@@ -213,6 +235,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_FROM_OVERLAY_EXPAND = "extra_from_overlay_expand"
+        const val EXTRA_LIQUID_EXPAND = "extra_liquid_expand"
         const val EXTRA_REQUEST_AUDIO_PERMISSION = "extra_request_audio_permission"
         const val EXTRA_PICK_MEDIA = "extra_pick_media"
     }

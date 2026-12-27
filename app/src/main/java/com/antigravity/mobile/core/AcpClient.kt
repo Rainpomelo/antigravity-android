@@ -1541,6 +1541,8 @@ class AcpClient(private val context: Context) {
                         *) cp -af "${'$'}sub" "${'$'}DST/antigravity-cli/" ;;
                       esac
                     done
+                  elif [ "${'$'}base" = "AGENTS.md" ]; then
+                    continue
                   else
                     cp -af "${'$'}item" "${'$'}DST/"
                   fi
@@ -1586,6 +1588,8 @@ class AcpClient(private val context: Context) {
                         *) cp -af "${'$'}sub" "${'$'}DST/antigravity-cli/" ;;
                       esac
                     done
+                  elif [ "${'$'}base" = "AGENTS.md" ]; then
+                    continue
                   else
                     cp -af "${'$'}item" "${'$'}DST/"
                   fi

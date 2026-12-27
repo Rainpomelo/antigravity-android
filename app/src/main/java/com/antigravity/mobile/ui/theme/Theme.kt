@@ -92,12 +92,12 @@ data class AgyColors(
 
 val DarkAgyColors = AgyColors(
     isDark = true,
-    bg = Color(0xFF131314),
-    surface = Color(0xFF1B1C1E),
-    surfaceElevated = Color(0xFF1E1F20),
-    surfaceSubtle = Color(0xFF282A2C),
-    border = Color(0xFF333537),
-    borderStrong = Color(0xFF444746),
+    bg = Color(0xFF000000),
+    surface = Color(0xFF121212),
+    surfaceElevated = Color(0xFF1A1A1A),
+    surfaceSubtle = Color(0xFF262626),
+    border = Color(0xFF303030),
+    borderStrong = Color(0xFF454545),
     textPrimary = Color(0xFFE3E3E3),
     textSecondary = Color(0xFFC4C7C5),
     textMuted = Color(0xFF8E918F),
@@ -113,7 +113,7 @@ val DarkAgyColors = AgyColors(
     amberBg = Color(0xFF4D3800),
     red = Color(0xFFF2B8B5),
     redBg = Color(0xFF601410),
-    codeBg = Color(0xFF181A1C),
+    codeBg = Color(0xFF0C0C0C),
     sparkleStart = Color(0xFF4285F4),
     sparkleMid = Color(0xFF9B72CB),
     sparkleEnd = Color(0xFFD96570)
@@ -205,21 +205,21 @@ data class ThemeColorPreset(
 }
 
 val LightThemePresets = listOf(
-    ThemeColorPreset("default", "Google 蓝", "Google Blue", 0xFF0B57D0L, 0xFFFFFFFFL, 0xFFF8FAFDL),
-    ThemeColorPreset("warm_paper", "暖纸米白", "Warm Paper", 0xFF8C5319L, 0xFFFAF7F2L, 0xFFF2ECE1L),
-    ThemeColorPreset("sakura_rose", "樱花粉", "Sakura Rose", 0xFFC2185BL, 0xFFFFF9FBL, 0xFFFCEEF4L),
-    ThemeColorPreset("mint_sage", "青柠薄荷", "Mint Sage", 0xFF006B54L, 0xFFF6FBF9L, 0xFFEAF4F0L),
-    ThemeColorPreset("lavender", "鸢尾紫", "Lavender", 0xFF6750A4L, 0xFFFDFBFFL, 0xFFF3EEFAL),
-    ThemeColorPreset("mono_ink", "极简水墨", "Mono Ink", 0xFF202124L, 0xFFFFFFFFL, 0xFFF4F5F7L)
+    ThemeColorPreset("default", "蓝色", "Blue", 0xFF0B57D0L, 0xFFFFFFFFL, 0xFFF7F7F7L),
+    ThemeColorPreset("warm_paper", "棕色", "Brown", 0xFF8C5319L, 0xFFFAF7F2L, 0xFFF2EFEAL),
+    ThemeColorPreset("sakura_rose", "玫红", "Rose", 0xFFC2185BL, 0xFFFFF9FBL, 0xFFF7F1F3L),
+    ThemeColorPreset("mint_sage", "墨绿", "Teal Green", 0xFF006B54L, 0xFFF6FBF9L, 0xFFEEF3F1L),
+    ThemeColorPreset("lavender", "紫色", "Purple", 0xFF6750A4L, 0xFFFDFBFFL, 0xFFF5F3F7L),
+    ThemeColorPreset("mono_ink", "黑灰", "Charcoal", 0xFF202124L, 0xFFFFFFFFL, 0xFFF7F7F7L)
 )
 
 val DarkThemePresets = listOf(
-    ThemeColorPreset("default", "深空蓝", "Deep Space Blue", 0xFFA8C7FAL, 0xFF131314L, 0xFF1B1C1EL),
-    ThemeColorPreset("oled_black", "纯黑 OLED", "OLED Black", 0xFF90CAF9L, 0xFF000000L, 0xFF121316L),
-    ThemeColorPreset("midnight_indigo", "午夜靛紫", "Midnight Indigo", 0xFFC4B5FDL, 0xFF0F111AL, 0xFF181B28L),
-    ThemeColorPreset("forest_night", "森林夜绿", "Forest Night", 0xFF6EE7B7L, 0xFF0E1512L, 0xFF16201CL),
-    ThemeColorPreset("warm_espresso", "暖棕咖啡", "Warm Espresso", 0xFFF5B971L, 0xFF171310L, 0xFF221C18L),
-    ThemeColorPreset("crimson_rose", "暗夜玫红", "Crimson Rose", 0xFFF9A8D4L, 0xFF161014L, 0xFF21171EL)
+    ThemeColorPreset("default", "浅蓝", "Soft Blue", 0xFFA8C7FAL, 0xFF000000L, 0xFF121212L),
+    ThemeColorPreset("oled_black", "天蓝", "Sky Blue", 0xFF64B5F6L, 0xFF000000L, 0xFF121212L),
+    ThemeColorPreset("midnight_indigo", "浅紫", "Lavender", 0xFFC4B5FDL, 0xFF000000L, 0xFF121212L),
+    ThemeColorPreset("forest_night", "薄荷绿", "Mint Green", 0xFF6EE7B7L, 0xFF000000L, 0xFF121212L),
+    ThemeColorPreset("warm_espresso", "橙黄", "Amber", 0xFFF5B971L, 0xFF000000L, 0xFF121212L),
+    ThemeColorPreset("crimson_rose", "粉色", "Pink", 0xFFF9A8D4L, 0xFF000000L, 0xFF121212L)
 )
 
 fun resolvePresetLabel(dark: Boolean, palette: ModeColorPalette): String {
@@ -232,24 +232,42 @@ fun resolveCustomAgyColors(dark: Boolean, palette: ModeColorPalette): AgyColors 
     val base = if (dark) DarkAgyColors else LightAgyColors
     if (palette.isDefault) return base
 
-    val accent = if (palette.accentArgb != 0L) Color(palette.accentArgb) else base.accent
+    val rawAccent = if (palette.accentArgb != 0L) Color(palette.accentArgb) else base.accent
     val bg = if (palette.bgArgb != 0L) Color(palette.bgArgb) else base.bg
-    val surface = if (palette.surfaceArgb != 0L) Color(palette.surfaceArgb) else base.surface
 
     val darkText = bg.luminance() < 0.45f
+    fun shiftSrgb(target: Color, t: Float): Color {
+        val f = t.coerceIn(0f, 1f)
+        return Color(
+            red = bg.red + (target.red - bg.red) * f,
+            green = bg.green + (target.green - bg.green) * f,
+            blue = bg.blue + (target.blue - bg.blue) * f,
+            alpha = 1f
+        )
+    }
+    // Derive surface/card tiers strictly neutrally from bg in sRGB (ignores legacy stored surfaceArgb to prevent blue cast & Oklab dark crush)
+    val surface = if (darkText) shiftSrgb(Color.White, 0.071f) else shiftSrgb(Color.Black, 0.031f)
+    val surfaceElevated = if (darkText) shiftSrgb(Color.White, 0.102f) else shiftSrgb(Color.Black, 0.059f)
+    val surfaceSubtle = if (darkText) shiftSrgb(Color.White, 0.149f) else shiftSrgb(Color.Black, 0.090f)
+    val border = if (darkText) shiftSrgb(Color.White, 0.188f) else shiftSrgb(Color.Black, 0.122f)
+    val borderStrong = if (darkText) shiftSrgb(Color.White, 0.271f) else shiftSrgb(Color.Black, 0.220f)
+    val codeBg = if (darkText) shiftSrgb(Color.White, 0.047f) else shiftSrgb(Color.Black, 0.043f)
+
+    val accent = rawAccent
     val onAccent = if (accent.luminance() > 0.50f) Color(0xFF111318) else Color(0xFFFFFFFF)
-    val accentContainer = if (dark) lerp(bg, accent, 0.28f) else lerp(bg, accent, 0.16f)
-    val onAccentContainer = if (dark) lerp(accent, Color.White, 0.55f) else lerp(accent, Color.Black, 0.45f)
-    val secondaryContainer = if (dark) lerp(surface, accent, 0.22f) else lerp(surface, accent, 0.12f)
+    // Keep tonal containers faithful to the selected theme accent with contrast-safe foreground text
+    val accentContainer = accent
+    val onAccentContainer = onAccent
+    val secondaryContainer = accent
 
     return base.copy(
         isDark = dark,
         bg = bg,
         surface = surface,
-        surfaceElevated = if (dark) lerp(surface, Color.White, 0.04f) else lerp(surface, Color.Black, 0.03f),
-        surfaceSubtle = if (dark) lerp(surface, Color.White, 0.09f) else lerp(surface, Color.Black, 0.06f),
-        border = if (dark) lerp(surface, Color.White, 0.14f) else lerp(surface, Color.Black, 0.10f),
-        borderStrong = if (dark) lerp(surface, Color.White, 0.22f) else lerp(surface, Color.Black, 0.18f),
+        surfaceElevated = surfaceElevated,
+        surfaceSubtle = surfaceSubtle,
+        border = border,
+        borderStrong = borderStrong,
         textPrimary = if (darkText) DarkAgyColors.textPrimary else LightAgyColors.textPrimary,
         textSecondary = if (darkText) DarkAgyColors.textSecondary else LightAgyColors.textSecondary,
         textMuted = if (darkText) DarkAgyColors.textMuted else LightAgyColors.textMuted,
@@ -259,7 +277,7 @@ fun resolveCustomAgyColors(dark: Boolean, palette: ModeColorPalette): AgyColors 
         onAccentContainer = onAccentContainer,
         secondaryContainer = secondaryContainer,
         onSecondaryContainer = onAccentContainer,
-        codeBg = if (dark) lerp(bg, surface, 0.55f) else lerp(bg, surface, 0.85f)
+        codeBg = codeBg
     )
 }
 

@@ -82,10 +82,13 @@ class PhoneMcpHandler(
         }
     }
 
-    private fun buildToolDefs(): JSONArray = JSONArray().apply {
+    private fun buildToolDefs(): JSONArray {
+        val isRoot = AppPrefs(context).executionMode == ExecutionMode.ROOT
+        val modeNote = if (isRoot) "Current mode: ROOT (uid=0)." else "Current mode: Standard (non-Root; use Accessibility actions)."
+        return JSONArray().apply {
         put(JSONObject().apply {
             put("name", "phone_shot")
-            put("description", "Capture the current Android main screen as a compressed JPEG. Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
+            put("description", "Capture the current Android main screen as a compressed JPEG. $modeNote Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
             put("inputSchema", JSONObject().apply {
                 put("type", "object")
                 put("properties", JSONObject().apply {
@@ -93,10 +96,12 @@ class PhoneMcpHandler(
                         put("type", "integer")
                         put("description", "Optional max width in pixels (default 600, range 320..900).")
                     })
-                    put("appOnly", JSONObject().apply {
-                        put("type", "boolean")
-                        put("description", "Root only: capture underlying app layer omitting floating overlays (uses TaskLayerCapture).")
-                    })
+                    if (isRoot) {
+                        put("appOnly", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: capture underlying app layer omitting floating overlays (uses TaskLayerCapture).")
+                        })
+                    }
                 })
             })
         })
@@ -137,10 +142,12 @@ class PhoneMcpHandler(
                         put("type", "integer")
                         put("description", "Max screenshot width when return_mode=\"shot\" (default 600).")
                     })
-                    put("appOnly", JSONObject().apply {
-                        put("type", "boolean")
-                        put("description", "Root only: capture underlying app layer without overlays when return_mode=\"shot\".")
-                    })
+                    if (isRoot) {
+                        put("appOnly", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: capture underlying app layer without overlays when return_mode=\"shot\".")
+                        })
+                    }
                 })
                 put("required", JSONArray().put("steps"))
             })
@@ -160,7 +167,8 @@ class PhoneMcpHandler(
         })
         put(JSONObject().apply {
             put("name", "app_self")
-            put("description", "Inspect and control Antigravity itself (live settings, theme/palette/particles, language, model/effort, workspace, proxy, doctor health/permission diagnostics, storage breakdown + dry-run + session disk ranking, cleanup, reset/undo, saved accounts metadata, sessions pin/rename/delete, redacted logs, engine restart/stop/mode switch, open Settings tab, toast). Never returns raw OAuth tokens or API keys. High-impact actions (clean non-cache without dry_run, account delete/logout, session delete, api_key_delete) require confirm=true.")
+            val cleanCats = if (isRoot) "cache|sessions|accounts|root_env|cli_kernel|all" else "cache|sessions|accounts|cli_kernel|all"
+            put("description", "Inspect and control Antigravity itself ($modeNote Live settings, theme/palette/particles, language, model/effort, workspace, proxy, doctor health/permission diagnostics, storage breakdown + dry-run + session disk ranking, cleanup, reset/undo, saved accounts metadata, sessions pin/rename/delete, redacted logs, engine restart/stop/mode switch, open Settings tab, toast). Never returns raw OAuth tokens or API keys.")
             put("inputSchema", JSONObject().apply {
                 put("type", "object")
                 put("properties", JSONObject().apply {
@@ -195,7 +203,7 @@ class PhoneMcpHandler(
                     })
                     put("cats", JSONObject().apply {
                         put("type", "string")
-                        put("description", "Comma-separated cleanup categories for action=clean (cache|sessions|accounts|root_env|cli_kernel|all). Never touches /sdcard.")
+                        put("description", "Comma-separated cleanup categories for action=clean ($cleanCats). Never touches /sdcard.")
                     })
                     put("confirm", JSONObject().apply {
                         put("type", "boolean")
@@ -230,12 +238,16 @@ class PhoneMcpHandler(
             })
         })
     }
+    }
 
     private fun dispatchTool(name: String, args: JSONObject): JSONObject {
         return when (name) {
         "phone_shot" -> {
             val maxW = args.optInt("maxW", 600).coerceIn(320, 900)
             val appOnly = args.optBoolean("appOnly", false)
+            if (appOnly && AppPrefs(context).executionMode != ExecutionMode.ROOT) {
+                return textResult("ERROR: appOnly capture is only available in ROOT mode.", isError = true)
+            }
             captureInlineShot(maxW = maxW, appOnly = appOnly, prefix = "")
         }
         "phone_tree" -> {

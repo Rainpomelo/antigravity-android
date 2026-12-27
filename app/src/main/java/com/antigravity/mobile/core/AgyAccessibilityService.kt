@@ -51,6 +51,11 @@ class AgyAccessibilityService : AccessibilityService() {
         // Nothing to interrupt.
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        floatingOverlay?.onConfigurationChanged()
+    }
+
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         floatingOverlay?.hideImmediate()
         floatingOverlay = null

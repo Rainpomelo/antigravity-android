@@ -187,17 +187,14 @@ class AppPrefs(context: Context) {
         get() = prefs.getInt("learned_inline_media_limit_mb", 0)
         set(value) = prefs.edit().putInt("learned_inline_media_limit_mb", value).apply()
 
+    @Suppress("UNUSED_PARAMETER")
     fun getOverlayConflictMode(mode: ExecutionMode): OverlayConflictMode {
-        val key = if (mode == ExecutionMode.ROOT) "overlay_conflict_root" else "overlay_conflict_normal"
-        val def = if (mode == ExecutionMode.ROOT) OverlayConflictMode.PASSTHROUGH else OverlayConflictMode.WARN_CLOSE
-        return runCatching {
-            OverlayConflictMode.valueOf(prefs.getString(key, def.name)!!)
-        }.getOrDefault(def)
+        return OverlayConflictMode.PASSTHROUGH
     }
 
     fun setOverlayConflictMode(mode: ExecutionMode, value: OverlayConflictMode) {
         val key = if (mode == ExecutionMode.ROOT) "overlay_conflict_root" else "overlay_conflict_normal"
-        prefs.edit().putString(key, value.name).apply()
+        prefs.edit().putString(key, OverlayConflictMode.PASSTHROUGH.name).apply()
     }
 
     var voiceTriggerMode: VoiceTriggerMode
@@ -213,6 +210,32 @@ class AppPrefs(context: Context) {
     var overlayPosY: Int
         get() = prefs.getInt("overlay_pos_y", -1)
         set(value) = prefs.edit().putInt("overlay_pos_y", value).apply()
+
+    fun getOverlayPosX(landscape: Boolean): Int =
+        prefs.getInt(if (landscape) "overlay_pos_x_land" else "overlay_pos_x", -1)
+
+    fun getOverlayPosY(landscape: Boolean): Int =
+        prefs.getInt(if (landscape) "overlay_pos_y_land" else "overlay_pos_y", -1)
+
+    fun setOverlayPos(landscape: Boolean, x: Int, y: Int) {
+        if (landscape) {
+            prefs.edit().putInt("overlay_pos_x_land", x).putInt("overlay_pos_y_land", y).apply()
+        } else {
+            prefs.edit().putInt("overlay_pos_x", x).putInt("overlay_pos_y", y).apply()
+        }
+    }
+
+    fun getOverlayWidthPx(landscape: Boolean): Int =
+        prefs.getInt(if (landscape) "overlay_width_land" else "overlay_width_port", -1)
+
+    fun getOverlayChatHeightDp(landscape: Boolean): Int =
+        prefs.getInt(if (landscape) "overlay_chat_h_dp_land" else "overlay_chat_h_dp_port", -1)
+
+    fun setOverlaySize(landscape: Boolean, widthPx: Int, chatHeightDp: Int) {
+        val wKey = if (landscape) "overlay_width_land" else "overlay_width_port"
+        val hKey = if (landscape) "overlay_chat_h_dp_land" else "overlay_chat_h_dp_port"
+        prefs.edit().putInt(wKey, widthPx).putInt(hKey, chatHeightDp).apply()
+    }
 
     var lightPalette: ModeColorPalette
         get() = readPalette("custom_light_palette")

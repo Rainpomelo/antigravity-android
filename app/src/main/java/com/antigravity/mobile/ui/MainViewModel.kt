@@ -79,7 +79,7 @@ data class MainUiState(
     val alwaysShowSuperIsland: Boolean = false,
     val showContextIndicator: Boolean = true,
     val autoExpandThinking: Boolean = false,
-    val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.WARN_CLOSE,
+    val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.PASSTHROUGH,
     val voiceTriggerMode: VoiceTriggerMode = VoiceTriggerMode.HOLD_TO_TALK,
     val lightPalette: ModeColorPalette = ModeColorPalette(),
     val darkPalette: ModeColorPalette = ModeColorPalette(),
@@ -202,8 +202,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val audios: List<AttachedAudio> = emptyList()
     )
 
-    private var lastNotifiedOverlayVisible = false
-    private var lastNotifiedOverlayPolicy: OverlayConflictMode? = null
+
 
     private val pendingSteeringQueue = ArrayDeque<QueuedPrompt>()
     private var lastQuotaRefreshMs: Long = 0L
@@ -743,6 +742,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onAttachFileUriRequested = { uri -> attachFileUri(uri) }
         AgyEngineService.onRemoveAttachedImageRequested = { idx -> removeAttachedImage(idx) }
         AgyEngineService.onRemoveAttachedFileRequested = { idx -> removeAttachedFile(idx) }
+        AgyEngineService.onSelectSessionRequested = { session -> openSession(session) }
+        AgyEngineService.onExitSessionRequested = { newConversation() }
         registerSelfBridge()
         viewModelScope.launch {
             _uiState.collect { st ->
@@ -761,50 +762,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     messages = st.messages,
                     isStreaming = st.isStreaming,
                     attachedImages = st.attachedImages,
-                    attachedFiles = st.attachedFiles
+                    attachedFiles = st.attachedFiles,
+                    sessions = st.sessions,
+                    currentSessionId = st.currentSessionId,
+                    isLoadingSession = st.isLoadingSession
                 )
             }
-        }
-        @OptIn(kotlinx.coroutines.FlowPreview::class)
-        viewModelScope.launch {
-            LiveTaskStateHolder.overlayVisibility
-                .map { it.visible }
-                .distinctUntilChanged()
-                .debounce(500L)
-                .collect { visible ->
-                    val st = _uiState.value
-                    val hasActiveSession = st.isStreaming && st.currentSessionId != null
-                    if (visible) {
-                        if (hasActiveSession && !lastNotifiedOverlayVisible) {
-                            val policy = st.overlayConflictMode
-                            lastNotifiedOverlayVisible = true
-                            lastNotifiedOverlayPolicy = policy
-                            if (policy == OverlayConflictMode.WARN_CLOSE) {
-                                sendSteeringMessage(
-                                    AppI18n.tr(
-                                        "[系统状态] 悬浮窗已被打开，控制和查看会被遮挡，请立即提示用户关闭悬浮窗后再继续操作。",
-                                        "[System status] The floating overlay is open and may block screen capture and taps. Ask the user to close the overlay before continuing."
-                                    )
-                                )
-                            }
-                            // Root PASSTHROUGH handles overlay transparently at the tool layer; never inject chat prompts or waste an extra turn
-                        }
-                    } else {
-                        if (lastNotifiedOverlayVisible) {
-                            val prevPolicy = lastNotifiedOverlayPolicy
-                            lastNotifiedOverlayVisible = false
-                            lastNotifiedOverlayPolicy = null
-                            if (prevPolicy == OverlayConflictMode.WARN_CLOSE && hasActiveSession) {
-                                sendSteeringMessage(
-                                    AppI18n.tr(
-                                        "[系统状态] 悬浮窗已被关闭，可继续正常控制和查看设备。",
-                                        "[System status] The floating overlay has been closed. You may resume normal device control and screen viewing."
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
         }
         observeEvents()
         autoUpdateChecked = true
@@ -5643,18 +5606,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         okJson { put("key", key); put("value", b) }
                     }
                     "overlay_conflict" -> {
-                        val parts = value.trim().lowercase().split(':', limit = 2)
-                        val targetMode = if (parts.size == 2) {
-                            if (parts[0] == "root") ExecutionMode.ROOT else ExecutionMode.NORMAL
-                        } else st.mode
-                        val rawPol = parts.last()
-                        val pol = OverlayConflictMode.entries.firstOrNull { it.name.equals(rawPol, true) }
-                            ?: return errJson(400, "overlay_conflict must be warn_close|passthrough (optional normal:/root: prefix)")
-                        prefs.setOverlayConflictMode(targetMode, pol)
-                        if (targetMode == st.mode) {
-                            _uiState.update { it.copy(overlayConflictMode = pol) }
+                        okJson {
+                            put("key", key)
+                            put("value", "passthrough")
+                            put("note", "Overlay always uses transparent passthrough in both Standard and Root modes.")
                         }
-                        okJson { put("key", key); put("mode", targetMode.name.lowercase()); put("value", pol.name.lowercase()) }
                     }
                     "voice_trigger" -> {
                         val vm = VoiceTriggerMode.entries.firstOrNull { it.name.equals(value.trim(), true) }

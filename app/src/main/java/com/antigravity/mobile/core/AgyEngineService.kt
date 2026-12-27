@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
@@ -454,8 +455,8 @@ class AgyEngineService : Service() {
             .setContentTitle(resolvedTitle)
             .setContentText(resolvedBody.replace('\n', ' '))
             .setStyle(Notification.BigTextStyle().bigText(resolvedBody))
-            .setSmallIcon(R.drawable.ic_stat_gemini_star)
-            .setColor(0xFF1F2126.toInt())
+            .setSmallIcon(if (isStandby) colorIcon else Icon.createWithResource(this, R.drawable.ic_stat_gemini_star))
+            .setColor(if (isStandby) Color.TRANSPARENT else 0xFF1F2126.toInt())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(overlayIntent)
@@ -467,7 +468,7 @@ class AgyEngineService : Service() {
                 builder.addAction(Notification.Action.Builder(null, AppI18n.tr("查看思维链", "View"), overlayIntent).build())
             }
             isStandby -> {
-                builder.addAction(Notification.Action.Builder(null, AppI18n.tr("打开浮窗", "Overlay"), overlayIntent).build())
+                // Standby card omits bottom action button; tapping the card itself opens the overlay.
             }
             else -> {
                 builder.addAction(Notification.Action.Builder(null, AppI18n.tr("查看回复", "View Reply"), overlayIntent).build())
@@ -495,12 +496,15 @@ class AgyEngineService : Service() {
         val tickerText = if (singleLineBody.isNotBlank()) "$effectiveShortStatus · $singleLineBody" else effectiveShortStatus
         val root = JSONObject().apply {
             put("param_v2", JSONObject().apply {
-                put("protocol", 1)
+                put("protocol", 3)
+                put("business", "antigravity")
                 put("enableFloat", true)
                 put("updatable", true)
+                put("showSmallIcon", false)
                 put("islandFirstFloat", !isStandby && !suppressFloat)
                 put("ticker", tickerText)
                 put("tickerPic", PIC_KEY_STAR)
+                put("tickerPicDark", PIC_KEY_STAR)
                 put("baseInfo", JSONObject().apply {
                     put("type", 1)
                     put("title", title)
@@ -549,12 +553,7 @@ class AgyEngineService : Service() {
                         })
                     }
                     isStandby -> {
-                        put("actions", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("type", 0)
-                                put("actionTitle", AppI18n.tr("打开浮窗", "Overlay"))
-                            })
-                        })
+                        // Clean standby card without bottom button; tapping the card opens the overlay.
                     }
                     else -> {
                         put("actions", JSONArray().apply {
@@ -626,6 +625,16 @@ class AgyEngineService : Service() {
         var onAttachFileUriRequested: ((android.net.Uri) -> Unit)? = null
         var onRemoveAttachedImageRequested: ((Int) -> Unit)? = null
         var onRemoveAttachedFileRequested: ((Int) -> Unit)? = null
+        var onSelectSessionRequested: ((SessionSummary) -> Unit)? = null
+        var onExitSessionRequested: (() -> Unit)? = null
+
+        fun selectSessionFromOverlay(session: SessionSummary) {
+            onSelectSessionRequested?.invoke(session)
+        }
+
+        fun exitSessionFromOverlay() {
+            onExitSessionRequested?.invoke()
+        }
 
         fun setMainForeground(context: Context, inForeground: Boolean) {
             isMainActivityForeground = inForeground

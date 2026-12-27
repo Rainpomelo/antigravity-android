@@ -83,13 +83,23 @@ object BundledTools {
             val agentsFile = File(geminiDir, "AGENTS.md")
             if (!agentsFile.exists() || agentsFile.readText(Charsets.UTF_8).isBlank()) {
                 agentsFile.writeText(NORMAL_DEFAULT_AGENTS_MD, Charsets.UTF_8)
-                return
+            } else {
+                val cur = CapabilityIsolator.stripManifestSection(agentsFile.readText(Charsets.UTF_8))
+                if (cur.contains("You ARE running with full Root control")) {
+                    val base = NORMAL_DEFAULT_AGENTS_MD.substringBefore(SELF_CONTROL_DOC_MARKER).trimEnd()
+                    val customMarkerIdx = cur.indexOf("<!--")
+                    val preserved = if (customMarkerIdx >= 0) {
+                        val tail = cur.substring(customMarkerIdx)
+                        val withoutOldSelf = tail.substringBefore("<!-- agy-self-control").trim()
+                        if (withoutOldSelf.isNotEmpty()) "\n\n$withoutOldSelf" else ""
+                    } else ""
+                    agentsFile.writeText(base + preserved + "\n\n" + SELF_CONTROL_DOC_SECTION, Charsets.UTF_8)
+                } else if (!cur.contains(SELF_CONTROL_DOC_MARKER)) {
+                    val base = cur.substringBefore("<!-- agy-self-control").trimEnd()
+                    agentsFile.writeText(base + "\n\n" + SELF_CONTROL_DOC_SECTION, Charsets.UTF_8)
+                }
             }
-            val cur = agentsFile.readText(Charsets.UTF_8)
-            if (!cur.contains(SELF_CONTROL_DOC_MARKER)) {
-                val base = cur.substringBefore("<!-- agy-self-control").trimEnd()
-                agentsFile.writeText(base + "\n\n" + SELF_CONTROL_DOC_SECTION, Charsets.UTF_8)
-            }
+            CapabilityIsolator.upsertManifestInAgentsMd(agentsFile, ExecutionMode.NORMAL, homeDir)
         }
     }
 
@@ -142,7 +152,16 @@ object BundledTools {
         val stampEsc = shellEscape(stamp)
         val stampFile = shellEscape("/data/adb/agy-root/bin/.tools_stamp")
         val selfDocSnippet = "if [ -f $selfDocSrc ]; then mkdir -p /data/adb/agy-root/.gemini; if [ ! -f $rootAgentsDst ]; then cp -f $selfDocSrc $rootAgentsDst; elif ! grep -qF $selfDocMarkerEsc $rootAgentsDst 2>/dev/null; then sed -i '/<!-- agy-self-control/,\$d' $rootAgentsDst 2>/dev/null || true; printf '\\n\\n' >> $rootAgentsDst && cat $selfDocSrc >> $rootAgentsDst; fi; fi"
-        return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi"
+        val rootManifestSnippet = "if [ -f $rootAgentsDst ]; then " +
+            "sed -i '/<!-- agy-capability-manifest-v/,/<!-- agy-capability-manifest-end -->/d' $rootAgentsDst 2>/dev/null || true; " +
+            "R_SKILLS=''; if [ -d /data/adb/agy-root/.gemini/config/skills ]; then " +
+            "for sd in /data/adb/agy-root/.gemini/config/skills/*; do [ -f \"\$sd/SKILL.md\" ] || continue; " +
+            "if grep -qiE 'requires_root:[[:space:]]*true|su[[:space:]]+-(c|M)|/data/adb/|chroot|magisk|kernelsu|ksud|apatch|svc[[:space:]]+(wifi|bluetooth)|settings[[:space:]]+put|setprop' \"\$sd/SKILL.md\" 2>/dev/null; then " +
+            "sn=\"\$(basename \"\$sd\")\"; R_SKILLS=\"\${R_SKILLS:+\$R_SKILLS, }\"'`'\"\$sn\"'`'; fi; done; fi; " +
+            "printf '\\n%s\\n## Runtime Capability Manifest (Auto-Generated on Startup)\\n- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.\\n- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `brightness`/`wifi`/`bt`, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_island`, `app_self` (including `root_env`).\\n' '${CapabilityIsolator.MANIFEST_MARKER}' >> $rootAgentsDst; " +
+            "if [ -n \"\$R_SKILLS\" ]; then printf -- '- **Root Skills Available**: %s.\\n' \"\$R_SKILLS\" >> $rootAgentsDst; fi; " +
+            "printf '%s\\n' '<!-- agy-capability-manifest-end -->' >> $rootAgentsDst; fi"
+        return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi; $rootManifestSnippet"
     }
 
     private fun buildXdgOpenScript(): String = """
@@ -152,10 +171,10 @@ URL="${'$'}{1:-}"
 
 SCRIPT_DIR="${'$'}(cd "${'$'}(dirname "${'$'}0")" 2>/dev/null && pwd || echo "")"
 EP_FILE="${'$'}{AGY_PHONE_CTL_EP:-/data/data/com.antigravity.mobile/cache/phone_ctl_endpoint.json}"
-if [ -n "${'$'}{AGY_JQ:-}" ] && [ -x "${'$'}AGY_JQ" ]; then
-  JQ="${'$'}AGY_JQ"
-elif [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/jq" ]; then
+if [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/jq" ]; then
   JQ="${'$'}SCRIPT_DIR/jq"
+elif [ -n "${'$'}{AGY_JQ:-}" ] && [ -x "${'$'}AGY_JQ" ]; then
+  JQ="${'$'}AGY_JQ"
 elif command -v jq >/dev/null 2>&1; then
   JQ="${'$'}(command -v jq)"
 else
@@ -200,10 +219,10 @@ fi
 
 SCRIPT_DIR="${'$'}(cd "${'$'}(dirname "${'$'}{BASH_SOURCE[0]:-${'$'}0}")" 2>/dev/null && pwd || echo "")"
 EP_FILE="${'$'}{AGY_PHONE_CTL_EP:-/data/data/com.antigravity.mobile/cache/phone_ctl_endpoint.json}"
-if [ -n "${'$'}{AGY_JQ:-}" ] && [ -x "${'$'}AGY_JQ" ]; then
-  JQ="${'$'}AGY_JQ"
-elif [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/jq" ]; then
+if [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/jq" ]; then
   JQ="${'$'}SCRIPT_DIR/jq"
+elif [ -n "${'$'}{AGY_JQ:-}" ] && [ -x "${'$'}AGY_JQ" ]; then
+  JQ="${'$'}AGY_JQ"
 elif command -v jq >/dev/null 2>&1; then
   JQ="${'$'}(command -v jq)"
 elif command -v libjq.so >/dev/null 2>&1; then
@@ -1229,8 +1248,9 @@ case "${'$'}CMD" in
     [ "${'$'}RESP_CODE" -lt 400 ] 2>/dev/null || exit 1
     ;;
   *)
-    cat << 'EOF'
-phone-ctl commands:
+    if [ "${'$'}IS_ROOT" -eq 1 ]; then
+      cat << 'EOF'
+phone-ctl commands (ROOT mode):
   status
   apps [query]
   open <app_name_or_pkg> [--vd]
@@ -1251,6 +1271,29 @@ phone-ctl commands:
   island <short_status> <detail> [progress]
   self <status|doctor|set|reset|undo|storage|sessions-disk|clean|accounts|account|sessions|session|logs|engine|ui> [--dry-run] [--confirm]
 EOF
+    else
+      cat << 'EOF'
+phone-ctl commands (Standard / non-Root mode):
+  status
+  apps [query]
+  open <app_name_or_pkg>
+  url <uri>
+  shot [out.jpg]
+  tree [--all]
+  click <node_id>
+  scroll-node <up|down> [node_id]
+  tap <x> <y>
+  tap-norm <0..1000> <0..1000>
+  swipe <x1> <y1> <x2> <y2> [ms]
+  scroll <up|down|left|right>
+  type <utf8_text> [--id <node_id>]
+  key <back|home|enter|recents|del|wakeup>
+  sys volume <0..max>
+  batch [--with-tree | --with-shot] [--wait <ms>] "<step1>" "<step2>" ...
+  island <short_status> <detail> [progress]
+  self <status|doctor|set|reset|undo|storage|sessions-disk|clean|accounts|account|sessions|session|logs|engine|ui> [--dry-run] [--confirm]
+EOF
+    fi
     ;;
 esac
 """.trimStart()
@@ -1264,7 +1307,7 @@ $SELF_CONTROL_DOC_MARKER
 You have direct live control over Antigravity Android itself (never echoes raw OAuth tokens or API keys, never touches `/sdcard` during cleanup):
 - `phone-ctl self status` — inspect version, mode, engine state, active model/session, all settings, masked API keys, accounts count, and overlay/accessibility state.
 - `phone-ctl self doctor` — check Root, Accessibility, overlay/notification/battery permissions, network/proxy reachability, memory (PSS/heap), free disk, engine child liveness, last connect duration, and recent error count.
-- `phone-ctl self set <key> <value> [--confirm]` — live-update settings: `theme` (`dark|light|system`), `language` (`system|zh|en`), `workspace`, `add_dirs`, `auto_approve`, `sandbox`, `proxy`, `default_agent`, `gcp_project`, `gcp_location`, `dynamic_color`, `super_island`, `context_indicator`, `auto_expand_thinking`, `auto_keep_accessibility`, `overlay_conflict` (`warn_close|passthrough`), `voice_trigger` (`hold_to_talk|tap_to_toggle`), `group_sessions`, `particle` (`off|welcome|all` or JSON), `palette` (`light:<preset>`/`dark:<preset>` or JSON), `model`, `effort`, `api_key_add` (JSON `{name,key,select}`), `api_key_select` (`<id>` or `clear`), `api_key_delete` (`<id> --confirm`).
+- `phone-ctl self set <key> <value> [--confirm]` — live-update settings: `theme` (`dark|light|system`), `language` (`system|zh|en`), `workspace`, `add_dirs`, `auto_approve`, `sandbox`, `proxy`, `default_agent`, `gcp_project`, `gcp_location`, `dynamic_color`, `super_island`, `context_indicator`, `auto_expand_thinking`, `auto_keep_accessibility`, `overlay_conflict` (always `passthrough`), `voice_trigger` (`hold_to_talk|tap_to_toggle`), `group_sessions`, `particle` (`off|welcome|all` or JSON), `palette` (`light:<preset>`/`dark:<preset>` or JSON), `model`, `effort`, `api_key_add` (JSON `{name,key,select}`), `api_key_select` (`<id>` or `clear`), `api_key_delete` (`<id> --confirm`).
 - `phone-ctl self reset <key>` / `phone-ctl self undo` — reset a single setting back to default, or undo the last setting change.
 - `phone-ctl self storage` — measure deduplicated storage with Normal/Root overlap breakdown.
 - `phone-ctl self sessions-disk [size|age|recent] [limit]` — list largest or oldest sessions on disk so you can delete specific bloated chats instead of wiping all.
@@ -1287,7 +1330,7 @@ You have direct live control over Antigravity Android itself (never echoes raw O
 
 ## Phone GUI Control (`phone-ctl`)
 
-In Normal User Mode, `phone-ctl` operates the main screen via Antigravity's foreground bridge + Accessibility Service (`Antigravity 手机操控助手`). When the Accessibility Service is enabled in Android Settings (Settings -> Accessibility -> Downloaded apps -> Antigravity 手机操控助手, or Settings -> General inside Antigravity), you have GUI automation on the main screen:
+In Normal User Mode, you do **NOT** have Root privileges (no `su`, no `/data/adb`, no `--vd` background VirtualDisplay, no `--app` TaskSnapshot capture, no brightness/Wi-Fi/Bluetooth toggles, no Alpine chroot). `phone-ctl` operates the main screen via Antigravity's foreground bridge + Accessibility Service (`Antigravity 手机操控助手`). When the Accessibility Service is enabled in Android Settings (Settings -> Accessibility -> Downloaded apps -> Antigravity 手机操控助手, or Settings -> General inside Antigravity), you have GUI automation on the main screen:
 
 ### Supported Commands
 - `phone-ctl status` — check bridge health, screen resolution, and whether the Accessibility service is enabled.
