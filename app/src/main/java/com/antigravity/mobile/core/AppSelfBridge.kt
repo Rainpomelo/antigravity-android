@@ -2,8 +2,13 @@ package com.antigravity.mobile.core
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Debug
 import android.os.Handler as AndroidHandler
 import android.os.Looper
+import android.os.StatFs
+import android.provider.Settings
 import android.widget.Toast
 import com.antigravity.mobile.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,7 +17,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 
 /**
  * Unified self-control bridge letting the agent inspect and control Antigravity itself
@@ -21,12 +30,21 @@ import java.nio.charset.StandardCharsets
  */
 object AppSelfBridge {
 
+    data class UndoEntry(
+        val key: String,
+        val prevValue: String,
+        val timestampMs: Long
+    )
+
     interface Handler {
         fun snapshotJson(): JSONObject
+        fun doctorMetricsJson(): JSONObject
+        fun currentSettingValue(key: String): String?
         fun setSetting(key: String, value: String, confirm: Boolean): Pair<Int, JSONObject>
         fun listAccountsJson(): JSONObject
         fun accountAction(sub: String, id: String, confirm: Boolean): Pair<Int, JSONObject>
         fun listSessionsJson(): JSONObject
+        fun sessionTitleForId(id: String): String
         fun sessionAction(sub: String, id: String, title: String, pinned: Boolean?, confirm: Boolean): Pair<Int, JSONObject>
         fun cleanStorage(selected: Set<CleanupCategory>, onResult: (CleanupResult) -> Unit)
         fun engineAction(sub: String, targetMode: ExecutionMode?)
@@ -35,6 +53,9 @@ object AppSelfBridge {
 
     @Volatile
     var handler: Handler? = null
+
+    @Volatile
+    private var lastUndo: UndoEntry? = null
 
     private val mainHandler = AndroidHandler(Looper.getMainLooper())
     private val _pendingOpenSettingsTab = MutableStateFlow<Int?>(null)
@@ -48,6 +69,30 @@ object AppSelfBridge {
         val t = raw.trim()
         if (t.isEmpty()) return ""
         return if (t.length <= 6) "****" else "****${t.takeLast(4)}"
+    }
+
+    private fun defaultValueForKey(key: String, mode: ExecutionMode): String? = when (key) {
+        "theme" -> "system"
+        "language" -> "system"
+        "workspace" -> "/sdcard"
+        "add_dirs" -> ""
+        "auto_approve" -> "true"
+        "sandbox" -> "false"
+        "proxy" -> ""
+        "default_agent" -> ""
+        "gcp_project" -> ""
+        "gcp_location" -> "global"
+        "dynamic_color" -> "false"
+        "super_island" -> "false"
+        "context_indicator" -> "true"
+        "auto_expand_thinking" -> "false"
+        "auto_keep_accessibility" -> "true"
+        "overlay_conflict" -> if (mode == ExecutionMode.ROOT) "passthrough" else "warn_close"
+        "voice_trigger" -> "hold_to_talk"
+        "group_sessions" -> "true"
+        "particle" -> """{"scope":"welcome_only","presetId":"official","chatAlpha":0.42,"showInOverlay":false}"""
+        "palette" -> if (mode == ExecutionMode.ROOT) "dark:default" else "light:default"
+        else -> null
     }
 
     private fun showFeedback(context: Context, message: String, islandDetail: String? = null) {
@@ -104,6 +149,96 @@ object AppSelfBridge {
             put("error", message)
         }
 
+    private fun probeRootGranted(): Boolean = runCatching {
+        val p = ProcessBuilder("/system/bin/su", "-c", "id -u").redirectErrorStream(true).start()
+        val done = p.waitFor(1500L, TimeUnit.MILLISECONDS)
+        if (!done) {
+            p.destroyForcibly()
+            return@runCatching false
+        }
+        p.inputStream.bufferedReader().readText().trim() == "0"
+    }.getOrDefault(false)
+
+    private fun probeProxyReachable(proxyUrl: String): Boolean? {
+        val trimmed = proxyUrl.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching {
+            val uri = URI(if (trimmed.contains("://")) trimmed else "http://$trimmed")
+            val host = uri.host ?: return@runCatching false
+            val port = if (uri.port > 0) uri.port else when (uri.scheme?.lowercase()) {
+                "https" -> 443
+                "socks5", "socks5h" -> 1080
+                else -> 80
+            }
+            Socket().use { s ->
+                s.connect(InetSocketAddress(host, port), 1200)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun buildDoctorJson(context: Context, h: Handler?): JSONObject {
+        val prefs = AppPrefs(context)
+        val rootGranted = probeRootGranted()
+        val perms = DevicePermissionHelper.inspectSyncPermissions(
+            context = context,
+            rootGranted = rootGranted,
+            autoKeepEnabled = prefs.autoKeepAccessibility
+        )
+        val permsArr = JSONArray()
+        perms.forEach { item ->
+            permsArr.put(JSONObject().apply {
+                put("id", item.id)
+                put("title", item.title)
+                put("granted", item.granted ?: JSONObject.NULL)
+            })
+        }
+        val overlayPerm = runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+        val ov = LiveTaskStateHolder.overlayVisibility.value
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val online = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val vpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val proxyUrl = prefs.proxyUrl
+        val proxyReachable = probeProxyReachable(proxyUrl)
+        val memInfo = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
+        val rt = Runtime.getRuntime()
+        val availMb = runCatching { StatFs(context.filesDir.path).availableBytes / (1024L * 1024L) }.getOrDefault(-1L)
+        val metrics = h?.doctorMetricsJson() ?: JSONObject()
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("permissions", permsArr)
+            put("overlayPermission", overlayPerm)
+            put("overlayNote", "Uses TYPE_ACCESSIBILITY_OVERLAY when Accessibility is enabled; SYSTEM_ALERT_WINDOW is only a fallback.")
+            put("accessibilityServiceBound", AgyAccessibilityService.instance != null)
+            put("autoKeepAccessibility", prefs.autoKeepAccessibility)
+            put("rootGranted", rootGranted)
+            put("overlayVisible", ov.visible)
+            put("overlayPolicy", prefs.getOverlayConflictMode(prefs.executionMode).name.lowercase())
+            put("network", JSONObject().apply {
+                put("online", online)
+                put("vpn", vpn)
+                put("proxyConfigured", proxyUrl.isNotBlank())
+                put("proxyReachable", proxyReachable ?: JSONObject.NULL)
+            })
+            put("health", JSONObject().apply {
+                put("appPssMb", (memInfo.totalPss / 1024.0 * 10).toInt() / 10.0)
+                put("javaHeapUsedMb", ((rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0) * 10).toInt() / 10.0)
+                put("javaHeapMaxMb", (rt.maxMemory() / (1024.0 * 1024.0) * 10).toInt() / 10.0)
+                put("diskFreeMb", availMb)
+                put("engineAlive", metrics.optBoolean("engineAlive", false))
+                put("connectionState", metrics.optString("connectionState", "unknown"))
+                put("mode", prefs.executionMode.name.lowercase())
+                put("lastConnectMs", metrics.optLong("lastConnectMs", -1L))
+                put("recentErrorCount", metrics.optInt("recentErrorCount", 0))
+                put("hasCrashReport", DiagnosticsHelper.hasPendingCrash(context))
+            })
+            put("undoAvailable", lastUndo != null)
+            lastUndo?.let { put("lastUndoKey", it.key) }
+        }
+    }
+
     fun handleHttp(
         context: Context,
         path: String,
@@ -117,11 +252,16 @@ object AppSelfBridge {
                 ?: bodyJson?.optString(name, "")?.takeIf { it.isNotEmpty() }
                 ?: ""
         val confirm = parseBool(param("confirm")) == true
+        val dryRun = parseBool(param("dry_run")) == true
         val subPath = path.removePrefix("/self").trimStart('/').lowercase()
         val action = when (subPath) {
             "", "status" -> "status"
+            "doctor" -> "doctor"
             "set" -> "set"
+            "reset" -> "reset"
+            "undo" -> "undo"
             "storage" -> "storage"
+            "sessions-disk" -> "sessions-disk"
             "clean" -> "clean"
             "accounts" -> "accounts"
             "account" -> "account"
@@ -146,6 +286,9 @@ object AppSelfBridge {
             pinned = parseBool(param("pinned")),
             cats = param("cats"),
             confirm = confirm,
+            dryRun = dryRun,
+            sort = param("sort").ifEmpty { "size" },
+            limit = param("limit").toIntOrNull() ?: 20,
             tab = param("tab").toIntOrNull(),
             tail = param("tail").toIntOrNull() ?: 40,
             msg = param("msg")
@@ -167,6 +310,9 @@ object AppSelfBridge {
             pinned = pinnedObj,
             cats = args.optString("cats", ""),
             confirm = args.optBoolean("confirm", false),
+            dryRun = args.optBoolean("dry_run", false),
+            sort = args.optString("sort", "size"),
+            limit = args.optInt("limit", 20),
             tab = tabObj,
             tail = args.optInt("tail", 40),
             msg = args.optString("msg", "")
@@ -193,6 +339,9 @@ object AppSelfBridge {
         pinned: Boolean? = null,
         cats: String = "",
         confirm: Boolean = false,
+        dryRun: Boolean = false,
+        sort: String = "size",
+        limit: Int = 20,
         tab: Int? = null,
         tail: Int = 40,
         msg: String = ""
@@ -202,22 +351,61 @@ object AppSelfBridge {
             "status" -> {
                 val base = h?.snapshotJson() ?: fallbackSnapshotJson(context)
                 base.put("ok", true)
+                base.put("undoAvailable", lastUndo != null)
                 200 to base
             }
+            "doctor" -> 200 to buildDoctorJson(context, h)
             "set" -> {
                 val cleanKey = key.trim().lowercase()
                 if (cleanKey.isEmpty()) {
                     return jsonErr(400, "Missing setting key")
                 }
+                val canUndo = !cleanKey.startsWith("api_key") && cleanKey != "model" && cleanKey != "effort"
+                val prevVal = if (canUndo) h?.currentSettingValue(cleanKey) else null
                 val res = h?.setSetting(cleanKey, value, confirm)
                     ?: fallbackSetSetting(context, cleanKey, value, confirm)
                 if (res.first == 200) {
+                    if (canUndo && prevVal != null) {
+                        lastUndo = UndoEntry(cleanKey, prevVal, System.currentTimeMillis())
+                        res.second.put("undoAvailable", true)
+                    }
                     val label = if (cleanKey.startsWith("api_key")) cleanKey else "$cleanKey=${value.take(28)}"
                     showFeedback(
                         context,
                         AppI18n.tr("已更新设置：$cleanKey", "Updated: $cleanKey"),
                         label
                     )
+                }
+                res
+            }
+            "reset" -> {
+                val cleanKey = key.trim().lowercase()
+                if (cleanKey.isEmpty()) return jsonErr(400, "Missing setting key to reset")
+                val prefs = AppPrefs(context)
+                val defVal = defaultValueForKey(cleanKey, prefs.executionMode)
+                    ?: return jsonErr(400, "Setting '$cleanKey' does not support reset")
+                val prevVal = h?.currentSettingValue(cleanKey)
+                val res = h?.setSetting(cleanKey, defVal, false)
+                    ?: fallbackSetSetting(context, cleanKey, defVal, false)
+                if (res.first == 200) {
+                    if (prevVal != null) {
+                        lastUndo = UndoEntry(cleanKey, prevVal, System.currentTimeMillis())
+                    }
+                    res.second.put("reset", true)
+                    res.second.put("undoAvailable", prevVal != null)
+                    showFeedback(context, AppI18n.tr("已恢复默认：$cleanKey", "Reset: $cleanKey"), cleanKey)
+                }
+                res
+            }
+            "undo" -> {
+                val entry = lastUndo ?: return jsonErr(404, "No recent setting change to undo")
+                val res = h?.setSetting(entry.key, entry.prevValue, false)
+                    ?: fallbackSetSetting(context, entry.key, entry.prevValue, false)
+                if (res.first == 200) {
+                    lastUndo = null
+                    res.second.put("undoneKey", entry.key)
+                    res.second.put("restoredValue", entry.prevValue)
+                    showFeedback(context, AppI18n.tr("已撤销：${entry.key}", "Undone: ${entry.key}"), entry.key)
                 }
                 res
             }
@@ -239,33 +427,86 @@ object AppSelfBridge {
                     put("hasRootEnv", bd.hasRootEnv)
                     put("hasHotKernel", bd.hasHotKernel)
                     put("categories", catsObj)
-                    put("note", "Never touches /sdcard or user workspaces outside app/root private dirs.")
+                    put("breakdown", JSONObject().apply {
+                        put("normalCache", StorageCleanupHelper.formatBytes(bd.normalCacheBytes))
+                        put("rootTmp", StorageCleanupHelper.formatBytes(bd.rootTmpBytes))
+                        put("normalSessions", StorageCleanupHelper.formatBytes(bd.normalSessionBytes))
+                        put("rootSessions", StorageCleanupHelper.formatBytes(bd.rootSessionBytes))
+                        put("accounts", StorageCleanupHelper.formatBytes(bd.accountsBytes))
+                        put("rootEnv", StorageCleanupHelper.formatBytes(bd.rootEnvBytes))
+                        put("cliKernel", StorageCleanupHelper.formatBytes(bd.kernelBytes))
+                    })
+                    put("overlapNote", "rootTmp and rootSessions live inside /data/adb/agy-root (rootEnv); uniqueTotalBytes counts shared dirs once. Never touches /sdcard.")
+                }
+            }
+            "sessions-disk" -> {
+                val prefs = AppPrefs(context)
+                val isRoot = prefs.executionMode == ExecutionMode.ROOT
+                val items = runBlocking {
+                    StorageCleanupHelper.listSessionsByDisk(
+                        context = context,
+                        checkRoot = isRoot,
+                        sort = sort,
+                        limit = limit
+                    )
+                }
+                val arr = JSONArray()
+                items.forEach { item ->
+                    arr.put(JSONObject().apply {
+                        put("sessionId", item.sessionId)
+                        put("title", h?.sessionTitleForId(item.sessionId).orEmpty())
+                        put("mode", item.mode)
+                        put("bytes", item.sizeBytes)
+                        put("formatted", StorageCleanupHelper.formatBytes(item.sizeBytes))
+                        put("lastModifiedMs", item.lastModifiedMs)
+                    })
+                }
+                jsonOk {
+                    put("sort", sort)
+                    put("count", items.size)
+                    put("sessions", arr)
                 }
             }
             "clean" -> {
                 val requested = parseCleanupCategories(cats)
                 if (requested.isEmpty()) {
-                    return jsonErr(400, "Usage: cats=<cache,sessions,accounts,root_env,cli_kernel,all>")
-                }
-                val highImpact = requested.any { it != CleanupCategory.CACHE }
-                if (highImpact && !confirm) {
-                    return jsonErr(
-                        400,
-                        "CONFIRM_REQUIRED: Clearing ${requested.joinToString(",") { catToWireName(it) }} requires confirm=true."
-                    )
+                    return jsonErr(400, "Usage: cats=<cache,sessions,accounts,root_env,cli_kernel,all> [--dry-run] [--confirm]")
                 }
                 val prefs = AppPrefs(context)
                 val isRoot = prefs.executionMode == ExecutionMode.ROOT
-                val needsStop = requested.any { it != CleanupCategory.CACHE }
-                if (needsStop && h != null) {
-                    val bd = runBlocking { StorageCleanupHelper.measure(context, checkRoot = isRoot || CleanupCategory.ROOT_ENV in requested) }
-                    val estBytes = requested.sumOf { bd.bytes[it] ?: 0L }.coerceAtMost(bd.uniqueTotalBytes)
-                    val estText = StorageCleanupHelper.formatBytes(estBytes)
-                    val requiresRestart = requested.any {
-                        it == CleanupCategory.ACCOUNTS_AND_PREFS ||
-                            it == CleanupCategory.ROOT_ENV ||
-                            it == CleanupCategory.CLI_KERNEL
+                val bd = runBlocking { StorageCleanupHelper.measure(context, checkRoot = isRoot || CleanupCategory.ROOT_ENV in requested) }
+                val estBytes = bd.estimateFreedBytes(requested)
+                val estText = StorageCleanupHelper.formatBytes(estBytes)
+                val requiresRestart = requested.any {
+                    it == CleanupCategory.ACCOUNTS_AND_PREFS ||
+                        it == CleanupCategory.ROOT_ENV ||
+                        it == CleanupCategory.CLI_KERNEL
+                }
+                val highImpact = requested.any { it != CleanupCategory.CACHE }
+                if (dryRun) {
+                    return jsonOk {
+                        put("dryRun", true)
+                        put("categories", JSONArray(requested.map { catToWireName(it) }))
+                        put("estimatedFreedBytes", estBytes)
+                        put("estimatedFreedFormatted", estText)
+                        put("requiresRestart", requiresRestart)
+                        put(
+                            "note",
+                            if (highImpact) {
+                                "No files were deleted. Pass confirm=true (without dry_run) to execute."
+                            } else {
+                                "No files were deleted. Run again without dry_run to execute (cache does not require confirm=true)."
+                            }
+                        )
                     }
+                }
+                if (highImpact && !confirm) {
+                    return jsonErr(
+                        400,
+                        "CONFIRM_REQUIRED: Clearing ${requested.joinToString(",") { catToWireName(it) }} requires confirm=true (estimated freed: $estText)."
+                    )
+                }
+                if (highImpact && h != null) {
                     showFeedback(
                         context,
                         if (requiresRestart) {
@@ -427,9 +668,7 @@ object AppSelfBridge {
         val out = linkedSetOf<CleanupCategory>()
         tokens.forEach { t ->
             when (t) {
-                "all" -> {
-                    out.addAll(CleanupCategory.entries)
-                }
+                "all" -> out.addAll(CleanupCategory.entries)
                 "cache", "tmp" -> out.add(CleanupCategory.CACHE)
                 "sessions", "logs", "sessions_and_logs" -> out.add(CleanupCategory.SESSIONS_AND_LOGS)
                 "accounts", "prefs", "accounts_and_prefs" -> out.add(CleanupCategory.ACCOUNTS_AND_PREFS)
@@ -468,7 +707,6 @@ object AppSelfBridge {
                 color3Argb = if (obj.has("color3")) parseColorLong(obj.optString("color3")) ?: cur.color3Argb else cur.color3Argb
             )
         }
-        // Simple shorthand: "off" | "welcome" | "all"
         parseParticleScope(s)?.let { return cur.copy(scope = it) }
         return cur
     }

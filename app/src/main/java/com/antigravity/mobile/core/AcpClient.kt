@@ -34,6 +34,9 @@ class AcpClient(private val context: Context) {
     private var stderrJob: Job? = null
     private var activeMode: ExecutionMode = ExecutionMode.NORMAL
 
+    val isProcessAlive: Boolean
+        get() = process?.isAlive == true
+
     private val _events = MutableSharedFlow<AcpEvent>(
         replay = 0,
         extraBufferCapacity = 4096,

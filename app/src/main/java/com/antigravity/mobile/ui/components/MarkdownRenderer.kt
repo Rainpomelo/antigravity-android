@@ -22,11 +22,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -469,6 +474,66 @@ private fun isSectionHeader(block: MdBlock): Boolean = when (block) {
     else -> false
 }
 
+private const val INLINE_CODE_TAG = "agy_inline_code"
+
+@Composable
+private fun MdInlineText(
+    text: AnnotatedString,
+    style: TextStyle,
+    modifier: Modifier = Modifier
+) {
+    val c = agyColors()
+    val chipColor = if (c.isDark) Color.White.copy(alpha = 0.095f) else Color(0xFFECEFF4)
+    val hasCode = remember(text) {
+        text.length > 0 && text.getStringAnnotations(INLINE_CODE_TAG, 0, text.length).isNotEmpty()
+    }
+    var layoutResult by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    Text(
+        text = text,
+        style = style,
+        onTextLayout = { if (hasCode) layoutResult = it },
+        modifier = if (hasCode) {
+            modifier.drawBehind {
+                val layout = layoutResult ?: return@drawBehind
+                val len = text.length
+                if (len <= 0) return@drawBehind
+                val r = 4.dp.toPx()
+                val padX = 1.2.dp.toPx()
+                val vInset = 2.0.dp.toPx()
+                val annotations = text.getStringAnnotations(INLINE_CODE_TAG, 0, len)
+                for (ann in annotations) {
+                    val start = ann.start.coerceIn(0, len - 1)
+                    val end = (ann.end - 1).coerceIn(start, len - 1)
+                    val startLine = layout.getLineForOffset(start)
+                    val endLine = layout.getLineForOffset(end)
+                    for (line in startLine..endLine) {
+                        val segStart = if (line == startLine) start else layout.getLineStart(line)
+                        val segEnd = if (line == endLine) end else (layout.getLineEnd(line, visibleEnd = true) - 1).coerceAtLeast(segStart)
+                        val firstBox = layout.getBoundingBox(segStart)
+                        val lastBox = layout.getBoundingBox(segEnd)
+                        val lineTop = layout.getLineTop(line)
+                        val lineBottom = layout.getLineBottom(line)
+                        val top = (lineTop + vInset).coerceAtMost(lineBottom - 2f)
+                        val bottom = (lineBottom - vInset).coerceAtLeast(top + 2f)
+                        val left = minOf(firstBox.left, lastBox.left) - padX
+                        val right = maxOf(firstBox.right, lastBox.right) + padX
+                        if (right > left) {
+                            drawRoundRect(
+                                color = chipColor,
+                                topLeft = Offset(left, top),
+                                size = Size(right - left, bottom - top),
+                                cornerRadius = CornerRadius(r, r)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            modifier
+        }
+    )
+}
+
 private fun AnnotatedString.Builder.appendInlineFormatted(
     raw: String,
     c: AgyColors,
@@ -479,10 +544,9 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
     insideLink: Boolean = false,
     onOpenWebFile: ((String) -> Unit)? = null
 ) {
-    val inlineCodeSize = (baseFontSizeSp - 2.0f).coerceAtLeast(11.5f).sp
-    val inlineCodeBg = if (c.isDark) c.surfaceSubtle.copy(alpha = 0.68f) else c.surfaceSubtle.copy(alpha = 0.80f)
-    val inlineCodeColor = if (c.isDark) Color(0xFFD5DAE0) else Color(0xFF24292F)
-    val strongColor = if (c.isDark) Color(0xFFF3F4F6) else Color(0xFF111318)
+    val inlineCodeSize = (baseFontSizeSp - 1.5f).coerceAtLeast(11f).sp
+    val inlineCodeColor = if (c.isDark) Color(0xFFDCE1E8) else Color(0xFF1F2328)
+    val strongColor = if (c.isDark) Color(0xFFF5F6F8) else Color(0xFF0D1117)
     val fileChipBg = if (c.isDark) c.accentContainer.copy(alpha = 0.26f) else c.accentContainer.copy(alpha = 0.42f)
 
     var i = 0
@@ -650,10 +714,10 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
             val end = raw.indexOf('`', i + 1)
             if (end > i + 1) {
                 val codeText = raw.substring(i + 1, end)
+                if (!insideLink) pushStringAnnotation(INLINE_CODE_TAG, "1")
                 withStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        background = if (insideLink) Color.Transparent else inlineCodeBg,
                         color = if (insideLink) c.accent else inlineCodeColor,
                         fontSize = inlineCodeSize,
                         fontWeight = FontWeight.Normal
@@ -663,6 +727,7 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                     append(codeText)
                     if (!insideLink) append('\u200A')
                 }
+                if (!insideLink) pop()
                 i = end + 1
                 continue
             }
@@ -803,18 +868,18 @@ fun MarkdownText(
         }
     }
     val blocks = remember(text, hiddenImagePaths) { parseMarkdownBlocks(text, hiddenImagePaths) }
-    val bodySizeSp = 16f
-    val bodyColor = if (c.isDark) Color(0xFFD2D5DA) else Color(0xFF282A2E)
-    val strongColor = if (c.isDark) Color(0xFFF3F4F6) else Color(0xFF111318)
+    val bodySizeSp = 14.5f
+    val bodyColor = if (c.isDark) Color(0xFFD8DCE2) else Color(0xFF1F2328)
+    val strongColor = if (c.isDark) Color(0xFFF5F6F8) else Color(0xFF0D1117)
     val bodyStyle = TextStyle(
         fontSize = bodySizeSp.sp,
-        lineHeight = 27.5.sp,
-        letterSpacing = 0.15.sp,
+        lineHeight = 22.5.sp,
+        letterSpacing = 0.05.sp,
         color = bodyColor
     )
     val sectionHeaderStyle = TextStyle(
-        fontSize = 16.5.sp,
-        lineHeight = 25.5.sp,
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
         letterSpacing = 0.sp,
         fontWeight = FontWeight.SemiBold,
         color = strongColor
@@ -832,23 +897,23 @@ fun MarkdownText(
                 idx == 0 || prevNonBlank == null -> 0.dp
                 block is MdBlock.BlankLine -> 0.dp
                 block is MdBlock.Heading -> when (block.level) {
-                    1 -> 20.dp
-                    2 -> 18.dp
-                    3 -> 15.dp
-                    else -> 13.dp
+                    1 -> 14.dp
+                    2 -> 12.dp
+                    3 -> 10.dp
+                    else -> 9.dp
                 }
-                isCurrHeader -> if (isPrevHeader && !hadBlankLine) 9.dp else 18.dp
-                block is MdBlock.Divider -> 10.dp
-                prevNonBlank is MdBlock.Divider -> 10.dp
-                block is MdBlock.CodeBlock || block is MdBlock.Table || block is MdBlock.Quote || block is MdBlock.InlineImage -> 12.dp
-                prevNonBlank is MdBlock.CodeBlock || prevNonBlank is MdBlock.Table || prevNonBlank is MdBlock.Quote || prevNonBlank is MdBlock.InlineImage -> 12.dp
-                prevNonBlank is MdBlock.Heading || isPrevHeader -> 6.dp
-                hadBlankLine -> 13.dp
-                block is MdBlock.NumberedItem && prevNonBlank is MdBlock.BulletItem -> 12.dp
-                block is MdBlock.BulletItem && prevNonBlank is MdBlock.NumberedItem -> 7.dp
-                block is MdBlock.BulletItem -> if (block.depth == 0) 9.dp else 6.dp
-                block is MdBlock.NumberedItem -> if (block.depth == 0) 9.dp else 6.dp
-                else -> 7.dp
+                isCurrHeader -> if (isPrevHeader && !hadBlankLine) 6.dp else 11.dp
+                block is MdBlock.Divider -> 8.dp
+                prevNonBlank is MdBlock.Divider -> 8.dp
+                block is MdBlock.CodeBlock || block is MdBlock.Table || block is MdBlock.Quote || block is MdBlock.InlineImage -> 8.dp
+                prevNonBlank is MdBlock.CodeBlock || prevNonBlank is MdBlock.Table || prevNonBlank is MdBlock.Quote || prevNonBlank is MdBlock.InlineImage -> 8.dp
+                prevNonBlank is MdBlock.Heading || isPrevHeader -> 4.dp
+                hadBlankLine -> 8.dp
+                block is MdBlock.NumberedItem && prevNonBlank is MdBlock.BulletItem -> 8.dp
+                block is MdBlock.BulletItem && prevNonBlank is MdBlock.NumberedItem -> 5.dp
+                block is MdBlock.BulletItem -> if (block.depth == 0) 5.dp else 3.5.dp
+                block is MdBlock.NumberedItem -> if (block.depth == 0) 5.dp else 3.5.dp
+                else -> 4.dp
             }
             if (topGap > 0.dp) Spacer(Modifier.height(topGap))
 
@@ -857,19 +922,19 @@ fun MarkdownText(
                 MdBlock.Divider -> HorizontalDivider(
                     thickness = 0.6.dp,
                     color = c.border.copy(alpha = 0.72f),
-                    modifier = Modifier.padding(vertical = 4.dp)
+                    modifier = Modifier.padding(vertical = 3.dp)
                 )
                 is MdBlock.CodeBlock -> CodeBlockView(lang = block.lang, code = block.code)
                 is MdBlock.InlineImage -> InlineMarkdownImageCard(alt = block.alt, target = block.target)
                 is MdBlock.Table -> MarkdownTableView(headers = block.headers, rows = block.rows)
                 is MdBlock.Heading -> {
                     val (sizeSp, lineSp, weight, letterSp) = when (block.level) {
-                        1 -> Quad(21f, 30f, FontWeight.Bold, -0.2f)
-                        2 -> Quad(18.5f, 27f, FontWeight.Bold, -0.1f)
-                        3 -> Quad(17f, 26f, FontWeight.SemiBold, 0f)
-                        else -> Quad(16f, 24.5f, FontWeight.SemiBold, 0f)
+                        1 -> Quad(18.5f, 26f, FontWeight.Bold, -0.2f)
+                        2 -> Quad(16.5f, 24f, FontWeight.Bold, -0.1f)
+                        3 -> Quad(15f, 22.5f, FontWeight.SemiBold, 0f)
+                        else -> Quad(14.5f, 22f, FontWeight.SemiBold, 0f)
                     }
-                    Text(
+                    MdInlineText(
                         text = formatInline(block.text, baseFontSizeSp = sizeSp),
                         style = TextStyle(
                             fontSize = sizeSp.sp,
@@ -903,11 +968,11 @@ fun MarkdownText(
                             if (ql.isEmpty()) {
                                 Spacer(Modifier.height(4.dp))
                             } else {
-                                Text(
-                                    text = formatInline(ql, baseFontSizeSp = 15.5f),
+                                MdInlineText(
+                                    text = formatInline(ql, baseFontSizeSp = 14f),
                                     style = bodyStyle.copy(
-                                        fontSize = 15.5.sp,
-                                        lineHeight = 25.5.sp,
+                                        fontSize = 14.sp,
+                                        lineHeight = 21.5.sp,
                                         color = c.textSecondary
                                     )
                                 )
@@ -922,7 +987,7 @@ fun MarkdownText(
                         else -> "▪"
                     }
                     val bulletColor = if (block.depth == 0) c.textMuted else c.textMuted.copy(alpha = 0.8f)
-                    val indentDp = (block.depth * 16).dp
+                    val indentDp = (block.depth * 14).dp
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -932,11 +997,11 @@ fun MarkdownText(
                         Text(
                             text = bulletGlyph,
                             color = bulletColor,
-                            fontSize = if (block.depth == 0) 16.sp else 14.5.sp,
-                            lineHeight = 27.5.sp,
-                            modifier = Modifier.width(15.dp)
+                            fontSize = if (block.depth == 0) 14.5.sp else 13.sp,
+                            lineHeight = 22.5.sp,
+                            modifier = Modifier.width(13.dp)
                         )
-                        Text(
+                        MdInlineText(
                             text = formatInline(block.text, baseFontSizeSp = bodySizeSp),
                             style = bodyStyle,
                             modifier = Modifier.weight(1f)
@@ -944,9 +1009,9 @@ fun MarkdownText(
                     }
                 }
                 is MdBlock.NumberedItem -> {
-                    val indentDp = (block.depth * 16).dp
-                    val itemBaseSp = if (isCurrHeader) 16.5f else bodySizeSp
-                    val itemLineSp = if (isCurrHeader) 25.5.sp else 27.5.sp
+                    val indentDp = (block.depth * 14).dp
+                    val itemBaseSp = if (isCurrHeader) 15f else bodySizeSp
+                    val itemLineSp = if (isCurrHeader) 22.sp else 22.5.sp
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -960,17 +1025,17 @@ fun MarkdownText(
                             lineHeight = itemLineSp,
                             fontWeight = if (isCurrHeader) FontWeight.SemiBold else FontWeight.Medium,
                             style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier.widthIn(min = 22.dp).padding(end = 4.dp)
+                            modifier = Modifier.widthIn(min = 20.dp).padding(end = 4.dp)
                         )
-                        Text(
+                        MdInlineText(
                             text = formatInline(block.text, baseFontSizeSp = itemBaseSp),
                             style = if (isCurrHeader) sectionHeaderStyle else bodyStyle,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
-                is MdBlock.TextLine -> Text(
-                    text = formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 16.5f else bodySizeSp),
+                is MdBlock.TextLine -> MdInlineText(
+                    text = formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 15f else bodySizeSp),
                     style = if (isCurrHeader) sectionHeaderStyle else bodyStyle
                 )
             }

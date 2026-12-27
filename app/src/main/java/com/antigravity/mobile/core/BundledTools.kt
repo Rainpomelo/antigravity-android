@@ -87,7 +87,8 @@ object BundledTools {
             }
             val cur = agentsFile.readText(Charsets.UTF_8)
             if (!cur.contains(SELF_CONTROL_DOC_MARKER)) {
-                agentsFile.writeText(cur.trimEnd() + "\n\n" + SELF_CONTROL_DOC_SECTION, Charsets.UTF_8)
+                val base = cur.substringBefore("<!-- agy-self-control").trimEnd()
+                agentsFile.writeText(base + "\n\n" + SELF_CONTROL_DOC_SECTION, Charsets.UTF_8)
             }
         }
     }
@@ -140,7 +141,7 @@ object BundledTools {
         val stamp = "$libDir:${buildPhoneCtlScript("/data/adb/agy-root/bin/bash").hashCode()}:${buildXdgOpenScript().hashCode()}:${SELF_CONTROL_DOC_SECTION.hashCode()}"
         val stampEsc = shellEscape(stamp)
         val stampFile = shellEscape("/data/adb/agy-root/bin/.tools_stamp")
-        val selfDocSnippet = "if [ -f $selfDocSrc ]; then mkdir -p /data/adb/agy-root/.gemini; if [ ! -f $rootAgentsDst ]; then cp -f $selfDocSrc $rootAgentsDst; elif ! grep -qF $selfDocMarkerEsc $rootAgentsDst 2>/dev/null; then printf '\\n\\n' >> $rootAgentsDst && cat $selfDocSrc >> $rootAgentsDst; fi; fi"
+        val selfDocSnippet = "if [ -f $selfDocSrc ]; then mkdir -p /data/adb/agy-root/.gemini; if [ ! -f $rootAgentsDst ]; then cp -f $selfDocSrc $rootAgentsDst; elif ! grep -qF $selfDocMarkerEsc $rootAgentsDst 2>/dev/null; then sed -i '/<!-- agy-self-control/,\$d' $rootAgentsDst 2>/dev/null || true; printf '\\n\\n' >> $rootAgentsDst && cat $selfDocSrc >> $rootAgentsDst; fi; fi"
         return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi"
     }
 
@@ -1135,8 +1136,24 @@ case "${'$'}CMD" in
       fi
     done
     case "${'$'}sub_act" in
-      status|storage|accounts|sessions)
-        resp=${'$'}(api_get "/self/${'$'}sub_act") || die "self ${'$'}sub_act failed"
+      status|doctor|storage|accounts|sessions|undo)
+        if [ "${'$'}sub_act" = "undo" ]; then
+          resp=${'$'}(api_post "/self/undo" "") || die "self undo failed"
+        else
+          resp=${'$'}(api_get "/self/${'$'}sub_act") || die "self ${'$'}sub_act failed"
+        fi
+        ;;
+      sessions-disk)
+        ssort="${'$'}{filtered_args[0]:-size}"
+        slim="${'$'}{filtered_args[1]:-20}"
+        e_sort=${'$'}(url_enc "${'$'}ssort")
+        resp=${'$'}(api_get "/self/sessions-disk?sort=${'$'}e_sort&limit=${'$'}slim") || die "self sessions-disk failed"
+        ;;
+      reset)
+        rk="${'$'}{filtered_args[0]:-}"
+        [ -n "${'$'}rk" ] || die "Usage: phone-ctl self reset <key>"
+        e_k=${'$'}(url_enc "${'$'}rk")
+        resp=${'$'}(api_post "/self/reset?key=${'$'}e_k" "") || die "self reset failed"
         ;;
       logs)
         lt="${'$'}{filtered_args[0]:-40}"
@@ -1150,10 +1167,18 @@ case "${'$'}CMD" in
         resp=${'$'}(api_post "/self/set?key=${'$'}e_k${'$'}confirm_q" "${'$'}sv") || die "self set failed"
         ;;
       clean)
-        scats="${'$'}{filtered_args[0]:-}"
-        [ -n "${'$'}scats" ] || die "Usage: phone-ctl self clean <cache|sessions|accounts|root_env|cli_kernel|all> [--confirm]"
+        scats=""
+        dry_q=""
+        for tok in "${'$'}{filtered_args[@]}"; do
+          if [ "${'$'}tok" = "--dry-run" ]; then
+            dry_q="&dry_run=true"
+          elif [ -z "${'$'}scats" ]; then
+            scats="${'$'}tok"
+          fi
+        done
+        [ -n "${'$'}scats" ] || die "Usage: phone-ctl self clean <cache|sessions|accounts|root_env|cli_kernel|all> [--dry-run] [--confirm]"
         e_c=${'$'}(url_enc "${'$'}scats")
-        resp=${'$'}(api_post "/self/clean?cats=${'$'}e_c${'$'}confirm_q" "") || die "self clean failed"
+        resp=${'$'}(api_post "/self/clean?cats=${'$'}e_c${'$'}dry_q${'$'}confirm_q" "") || die "self clean failed"
         ;;
       account)
         asub="${'$'}{filtered_args[0]:-}"
@@ -1196,7 +1221,7 @@ case "${'$'}CMD" in
         fi
         ;;
       *)
-        die "Usage: phone-ctl self <status|set|storage|clean|accounts|account|sessions|session|logs|engine|ui>"
+        die "Usage: phone-ctl self <status|doctor|set|reset|undo|storage|sessions-disk|clean|accounts|account|sessions|session|logs|engine|ui>"
         ;;
     esac
     split_resp "${'$'}resp"
@@ -1224,13 +1249,13 @@ phone-ctl commands:
   sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>
   batch [--with-tree | --with-shot] [--wait <ms>] [--vd] "<step1>" "<step2>" ...
   island <short_status> <detail> [progress]
-  self <status|set|storage|clean|accounts|account|sessions|session|logs|engine|ui> [--confirm]
+  self <status|doctor|set|reset|undo|storage|sessions-disk|clean|accounts|account|sessions|session|logs|engine|ui> [--dry-run] [--confirm]
 EOF
     ;;
 esac
 """.trimStart()
 
-    private const val SELF_CONTROL_DOC_MARKER = "<!-- agy-self-control -->"
+    private const val SELF_CONTROL_DOC_MARKER = "<!-- agy-self-control-v2 -->"
 
     private val SELF_CONTROL_DOC_SECTION = """
 $SELF_CONTROL_DOC_MARKER
@@ -1238,9 +1263,12 @@ $SELF_CONTROL_DOC_MARKER
 
 You have direct live control over Antigravity Android itself (never echoes raw OAuth tokens or API keys, never touches `/sdcard` during cleanup):
 - `phone-ctl self status` — inspect version, mode, engine state, active model/session, all settings, masked API keys, accounts count, and overlay/accessibility state.
+- `phone-ctl self doctor` — check Root, Accessibility, overlay/notification/battery permissions, network/proxy reachability, memory (PSS/heap), free disk, engine child liveness, last connect duration, and recent error count.
 - `phone-ctl self set <key> <value> [--confirm]` — live-update settings: `theme` (`dark|light|system`), `language` (`system|zh|en`), `workspace`, `add_dirs`, `auto_approve`, `sandbox`, `proxy`, `default_agent`, `gcp_project`, `gcp_location`, `dynamic_color`, `super_island`, `context_indicator`, `auto_expand_thinking`, `auto_keep_accessibility`, `overlay_conflict` (`warn_close|passthrough`), `voice_trigger` (`hold_to_talk|tap_to_toggle`), `group_sessions`, `particle` (`off|welcome|all` or JSON), `palette` (`light:<preset>`/`dark:<preset>` or JSON), `model`, `effort`, `api_key_add` (JSON `{name,key,select}`), `api_key_select` (`<id>` or `clear`), `api_key_delete` (`<id> --confirm`).
-- `phone-ctl self storage` — measure app-owned storage breakdown per category.
-- `phone-ctl self clean <cache|sessions|accounts|root_env|cli_kernel|all> [--confirm]` — clean internal storage (`cache` needs no confirm; all others require `--confirm`; restart-requiring wipes return OK first and restart ~1s later).
+- `phone-ctl self reset <key>` / `phone-ctl self undo` — reset a single setting back to default, or undo the last setting change.
+- `phone-ctl self storage` — measure deduplicated storage with Normal/Root overlap breakdown.
+- `phone-ctl self sessions-disk [size|age|recent] [limit]` — list largest or oldest sessions on disk so you can delete specific bloated chats instead of wiping all.
+- `phone-ctl self clean <cache|sessions|accounts|root_env|cli_kernel|all> [--dry-run] [--confirm]` — preview exact freed space (`--dry-run`) or clean internal storage (`cache` needs no confirm; all others require `--confirm`; restart-requiring wipes return OK first and restart ~1s later).
 - `phone-ctl self accounts` / `phone-ctl self account <switch|delete|logout> [id] [--confirm]` — manage saved accounts (`delete`/`logout` require `--confirm`).
 - `phone-ctl self sessions` / `phone-ctl self session <pin|rename|delete> <id> [value] [--confirm]` — manage conversations (`delete` requires `--confirm`).
 - `phone-ctl self logs [tail]` — read redacted runtime logs + last crash report.

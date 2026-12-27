@@ -198,6 +198,7 @@ fun MainScreen(vm: MainViewModel) {
     var greetingIndex by remember { mutableIntStateOf(Random.nextInt(WELCOME_GREETINGS.size)) }
     var lastGreetingKey by remember { mutableStateOf<Triple<String?, Boolean, Int>?>(null) }
     val isEmptyChat = state.messages.isEmpty() && !state.isLoadingSession
+    val isConversationActive = state.messages.isNotEmpty() || state.isStreaming || state.isLoadingSession
     LaunchedEffect(state.currentSessionId, isEmptyChat, newChatNonce) {
         val key = Triple(state.currentSessionId, isEmptyChat, newChatNonce)
         if (lastGreetingKey != null && isEmptyChat && key != lastGreetingKey) {
@@ -1886,8 +1887,16 @@ fun MainScreen(vm: MainViewModel) {
                                     .focusRequester(composerFocusRequester)
                             )
                         }
-                        ContextRingControl(compact = true)
-                        PermissionMenuControl(compact = true)
+                        AnimatedVisibility(
+                            visible = !isConversationActive,
+                            enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                            exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ContextRingControl(compact = true)
+                                PermissionMenuControl(compact = true)
+                            }
+                        }
                         SendOrStopControl(btnSize = 34.dp)
                     }
                 } else {
@@ -1928,13 +1937,25 @@ fun MainScreen(vm: MainViewModel) {
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             ComposerAddMenuControl(btnSize = 36.dp)
-                            ContextRingControl(compact = false)
+                            AnimatedVisibility(
+                                visible = !isConversationActive,
+                                enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
+                            ) {
+                                ContextRingControl(compact = false)
+                            }
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            PermissionMenuControl(compact = false)
+                            AnimatedVisibility(
+                                visible = !isConversationActive,
+                                enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
+                            ) {
+                                PermissionMenuControl(compact = false)
+                            }
                             SendOrStopControl(btnSize = 40.dp)
                         }
                     }
@@ -2132,44 +2153,135 @@ fun MainScreen(vm: MainViewModel) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val isRoot = state.mode == ExecutionMode.ROOT
                         val isModeBusy = state.isSwitchingMode || state.connectionState == ConnectionState.CONNECTING
-                        HyperSoftGlassSurface(
-                            backdrop = glassBackdrop,
-                            isDark = isDarkTheme,
-                            baseBg = c.bg,
-                            shape = RoundedCornerShape(999.dp),
-                            cornerRadiusDp = 20.dp,
-                            enabled = !isModeBusy,
-                            onClick = {
-                                vm.switchMode(if (isRoot) ExecutionMode.NORMAL else ExecutionMode.ROOT)
+                        val ctxFractionRaw = if (state.contextMaxTokens > 0L) {
+                            (state.contextUsedTokens.toFloat() / state.contextMaxTokens.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        val ctxPct = (ctxFractionRaw * 100f).toInt().coerceIn(0, 100)
+                        val animCtxFraction by animateFloatAsState(
+                            targetValue = if (isConversationActive && state.showContextIndicator) ctxFractionRaw else 0f,
+                            animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+                            label = "topBarCtxFraction"
+                        )
+                        val ctxRingColor by animateColorAsState(
+                            targetValue = when {
+                                ctxPct >= 90 -> c.red
+                                ctxPct >= 75 -> c.amber
+                                else -> c.accent
                             },
-                            modifier = Modifier.height(40.dp)
+                            animationSpec = tween(220),
+                            label = "topBarCtxColor"
+                        )
+                        val ctxTrackAlpha by animateFloatAsState(
+                            targetValue = if (isConversationActive && state.showContextIndicator) 1f else 0f,
+                            animationSpec = tween(220),
+                            label = "topBarCtxTrackAlpha"
+                        )
+                        val pillPath = remember { androidx.compose.ui.graphics.Path() }
+                        val pillSegmentPath = remember { androidx.compose.ui.graphics.Path() }
+                        val pillMeasure = remember { androidx.compose.ui.graphics.PathMeasure() }
+                        val trackBaseColor = if (c.isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.10f)
+
+                        Box(
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                if (ctxTrackAlpha > 0.01f) {
+                                    val strokePx = 2.dp.toPx()
+                                    val inset = strokePx * 0.5f
+                                    val w = size.width
+                                    val h = size.height
+                                    val rad = ((h - strokePx) * 0.5f).coerceAtLeast(0f)
+                                    val left = inset
+                                    val top = inset
+                                    val right = w - inset
+                                    val bottom = h - inset
+                                    if (right - left > rad * 1.5f && bottom - top > 2f) {
+                                        // Trace capsule clockwise starting from exact 12 o'clock top-center
+                                        pillPath.reset()
+                                        pillPath.moveTo(w * 0.5f, top)
+                                        pillPath.lineTo(right - rad, top)
+                                        pillPath.arcTo(
+                                            rect = androidx.compose.ui.geometry.Rect(right - 2f * rad, top, right, bottom),
+                                            startAngleDegrees = -90f,
+                                            sweepAngleDegrees = 180f,
+                                            forceMoveTo = false
+                                        )
+                                        pillPath.lineTo(left + rad, bottom)
+                                        pillPath.arcTo(
+                                            rect = androidx.compose.ui.geometry.Rect(left, top, left + 2f * rad, bottom),
+                                            startAngleDegrees = 90f,
+                                            sweepAngleDegrees = 180f,
+                                            forceMoveTo = false
+                                        )
+                                        pillPath.close()
+
+                                        drawPath(
+                                            path = pillPath,
+                                            color = trackBaseColor.copy(alpha = trackBaseColor.alpha * ctxTrackAlpha),
+                                            style = Stroke(width = strokePx)
+                                        )
+                                        if (animCtxFraction > 0.001f) {
+                                            pillMeasure.setPath(pillPath, forceClosed = true)
+                                            val totalLen = pillMeasure.length
+                                            pillSegmentPath.reset()
+                                            pillMeasure.getSegment(
+                                                startDistance = 0f,
+                                                stopDistance = (totalLen * animCtxFraction.coerceIn(0f, 1f)).coerceAtLeast(1f),
+                                                destination = pillSegmentPath,
+                                                startWithMoveTo = true
+                                            )
+                                            drawPath(
+                                                path = pillSegmentPath,
+                                                color = ctxRingColor.copy(alpha = ctxTrackAlpha),
+                                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .alpha(if (isModeBusy) 0.82f else 1f)
-                                    .padding(horizontal = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            HyperSoftGlassSurface(
+                                backdrop = glassBackdrop,
+                                isDark = isDarkTheme,
+                                baseBg = c.bg,
+                                shape = RoundedCornerShape(999.dp),
+                                cornerRadiusDp = 20.dp,
+                                enabled = if (isConversationActive) !state.isSwitchingMode else !isModeBusy,
+                                onClick = {
+                                    if (isConversationActive) {
+                                        showContextSheet = true
+                                    } else {
+                                        vm.switchMode(if (isRoot) ExecutionMode.NORMAL else ExecutionMode.ROOT)
+                                    }
+                                },
+                                modifier = Modifier.height(40.dp)
                             ) {
-                                if (isModeBusy && state.isSwitchingMode) {
-                                    TriDotOrbitLoader(
-                                        modifier = Modifier.size(12.dp),
-                                        color = c.accent
-                                    )
-                                } else if (isRoot) {
-                                    Icon(
-                                        Icons.Rounded.Shield,
-                                        contentDescription = null,
-                                        tint = c.accent,
-                                        modifier = Modifier.size(13.5.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .alpha(if (!isConversationActive && isModeBusy) 0.82f else 1f)
+                                        .padding(horizontal = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (isModeBusy && state.isSwitchingMode) {
+                                        TriDotOrbitLoader(
+                                            modifier = Modifier.size(12.dp),
+                                            color = c.accent
+                                        )
+                                    } else if (isRoot) {
+                                        Icon(
+                                            Icons.Rounded.Shield,
+                                            contentDescription = null,
+                                            tint = c.accent,
+                                            modifier = Modifier.size(13.5.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = state.mode.label(isEn),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.textPrimary
                                     )
                                 }
-                                Text(
-                                    text = state.mode.label(isEn),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = c.textPrimary
-                                )
                             }
                         }
                     }

@@ -119,6 +119,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var rawSlashCommands: List<SlashCommand> = DEFAULT_SLASH_COMMANDS
     private var dismissedSignInPrompt = false
     private var stoppedForTaskRemoved = false
+    @Volatile private var lastConnectDurationMs: Long = -1L
+    @Volatile private var recentErrorCount: Int = 0
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -1068,6 +1070,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         connectJob = viewModelScope.launch {
+            val connectStartMs = System.currentTimeMillis()
             try {
                 val st = _uiState.value
                 val preSpec = AgyBinaryResolver.resolve(getApplication())
@@ -1242,6 +1245,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             manuallyStopped = false
                         )
                     }
+                    lastConnectDurationMs = (System.currentTimeMillis() - connectStartMs).coerceAtLeast(0L)
                     refreshSessions()
                     if (!autoUpdateChecked) {
                         autoUpdateChecked = true
@@ -1283,6 +1287,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             rawErr
                         }
+                        recentErrorCount += 1
                         _uiState.update {
                             it.copy(
                                 connectionState = ConnectionState.ERROR,
@@ -5495,6 +5500,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     put("accountsCount", st.savedAccounts.size)
                     put("activeAccountId", st.activeAccountId)
                     put("hasCrashReport", st.hasPendingCrash)
+                }
+            }
+
+            override fun doctorMetricsJson(): org.json.JSONObject {
+                val st = _uiState.value
+                return org.json.JSONObject().apply {
+                    put("engineAlive", client.isProcessAlive)
+                    put("connectionState", st.connectionState.name.lowercase())
+                    put("lastConnectMs", lastConnectDurationMs)
+                    put("recentErrorCount", recentErrorCount)
+                }
+            }
+
+            override fun sessionTitleForId(id: String): String {
+                return _uiState.value.sessions.firstOrNull { it.sessionId == id }?.title
+                    ?: prefs.sessionCustomTitles[id].orEmpty()
+            }
+
+            override fun currentSettingValue(key: String): String? {
+                val st = _uiState.value
+                return when (key) {
+                    "theme" -> prefs.themeMode.name.lowercase()
+                    "language" -> prefs.appLanguage.code
+                    "workspace" -> prefs.workspaceCwd
+                    "add_dirs" -> prefs.additionalDirectories.joinToString("\n")
+                    "auto_approve" -> prefs.autoApprovePermissions.toString()
+                    "sandbox" -> prefs.enableTerminalSandbox.toString()
+                    "proxy" -> prefs.proxyUrl
+                    "default_agent" -> prefs.defaultAgent
+                    "gcp_project" -> prefs.gcpProject
+                    "gcp_location" -> prefs.gcpLocation
+                    "dynamic_color" -> prefs.useDynamicColor.toString()
+                    "super_island" -> prefs.alwaysShowSuperIsland.toString()
+                    "context_indicator" -> prefs.showContextIndicator.toString()
+                    "auto_expand_thinking" -> prefs.autoExpandThinking.toString()
+                    "auto_keep_accessibility" -> prefs.autoKeepAccessibility.toString()
+                    "overlay_conflict" -> "${st.mode.name.lowercase()}:${prefs.getOverlayConflictMode(st.mode).name.lowercase()}"
+                    "voice_trigger" -> prefs.voiceTriggerMode.name.lowercase()
+                    "group_sessions" -> prefs.groupSessionsByWorkspace.toString()
+                    "particle" -> {
+                        val pc = prefs.particleConfig
+                        org.json.JSONObject().apply {
+                            put("scope", pc.scope.name.lowercase())
+                            put("presetId", pc.presetId)
+                            put("chatAlpha", pc.chatAlpha.toDouble())
+                            put("showInOverlay", pc.showInOverlay)
+                        }.toString()
+                    }
+                    "palette" -> {
+                        val isDarkTarget = st.themeMode != ThemeMode.LIGHT
+                        val p = if (isDarkTarget) prefs.darkPalette else prefs.lightPalette
+                        "${if (isDarkTarget) "dark" else "light"}:${p.presetId}"
+                    }
+                    else -> null
                 }
             }
 

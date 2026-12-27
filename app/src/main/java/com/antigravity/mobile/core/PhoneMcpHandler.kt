@@ -160,13 +160,13 @@ class PhoneMcpHandler(
         })
         put(JSONObject().apply {
             put("name", "app_self")
-            put("description", "Inspect and control Antigravity itself (live settings, theme/palette/particles, language, model/effort, workspace, proxy, storage breakdown, cleanup, saved accounts metadata, sessions pin/rename/delete, redacted logs, engine restart/stop/mode switch, open Settings tab, toast). Never returns raw OAuth tokens or API keys. High-impact actions (clean non-cache, account delete/logout, session delete, api_key_delete) require confirm=true.")
+            put("description", "Inspect and control Antigravity itself (live settings, theme/palette/particles, language, model/effort, workspace, proxy, doctor health/permission diagnostics, storage breakdown + dry-run + session disk ranking, cleanup, reset/undo, saved accounts metadata, sessions pin/rename/delete, redacted logs, engine restart/stop/mode switch, open Settings tab, toast). Never returns raw OAuth tokens or API keys. High-impact actions (clean non-cache without dry_run, account delete/logout, session delete, api_key_delete) require confirm=true.")
             put("inputSchema", JSONObject().apply {
                 put("type", "object")
                 put("properties", JSONObject().apply {
                     put("action", JSONObject().apply {
                         put("type", "string")
-                        put("enum", JSONArray(listOf("status", "set", "storage", "clean", "accounts", "account", "sessions", "session", "logs", "engine", "ui")))
+                        put("enum", JSONArray(listOf("status", "doctor", "set", "reset", "undo", "storage", "sessions-disk", "clean", "accounts", "account", "sessions", "session", "logs", "engine", "ui")))
                         put("description", "Self-control action.")
                     })
                     put("sub", JSONObject().apply {
@@ -200,6 +200,18 @@ class PhoneMcpHandler(
                     put("confirm", JSONObject().apply {
                         put("type", "boolean")
                         put("description", "Required true for destructive actions.")
+                    })
+                    put("dry_run", JSONObject().apply {
+                        put("type", "boolean")
+                        put("description", "Preview exact estimated freed bytes for action=clean without deleting.")
+                    })
+                    put("sort", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Sort order for sessions-disk: size|age|recent.")
+                    })
+                    put("limit", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Max items for sessions-disk (default 20).")
                     })
                     put("tab", JSONObject().apply {
                         put("type", "integer")

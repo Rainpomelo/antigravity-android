@@ -19,11 +19,45 @@ data class StorageBreakdown(
     val bytes: Map<CleanupCategory, Long> = emptyMap(),
     val uniqueTotalBytes: Long = 0L,
     val hasRootEnv: Boolean = false,
-    val hasHotKernel: Boolean = false
+    val hasHotKernel: Boolean = false,
+    val normalCacheBytes: Long = 0L,
+    val rootTmpBytes: Long = 0L,
+    val normalSessionBytes: Long = 0L,
+    val rootSessionBytes: Long = 0L,
+    val accountsBytes: Long = 0L,
+    val rootEnvBytes: Long = 0L,
+    val kernelBytes: Long = 0L
 ) {
     val totalBytes: Long
         get() = if (uniqueTotalBytes > 0L) uniqueTotalBytes else bytes.values.sum()
+
+    fun estimateFreedBytes(selected: Set<CleanupCategory>): Long {
+        if (selected.isEmpty()) return 0L
+        val wipeRoot = CleanupCategory.ROOT_ENV in selected && hasRootEnv
+        var est = 0L
+        if (wipeRoot) est += rootEnvBytes
+        if (CleanupCategory.CACHE in selected) {
+            est += normalCacheBytes + if (!wipeRoot) rootTmpBytes else 0L
+        }
+        if (CleanupCategory.SESSIONS_AND_LOGS in selected) {
+            est += normalSessionBytes + if (!wipeRoot) rootSessionBytes else 0L
+        }
+        if (CleanupCategory.ACCOUNTS_AND_PREFS in selected) {
+            est += accountsBytes
+        }
+        if (CleanupCategory.CLI_KERNEL in selected) {
+            est += kernelBytes
+        }
+        return est.coerceAtMost(uniqueTotalBytes)
+    }
 }
+
+data class SessionDiskItem(
+    val sessionId: String,
+    val mode: String,
+    val sizeBytes: Long,
+    val lastModifiedMs: Long
+)
 
 data class CleanupResult(
     val freedBytes: Long,
@@ -102,10 +136,9 @@ object StorageCleanupHelper {
             map[CleanupCategory.CACHE] = normalCacheBytes + rootTmp
 
             val normalSessionBytes = normalSessionDirs(context).sumOf { dirSize(it) }
-            var sessionBytes = normalSessionBytes
-            if (hasRoot) {
+            val rootSessionBytes = if (hasRoot) {
                 val rCli = "$ROOT_HOME/.gemini/antigravity-cli"
-                sessionBytes += listOf(
+                listOf(
                     "$rCli/conversations",
                     "$rCli/brain",
                     "$rCli/log",
@@ -114,8 +147,8 @@ object StorageCleanupHelper {
                     "$rCli/conversation_summaries.db-shm",
                     "$rCli/conversation_summaries.db-wal"
                 ).sumOf { rootDuBytes(it) }
-            }
-            map[CleanupCategory.SESSIONS_AND_LOGS] = sessionBytes
+            } else 0L
+            map[CleanupCategory.SESSIONS_AND_LOGS] = normalSessionBytes + rootSessionBytes
 
             val prefsFile = File(context.applicationInfo.dataDir, "shared_prefs/agy_mobile_prefs.xml")
             val acctBytes = dirSize(File(context.filesDir, "saved_accounts")) +
@@ -145,9 +178,95 @@ object StorageCleanupHelper {
                 bytes = map,
                 uniqueTotalBytes = uniqueTotal,
                 hasRootEnv = hasRoot,
-                hasHotKernel = hasKernel
+                hasHotKernel = hasKernel,
+                normalCacheBytes = normalCacheBytes,
+                rootTmpBytes = rootTmp,
+                normalSessionBytes = normalSessionBytes,
+                rootSessionBytes = rootSessionBytes,
+                accountsBytes = acctBytes,
+                rootEnvBytes = rootTotalBytes,
+                kernelBytes = kernelBytes
             )
         }
+
+    suspend fun listSessionsByDisk(
+        context: Context,
+        checkRoot: Boolean,
+        sort: String = "size",
+        limit: Int = 20
+    ): List<SessionDiskItem> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<SessionDiskItem>()
+
+        // Normal mode sessions
+        val nCli = File(context.filesDir, "home/.gemini/antigravity-cli")
+        val nSizes = linkedMapOf<String, Long>()
+        val nMtimes = linkedMapOf<String, Long>()
+        File(nCli, "conversations").listFiles()?.forEach { f ->
+            if (!f.isFile) return@forEach
+            val base = f.name.substringBeforeLast('.')
+            if (base.isBlank() || base.endsWith("-shm") || base.endsWith("-wal")) return@forEach
+            val sid = base.removeSuffix(".db")
+            nSizes[sid] = (nSizes[sid] ?: 0L) + f.length().coerceAtLeast(0L)
+            nMtimes[sid] = maxOf(nMtimes[sid] ?: 0L, f.lastModified())
+        }
+        File(nCli, "brain").listFiles()?.forEach { d ->
+            if (!d.isDirectory) return@forEach
+            val sid = d.name
+            nSizes[sid] = (nSizes[sid] ?: 0L) + dirSize(d)
+            nMtimes[sid] = maxOf(nMtimes[sid] ?: 0L, d.lastModified())
+        }
+        nSizes.forEach { (sid, sz) ->
+            out += SessionDiskItem(sid, "normal", sz, nMtimes[sid] ?: 0L)
+        }
+
+        // Root mode sessions (single fast su pass)
+        if (checkRoot && rootDirExists(ROOT_HOME)) {
+            val rCli = "$ROOT_HOME/.gemini/antigravity-cli"
+            val rSizes = linkedMapOf<String, Long>()
+            val rMtimes = linkedMapOf<String, Long>()
+            val script = """
+                for f in '$rCli/conversations/'*.db '$rCli/conversations/'*.pb; do
+                  [ -e "${'$'}f" ] || continue
+                  stat -c 'F %Y %s %n' "${'$'}f" 2>/dev/null
+                done
+                if [ -d '$rCli/brain' ]; then
+                  for d in '$rCli/brain/'*; do
+                    [ -d "${'$'}d" ] || continue
+                    kb=${'$'}(du -sk "${'$'}d" 2>/dev/null | cut -f1)
+                    mt=${'$'}(stat -c '%Y' "${'$'}d" 2>/dev/null)
+                    [ -n "${'$'}kb" ] && echo "D ${'$'}{mt:-0} ${'$'}kb ${'$'}d"
+                  done
+                fi
+            """.trimIndent()
+            runCatching {
+                val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+                val raw = p.inputStream.bufferedReader().readText()
+                p.waitFor(4500L, TimeUnit.MILLISECONDS)
+                raw.lineSequence().forEach { line ->
+                    val parts = line.trim().split(' ', limit = 4)
+                    if (parts.size < 4) return@forEach
+                    val kind = parts[0]
+                    val mtMs = (parts[1].toLongOrNull() ?: 0L) * 1000L
+                    val sz = (parts[2].toLongOrNull() ?: 0L).let { if (kind == "D") it * 1024L else it }
+                    val name = parts[3].substringAfterLast('/')
+                    val sid = name.removeSuffix(".db").removeSuffix(".pb")
+                    if (sid.length < 8) return@forEach
+                    rSizes[sid] = (rSizes[sid] ?: 0L) + sz
+                    rMtimes[sid] = maxOf(rMtimes[sid] ?: 0L, mtMs)
+                }
+            }
+            rSizes.forEach { (sid, sz) ->
+                out += SessionDiskItem(sid, "root", sz, rMtimes[sid] ?: 0L)
+            }
+        }
+
+        val sorted = when (sort.lowercase()) {
+            "age", "oldest" -> out.sortedBy { it.lastModifiedMs }
+            "newest", "recent" -> out.sortedByDescending { it.lastModifiedMs }
+            else -> out.sortedByDescending { it.sizeBytes }
+        }
+        sorted.take(limit.coerceIn(1, 100))
+    }
 
     suspend fun execute(
         context: Context,
