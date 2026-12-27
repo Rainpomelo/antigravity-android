@@ -19,6 +19,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -65,7 +66,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.antigravity.mobile.core.*
+import com.antigravity.mobile.ui.components.AgyAnimatedCheck
+import com.antigravity.mobile.ui.components.AgyAnimatedExpand
+import com.antigravity.mobile.ui.components.AgyCompactButton
+import com.antigravity.mobile.ui.components.AgyCompactButtonStyle
+import com.antigravity.mobile.ui.components.AgyCompactDialog
+import com.antigravity.mobile.ui.components.AgyCompactMultilineField
+import com.antigravity.mobile.ui.components.AgyCompactTextField
+import com.antigravity.mobile.ui.components.AgyPickerOptionRow
+import com.antigravity.mobile.ui.components.AgyPickerWell
+import com.antigravity.mobile.ui.components.AgySegmentedPill
 import com.antigravity.mobile.ui.components.AnimatedEllipsisText
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.delay
 import com.antigravity.mobile.ui.components.ParticleColorPresets
 import com.antigravity.mobile.ui.components.appleDialogEntrance
 import com.antigravity.mobile.ui.components.applePressScale
@@ -89,6 +105,9 @@ fun SettingsScreen(
     uiState: MainUiState,
     settingsState: SettingsUiState,
     logs: List<String>,
+    initialTab: Int = 0,
+    autoOpenAction: String? = null,
+    onConsumeAutoOpen: () -> Unit = {},
     onBack: () -> Unit,
     onRefreshAll: () -> Unit,
     onSaveGeneralAndSecurity: (
@@ -112,6 +131,7 @@ fun SettingsScreen(
     onParticleConfigChange: (ParticleBackgroundConfig) -> Unit,
     onOpenCliUpdate: () -> Unit,
     onFetchModels: () -> Unit,
+    onScanGeminiModels: (apiKey: String, baseUrl: String, proxyUrl: String, onResult: (Result<List<ScannedGeminiModel>>) -> Unit) -> Unit = { _, _, _, cb -> cb(Result.success(emptyList())) },
     onFetchAgents: () -> Unit,
     onRefreshPlugins: () -> Unit,
     onTogglePlugin: (String, Boolean) -> Unit,
@@ -129,10 +149,14 @@ fun SettingsScreen(
     onSaveSkill: (String, String, Boolean) -> Unit,
     onDeleteSkill: (String, Boolean) -> Unit,
     onValidatePlugin: (String, (String) -> Unit) -> Unit,
-    onSyncRootToNormal: () -> Unit,
-    onSyncNormalToRoot: () -> Unit,
     onLoginOAuth: (String) -> Unit,
     onLogout: () -> Unit,
+    onAddApiKey: (name: String, key: String) -> Unit = { _, _ -> },
+    onDeleteApiKey: (id: String) -> Unit = {},
+    onAddGoogleAccount: () -> Unit = {},
+    onCancelAddAccount: () -> Unit = {},
+    onSwitchAccount: (id: String) -> Unit = {},
+    onDeleteAccount: (id: String) -> Unit = {},
     onSaveGcpConfig: (String, String) -> Unit,
     onLoadChangelog: ((String) -> Unit) -> Unit,
     onRestartEngine: () -> Unit,
@@ -140,6 +164,10 @@ fun SettingsScreen(
     onLoadRawJson: (isConfig: Boolean, onLoaded: (String) -> Unit) -> Unit,
     onSaveRawJson: (isConfig: Boolean, raw: String) -> Unit,
     onRefreshAccountQuota: () -> Unit,
+    onCopyDiagnostics: () -> Unit = {},
+    onOpenIssues: () -> Unit = {},
+    onMeasureStorage: suspend () -> StorageBreakdown = { StorageBreakdown() },
+    onClearStorage: (Set<CleanupCategory>, (CleanupResult) -> Unit) -> Unit = { _, _ -> },
     onClearToast: () -> Unit
 ) {
     val c = agyColors()
@@ -153,7 +181,23 @@ fun SettingsScreen(
         trUi("技能与规则", "Skills & Rules"),
         trUi("账号与日志", "Account & Logs")
     )
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, tabs.lastIndex)) }
+    var pendingOpenApiKey by remember { mutableStateOf(false) }
+    var pendingOpenGcp by remember { mutableStateOf(false) }
+    LaunchedEffect(autoOpenAction) {
+        when (autoOpenAction) {
+            "apiKey" -> {
+                selectedTab = 0
+                pendingOpenApiKey = true
+                onConsumeAutoOpen()
+            }
+            "gcp" -> {
+                selectedTab = 5
+                pendingOpenGcp = true
+                onConsumeAutoOpen()
+            }
+        }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(settingsState.feedbackMessage) {
@@ -406,6 +450,11 @@ fun SettingsScreen(
                         onProxyChange = { draftProxy = it },
                         apiKey = draftApiKey,
                         onApiKeyChange = { draftApiKey = it },
+                        savedApiKeys = uiState.savedApiKeys,
+                        onAddApiKey = onAddApiKey,
+                        onDeleteApiKey = onDeleteApiKey,
+                        openApiKeyTrigger = pendingOpenApiKey,
+                        onConsumeOpenApiKey = { pendingOpenApiKey = false },
                         themeMode = draftTheme,
                         onThemeChange = {
                             draftTheme = it
@@ -434,7 +483,8 @@ fun SettingsScreen(
                         onParticleConfigChange = onParticleConfigChange,
                         models = settingsState.availableModels,
                         sessionModelChoices = sessionModelChoices,
-                        onFetchModels = onFetchModels
+                        onFetchModels = onFetchModels,
+                        onScanGeminiModels = { key, base, proxy, cb -> onScanGeminiModels(key, base, proxy, cb) }
                     )
                     1 -> PermissionsTab(
                         draft = draft,
@@ -484,14 +534,25 @@ fun SettingsScreen(
                         cliUpdate = uiState.cliUpdate,
                         accountProfile = uiState.accountProfile,
                         quotaSummary = uiState.quotaSummary,
+                        savedAccounts = uiState.savedAccounts,
+                        activeAccountId = uiState.activeAccountId,
+                        isAddingAccount = uiState.isAddingAccount,
+                        openGcpTrigger = pendingOpenGcp,
+                        onConsumeOpenGcp = { pendingOpenGcp = false },
                         gcpProject = uiState.gcpProject,
                         gcpLocation = uiState.gcpLocation,
                         logs = logs,
                         onRefreshAccountQuota = onRefreshAccountQuota,
+                        onCopyDiagnostics = onCopyDiagnostics,
+                        onOpenIssues = onOpenIssues,
+                        onMeasureStorage = onMeasureStorage,
+                        onClearStorage = onClearStorage,
                         onOpenCliUpdate = onOpenCliUpdate,
-                        onSyncRootToNormal = onSyncRootToNormal,
-                        onSyncNormalToRoot = onSyncNormalToRoot,
                         onLoginOAuth = onLoginOAuth,
+                        onAddGoogleAccount = onAddGoogleAccount,
+                        onCancelAddAccount = onCancelAddAccount,
+                        onSwitchAccount = onSwitchAccount,
+                        onDeleteAccount = onDeleteAccount,
                         onLogout = onLogout,
                         onSaveGcpConfig = onSaveGcpConfig,
                         onLoadChangelog = onLoadChangelog,
@@ -508,70 +569,69 @@ fun SettingsScreen(
 
     showRawJsonDialog?.let { (isConfig, initialText) ->
         var text by remember(initialText) { mutableStateOf(initialText) }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showRawJsonDialog = null },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(if (isConfig) trUi("编辑 config.json", "Edit config.json") else trUi("编辑 settings.json", "Edit settings.json"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 380.dp)
+            title = if (isConfig) "config.json" else "settings.json",
+            maxWidth = 360.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { showRawJsonDialog = null },
+                    style = AgyCompactButtonStyle.Text
                 )
-            },
-            confirmButton = {
-                Button(
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("保存", "Save"),
                     onClick = {
                         onSaveRawJson(isConfig, text)
                         showRawJsonDialog = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("保存", "Save")) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRawJsonDialog = null }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
+                    style = AgyCompactButtonStyle.Primary
+                )
             }
-        )
+        ) {
+            AgyCompactMultilineField(
+                value = text,
+                onValueChange = { text = it },
+                monospace = true,
+                minHeight = 200.dp,
+                maxHeight = 320.dp
+            )
+        }
     }
 
     if (showUnsavedDialog) {
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showUnsavedDialog = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("有未生效的引擎配置", "Unsaved Engine Changes"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    trUi(
-                        "刚修改的模型、编排器、权限或代理设置需要重启引擎才能生效，直接返回会放弃这些改动。",
-                        "Changes to model, orchestrator, permissions, or proxy require an engine restart. Going back discards them."
-                    ),
-                    fontSize = 13.5.sp,
-                    color = c.textSecondary
+            title = trUi("有未生效的配置", "Unsaved Changes"),
+            maxWidth = 304.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("放弃", "Discard"),
+                    onClick = {
+                        showUnsavedDialog = false
+                        onBack()
+                    },
+                    style = AgyCompactButtonStyle.Text
                 )
-            },
-            confirmButton = {
-                Button(
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("保存并重启", "Save & Restart"),
                     onClick = {
                         showUnsavedDialog = false
                         onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("保存并重启", "Save & Restart")) }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showUnsavedDialog = false
-                        onBack()
-                    }
-                ) { Text(trUi("放弃并返回", "Discard & Back"), color = c.textSecondary) }
+                    style = AgyCompactButtonStyle.Primary
+                )
             }
-        )
+        ) {
+            Text(
+                trUi("模型、编排器、权限或代理改动需重启引擎才能生效。", "Engine changes require a restart to take effect."),
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = c.textSecondary
+            )
+        }
     }
 }
 
@@ -607,9 +667,15 @@ private fun SettingValueRow(
     subtitle: String? = null,
     valueText: String = "",
     danger: Boolean = false,
+    chevronRotationDeg: Float = 0f,
     onClick: () -> Unit
 ) {
     val c = agyColors()
+    val rot by animateFloatAsState(
+        targetValue = chevronRotationDeg,
+        animationSpec = AgyMotion.AppleChevronSpring,
+        label = "settingRowChevron"
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -630,16 +696,32 @@ private fun SettingValueRow(
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             if (valueText.isNotBlank()) {
-                Text(
-                    text = valueText,
-                    fontSize = 12.sp,
-                    color = c.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 130.dp)
-                )
+                AnimatedContent(
+                    targetState = valueText,
+                    transitionSpec = {
+                        (fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = AgyMotion.SpringSnappy)) togetherWith
+                            fadeOut(tween(100))
+                    },
+                    label = "settingValueText"
+                ) { txt ->
+                    Text(
+                        text = txt,
+                        fontSize = 12.sp,
+                        color = c.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 130.dp)
+                    )
+                }
             }
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(16.dp))
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = c.textMuted,
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = rot }
+            )
         }
     }
 }
@@ -760,49 +842,42 @@ private fun OptionPickerDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val c = agyColors()
-    AlertDialog(
+    val scope = rememberCoroutineScope()
+    var pendingSelected by remember(selected) { mutableStateOf(selected) }
+    AgyCompactDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.appleDialogEntrance(),
-        shape = RoundedCornerShape(28.dp),
-        containerColor = c.surfaceElevated,
-        titleContentColor = c.textPrimary,
-        title = { Text(title, fontSize = 18.sp, fontWeight = FontWeight.Medium) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(c.surface)
-            ) {
-                options.forEachIndexed { idx, (valId, label) ->
-                    val isSel = valId == selected
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (isSel) c.accentContainer else Color.Transparent)
-                            .clickable {
-                                onSelect(valId)
+        title = title,
+        maxWidth = 312.dp,
+        footer = {
+            AgyCompactButton(
+                text = trUi("关闭", "Close"),
+                onClick = onDismiss,
+                style = AgyCompactButtonStyle.Text
+            )
+        }
+    ) {
+        AgyPickerWell {
+            options.forEach { (valId, label) ->
+                val isSel = valId == pendingSelected
+                AgyPickerOptionRow(
+                    selected = isSel,
+                    title = label,
+                    onClick = {
+                        if (pendingSelected != valId) {
+                            pendingSelected = valId
+                            onSelect(valId)
+                            scope.launch {
+                                delay(160L)
                                 onDismiss()
                             }
-                            .padding(horizontal = 16.dp, vertical = 13.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            label,
-                            fontSize = 14.sp,
-                            color = if (isSel) c.onAccentContainer else c.textPrimary,
-                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                        if (isSel) Icon(Icons.Rounded.Check, contentDescription = null, tint = c.onAccentContainer, modifier = Modifier.size(18.dp))
+                        } else {
+                            onDismiss()
+                        }
                     }
-                    if (idx < options.lastIndex && !isSel) Hairline()
-                }
+                )
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(trUi("关闭", "Close"), color = c.textSecondary) } }
-    )
+        }
+    }
 }
 
 @Composable
@@ -816,37 +891,37 @@ private fun TextInputDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val c = agyColors()
     var text by remember(initial) { mutableStateOf(initial) }
-    AlertDialog(
+    AgyCompactDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.appleDialogEntrance(),
-        containerColor = c.surfaceElevated,
-        titleContentColor = c.textPrimary,
-        title = { Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-        text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                label = { Text(label) },
-                placeholder = { if (placeholder.isNotEmpty()) Text(placeholder) },
-                visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
-                keyboardOptions = if (isNumber) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+        title = title,
+        maxWidth = 320.dp,
+        footer = {
+            AgyCompactButton(
+                text = trUi("取消", "Cancel"),
+                onClick = onDismiss,
+                style = AgyCompactButtonStyle.Text
             )
-        },
-        confirmButton = {
-            Button(
+            Spacer(Modifier.width(4.dp))
+            AgyCompactButton(
+                text = trUi("确定", "OK"),
                 onClick = {
                     onConfirm(text)
                     onDismiss()
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-            ) { Text(trUi("确定", "OK")) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-    )
+                style = AgyCompactButtonStyle.Primary
+            )
+        }
+    ) {
+        AgyCompactTextField(
+            value = text,
+            onValueChange = { text = it },
+            label = label,
+            placeholder = placeholder,
+            isPassword = isPassword,
+            isNumber = isNumber
+        )
+    }
 }
 
 @Composable
@@ -856,10 +931,10 @@ private fun GhostActionPill(text: String, onClick: () -> Unit) {
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
             .background(c.accentContainer)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp)
+            .appleSpringPress(pressedScale = 0.92f, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        AnimatedEllipsisText(text = text, fontSize = 12.5.sp, color = c.onAccentContainer, fontWeight = FontWeight.Medium)
+        AnimatedEllipsisText(text = text, fontSize = 12.sp, color = c.onAccentContainer, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -873,6 +948,11 @@ private fun GeneralTab(
     onProxyChange: (String) -> Unit,
     apiKey: String,
     onApiKeyChange: (String) -> Unit,
+    savedApiKeys: List<SavedApiKeyEntry>,
+    onAddApiKey: (name: String, key: String) -> Unit,
+    onDeleteApiKey: (id: String) -> Unit,
+    openApiKeyTrigger: Boolean,
+    onConsumeOpenApiKey: () -> Unit,
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit,
     currentLanguage: AppLanguage,
@@ -898,7 +978,8 @@ private fun GeneralTab(
     onParticleConfigChange: (ParticleBackgroundConfig) -> Unit,
     models: List<ModelOption>,
     sessionModelChoices: List<ConfigChoice>,
-    onFetchModels: () -> Unit
+    onFetchModels: () -> Unit,
+    onScanGeminiModels: (apiKey: String, baseUrl: String, proxyUrl: String, onResult: (Result<List<ScannedGeminiModel>>) -> Unit) -> Unit
 ) {
     val c = agyColors()
     val isEn = isAppEn()
@@ -914,6 +995,22 @@ private fun GeneralTab(
     var editingOrchRole by remember { mutableStateOf<String?>(null) }
     var showCustomModelsModal by remember { mutableStateOf(false) }
     var showAddCustomModel by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openApiKeyTrigger) {
+        if (openApiKeyTrigger) {
+            activePicker = "apiKey"
+            onConsumeOpenApiKey()
+        }
+    }
+
+    val activeApiKeyLabel = remember(apiKey, savedApiKeys, isEn) {
+        val clean = apiKey.trim()
+        when {
+            clean.isEmpty() -> if (isEn) "Not Set" else "未设置"
+            else -> savedApiKeys.firstOrNull { it.key == clean }?.name
+                ?: if (isEn) "Configured" else "已配置"
+        }
+    }
 
     val modeLabels = mapOf(
         "auto" to trUi("默认询问", "Ask by Default"),
@@ -960,11 +1057,56 @@ private fun GeneralTab(
                     onClick = { activePicker = "provider" }
                 )
                 Hairline()
-                SettingValueRow(
-                    title = "Gemini API Key",
-                    valueText = if (apiKey.isBlank()) trUi("未设置", "Not Set") else trUi("已配置", "Configured"),
-                    onClick = { activePicker = "apiKey" }
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { activePicker = "apiKey" }
+                        .padding(horizontal = 12.dp, vertical = 9.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Gemini API Key",
+                        fontSize = 13.5.sp,
+                        color = c.textPrimary
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val isConfigured = apiKey.trim().isNotEmpty()
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (isConfigured) c.accentContainer else c.surfaceSubtle)
+                                .then(
+                                    if (!isConfigured) {
+                                        Modifier.border(0.6.dp, c.border, RoundedCornerShape(999.dp))
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable { activePicker = "apiKey" }
+                                .padding(horizontal = 10.dp, vertical = 3.5.dp)
+                        ) {
+                            Text(
+                                text = activeApiKeyLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (isConfigured) FontWeight.Medium else FontWeight.Normal,
+                                color = if (isConfigured) c.onAccentContainer else c.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 120.dp)
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = c.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
                 Hairline()
                 SettingValueRow(
                     title = trUi("自定义模型", "Custom Models"),
@@ -1204,12 +1346,23 @@ private fun GeneralTab(
             onSelect = { onVoiceTriggerModeChange(VoiceTriggerMode.valueOf(it)) },
             onDismiss = { activePicker = null }
         )
-        "apiKey" -> TextInputDialog(
-            title = "Gemini API Key",
-            initial = apiKey,
-            label = "API Key",
-            isPassword = true,
-            onConfirm = onApiKeyChange,
+        "apiKey" -> ApiKeyManagerDialog(
+            activeKey = apiKey,
+            entries = savedApiKeys,
+            onSelectKey = { onApiKeyChange(it) },
+            onAddKey = { name, key ->
+                val clean = key.trim()
+                if (clean.isNotEmpty()) {
+                    onAddApiKey(name, clean)
+                    onApiKeyChange(clean)
+                }
+            },
+            onDeleteKey = { entry ->
+                if (apiKey.trim() == entry.key) {
+                    onApiKeyChange("")
+                }
+                onDeleteApiKey(entry.id)
+            },
             onDismiss = { activePicker = null }
         )
         "hostname" -> TextInputDialog(
@@ -1238,58 +1391,51 @@ private fun GeneralTab(
                 sessionModelChoices.map { ModelOption(id = it.value, label = it.name) }
             }
         }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showModelModal = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("默认模型", "Default Model"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = manualModel,
-                        onValueChange = { manualModel = it },
-                        label = { Text(trUi("模型 ID（留空则用账号默认）", "Model ID (blank = account default)")) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    GhostActionPill(trUi("拉取账号可用模型", "Fetch Available Models")) { onFetchModels() }
-                    if (displayModels.isNotEmpty()) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 260.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.surface)
-                                .border(0.8.dp, c.border, RoundedCornerShape(10.dp))
-                        ) {
-                            items(displayModels) { m ->
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { manualModel = m.id }
-                                        .padding(horizontal = 12.dp, vertical = 9.dp)
-                                ) {
-                                    Text(m.label, fontSize = 13.5.sp, color = c.textPrimary)
-                                    Text(m.id, fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
-                                }
-                                Hairline()
-                            }
-                        }
-                    }
-                }
+            title = trUi("默认模型", "Default Model"),
+            headerTrailing = {
+                GhostActionPill(trUi("拉取模型", "Fetch")) { onFetchModels() }
             },
-            confirmButton = {
-                Button(
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { showModelModal = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("确定", "OK"),
                     onClick = {
                         onDraftChange(draft.copy(model = manualModel.trim()))
                         showModelModal = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("确定", "OK")) }
-            },
-            dismissButton = { TextButton(onClick = { showModelModal = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyCompactTextField(
+                value = manualModel,
+                onValueChange = { manualModel = it },
+                placeholder = trUi("模型 ID（留空用默认）", "Model ID (blank = default)"),
+                monospace = true
+            )
+            if (displayModels.isNotEmpty()) {
+                AgyPickerWell(
+                    modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())
+                ) {
+                    displayModels.forEach { m ->
+                        AgyPickerOptionRow(
+                            selected = manualModel.trim().equals(m.id, ignoreCase = true),
+                            title = m.label,
+                            subtitle = m.id,
+                            subtitleMonospace = true,
+                            onClick = { manualModel = m.id }
+                        )
+                    }
+                }
+            }
+        }
     }
 
     editingOrchRole?.let { role ->
@@ -1310,116 +1456,21 @@ private fun GeneralTab(
         }
         val selectedFamily = families.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
 
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { editingOrchRole = null },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = {
-                Text(
-                    if (isPlanner) trUi("编排模型 (Planner)", "Planner Model") else trUi("执行模型 (Executor)", "Executor Model"),
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
+            title = if (isPlanner) trUi("编排模型 (Planner)", "Planner Model") else trUi("执行模型 (Executor)", "Executor Model"),
+            headerTrailing = {
+                GhostActionPill(trUi("拉取模型", "Fetch")) { onFetchModels() }
+            },
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { editingOrchRole = null },
+                    style = AgyCompactButtonStyle.Text
                 )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GhostActionPill(trUi("拉取账号可用模型", "Fetch Available Models")) { onFetchModels() }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 250.dp)
-                            .verticalScroll(rememberScrollState())
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(c.surface)
-                            .border(0.8.dp, c.border, RoundedCornerShape(10.dp))
-                    ) {
-                        val isDefaultSel = selectedBase.isBlank()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(if (isDefaultSel) c.accentContainer.copy(alpha = 0.55f) else Color.Transparent)
-                                .clickable { selectedBase = "" }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(trUi("使用默认（留空）", "Use Default (blank)"), fontSize = 13.5.sp, color = c.textPrimary)
-                                Text(
-                                    if (isPlanner) trUi("默认：Gemini Neon High", "Default: Gemini Neon High") else trUi("默认：Gemini Helium Medium", "Default: Gemini Helium Medium"),
-                                    fontSize = 11.sp,
-                                    color = c.textMuted
-                                )
-                            }
-                            if (isDefaultSel) {
-                                Icon(Icons.Rounded.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                        families.forEach { fam ->
-                            Hairline()
-                            val active = selectedBase.equals(fam.baseId, ignoreCase = true)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (active) c.accentContainer.copy(alpha = 0.55f) else Color.Transparent)
-                                    .clickable {
-                                        selectedBase = fam.baseId
-                                        if (selectedEffort !in fam.efforts) {
-                                            selectedEffort = fam.defaultEffort
-                                        }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(fam.displayName, fontSize = 13.5.sp, color = c.textPrimary)
-                                    Text(fam.baseId, fontSize = 11.sp, color = c.textMuted, fontFamily = FontFamily.Monospace)
-                                }
-                                if (active) {
-                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
-
-                    if (selectedFamily != null && selectedFamily.efforts.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(trUi("推理强度", "Reasoning Effort"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                selectedFamily.efforts.forEach { eff ->
-                                    val active = selectedEffort == eff
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(if (active) c.accentContainer else c.surface)
-                                            .border(
-                                                0.8.dp,
-                                                if (active) c.accent else c.border,
-                                                RoundedCornerShape(999.dp)
-                                            )
-                                            .clickable { selectedEffort = eff }
-                                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                                    ) {
-                                        Text(
-                                            text = OrchestratorModelCatalog.effortDisplayName(eff),
-                                            fontSize = 12.sp,
-                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (active) c.onAccentContainer else c.textPrimary
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("确定", "OK"),
                     onClick = {
                         val finalVal = if (selectedBase.isBlank()) {
                             ""
@@ -1436,53 +1487,94 @@ private fun GeneralTab(
                         onDraftChange(nextDraft)
                         editingOrchRole = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("确定", "OK")) }
-            },
-            dismissButton = { TextButton(onClick = { editingOrchRole = null }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyPickerWell(
+                modifier = Modifier.heightIn(max = 228.dp).verticalScroll(rememberScrollState())
+            ) {
+                AgyPickerOptionRow(
+                    selected = selectedBase.isBlank(),
+                    title = trUi("使用默认（留空）", "Use Default (blank)"),
+                    subtitle = if (isPlanner) trUi("默认 · Gemini Neon High", "Default · Gemini Neon High") else trUi("默认 · Gemini Helium Medium", "Default · Gemini Helium Medium"),
+                    onClick = { selectedBase = "" }
+                )
+                families.forEach { fam ->
+                    AgyPickerOptionRow(
+                        selected = selectedBase.equals(fam.baseId, ignoreCase = true),
+                        title = fam.displayName,
+                        subtitle = fam.baseId,
+                        subtitleMonospace = true,
+                        onClick = {
+                            selectedBase = fam.baseId
+                            if (selectedEffort !in fam.efforts) {
+                                selectedEffort = fam.defaultEffort
+                            }
+                        }
+                    )
+                }
+            }
+
+            AgyAnimatedExpand(visible = selectedFamily != null && selectedFamily.efforts.isNotEmpty()) {
+                val efforts = selectedFamily?.efforts.orEmpty()
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        trUi("推理强度", "Reasoning Effort"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textMuted,
+                        modifier = Modifier.padding(start = 3.dp)
+                    )
+                    AgySegmentedPill(
+                        options = efforts.map { it to OrchestratorModelCatalog.effortDisplayName(it) },
+                        selected = selectedEffort,
+                        onSelect = { selectedEffort = it }
+                    )
+                }
+            }
+        }
     }
 
     if (showCustomModelsModal) {
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showCustomModelsModal = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("自定义模型", "Custom Models"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (draft.customModels.isEmpty()) {
-                        Text(trUi("暂无自定义模型，可搭配直连 API Key 添加。", "No custom models yet. Add one to use with a direct API key."), fontSize = 13.sp, color = c.textMuted)
-                    } else {
-                        draft.customModels.forEachIndexed { idx, cm ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(c.surface)
-                                    .border(0.8.dp, c.border, RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${cm.label} (${cm.key})", fontSize = 13.sp, color = c.textPrimary)
-                                    Text(cm.modelName, fontSize = 11.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                IconButton(onClick = {
-                                    onDraftChange(draft.copy(customModels = draft.customModels.filterIndexed { i, _ -> i != idx }))
-                                }, modifier = Modifier.size(26.dp)) {
+            title = trUi("自定义模型", "Custom Models"),
+            headerTrailing = {
+                GhostActionPill(trUi("+ 添加", "+ Add")) { showAddCustomModel = true }
+            },
+            footer = {
+                AgyCompactButton(
+                    text = trUi("完成", "Done"),
+                    onClick = { showCustomModelsModal = false },
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyAnimatedExpand(visible = draft.customModels.isNotEmpty()) {
+                AgyPickerWell {
+                    draft.customModels.forEachIndexed { idx, cm ->
+                        AgyPickerOptionRow(
+                            selected = false,
+                            title = "${cm.label} (${cm.key})",
+                            subtitle = cm.modelName,
+                            subtitleMonospace = true,
+                            onClick = {},
+                            trailing = {
+                                IconButton(
+                                    onClick = {
+                                        onDraftChange(draft.copy(customModels = draft.customModels.filterIndexed { i, _ -> i != idx }))
+                                    },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
                                     Icon(Icons.Rounded.Close, contentDescription = trUi("移除", "Remove"), tint = c.textMuted, modifier = Modifier.size(15.dp))
                                 }
                             }
-                        }
+                        )
                     }
-                    GhostActionPill(trUi("+ 添加自定义模型", "+ Add Custom Model")) { showAddCustomModel = true }
                 }
-            },
-            confirmButton = { TextButton(onClick = { showCustomModelsModal = false }) { Text(trUi("完成", "Done"), color = c.textPrimary) } }
-        )
+            }
+        }
     }
 
     if (showAddCustomModel) {
@@ -1490,33 +1582,93 @@ private fun GeneralTab(
         var label by remember { mutableStateOf("") }
         var modelName by remember { mutableStateOf("gemini-api://generativelanguage.googleapis.com/models/") }
         var maxTok by remember { mutableStateOf("128000") }
-        AlertDialog(
+        var isScanning by remember { mutableStateOf(false) }
+        var scanError by remember { mutableStateOf<String?>(null) }
+        var scannedModels by remember { mutableStateOf<List<ScannedGeminiModel>>(emptyList()) }
+        var showScannedList by remember { mutableStateOf(false) }
+
+        AgyCompactDialog(
             onDismissRequest = { showAddCustomModel = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("添加自定义模型", "Add Custom Model"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text(trUi("唯一键名", "Key")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text(trUi("显示名称", "Display Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = modelName, onValueChange = { modelName = it }, label = { Text(trUi("模型地址", "Model Endpoint")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = maxTok, onValueChange = { maxTok = it }, label = { Text(trUi("Token 上限", "Max Tokens")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
+            title = trUi("添加自定义模型", "Add Custom Model"),
+            headerTrailing = {
+                GhostActionPill(
+                    if (isScanning) trUi("扫描中...", "Scanning...") else trUi("扫描", "Scan")
+                ) {
+                    if (isScanning) return@GhostActionPill
+                    isScanning = true
+                    scanError = null
+                    onScanGeminiModels(apiKey, modelName, proxyUrl) { res ->
+                        isScanning = false
+                        res.onSuccess { list ->
+                            scannedModels = list
+                            showScannedList = list.isNotEmpty()
+                            if (list.isEmpty()) {
+                                scanError = AppI18n.tr("未扫到支持对话的模型", "No chat models returned")
+                            }
+                        }.onFailure { err ->
+                            scanError = err.message ?: AppI18n.tr("扫描失败", "Scan failed")
+                        }
+                    }
                 }
             },
-            confirmButton = {
-                Button(
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { showAddCustomModel = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("添加", "Add"),
                     enabled = key.isNotBlank() && modelName.isNotBlank(),
                     onClick = {
                         val entry = CustomModelEntry(key.trim(), label.trim().ifEmpty { key.trim() }, modelName.trim(), maxTok.toIntOrNull() ?: 128000)
                         onDraftChange(draft.copy(customModels = draft.customModels.filterNot { it.key == entry.key } + entry))
                         showAddCustomModel = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("添加", "Add")) }
-            },
-            dismissButton = { TextButton(onClick = { showAddCustomModel = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyAnimatedExpand(visible = !scanError.isNullOrBlank()) {
+                Text(
+                    text = scanError.orEmpty(),
+                    fontSize = 11.5.sp,
+                    color = c.red,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+            }
+            AgyAnimatedExpand(visible = showScannedList && scannedModels.isNotEmpty()) {
+                AgyPickerWell(
+                    modifier = Modifier.heightIn(max = 176.dp).verticalScroll(rememberScrollState())
+                ) {
+                    scannedModels.forEach { sm ->
+                        val tokTag = when {
+                            sm.inputTokenLimit >= 1_000_000 -> "${sm.inputTokenLimit / 1_000_000}M"
+                            sm.inputTokenLimit >= 1_000 -> "${sm.inputTokenLimit / 1_000}K"
+                            else -> "${sm.inputTokenLimit}"
+                        }
+                        AgyPickerOptionRow(
+                            selected = key.trim() == sm.id,
+                            title = sm.displayName,
+                            subtitle = "${sm.id} · $tokTag",
+                            subtitleMonospace = true,
+                            onClick = {
+                                key = sm.id
+                                label = sm.displayName
+                                modelName = sm.endpointUrl
+                                maxTok = sm.inputTokenLimit.toString()
+                                showScannedList = false
+                            }
+                        )
+                    }
+                }
+            }
+            AgyCompactTextField(value = key, onValueChange = { key = it }, label = trUi("唯一键名", "Key"), placeholder = "my-gemini", monospace = true)
+            AgyCompactTextField(value = label, onValueChange = { label = it }, label = trUi("显示名称", "Display Name"), placeholder = "My Gemini")
+            AgyCompactTextField(value = modelName, onValueChange = { modelName = it }, label = trUi("模型地址", "Endpoint"), monospace = true)
+            AgyCompactTextField(value = maxTok, onValueChange = { maxTok = it }, label = trUi("Token 上限", "Max Tokens"), isNumber = true, monospace = true)
+        }
     }
 
     editingPaletteDark?.let { isDarkMode ->
@@ -2763,41 +2915,18 @@ private fun PermissionsTab(
         )
         var action by remember { mutableStateOf("command") }
         var target by remember { mutableStateOf("") }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showAddRule = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("添加权限规则", "Add Permission Rule"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    @OptIn(ExperimentalLayoutApi::class)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        actions.forEach { (id, label) ->
-                            val sel = action == id
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) c.accent else c.surfaceSubtle)
-                                    .clickable { action = id }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(label, fontSize = 12.sp, color = if (sel) c.onAccent else c.textSecondary)
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = target,
-                        onValueChange = { target = it },
-                        label = { Text(trUi("匹配目标（支持 * 通配符）", "Target pattern (supports *)")) },
-                        placeholder = { Text(trUi("例如 git status 或 /sdcard/*", "e.g. git status or /sdcard/*")) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
+            title = trUi("添加权限规则", "Add Permission Rule"),
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { showAddRule = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("添加", "Add"),
                     enabled = target.isNotBlank(),
                     onClick = {
                         val rule = "$action(${target.trim()})"
@@ -2808,11 +2937,43 @@ private fun PermissionsTab(
                         }
                         showAddRule = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("添加", "Add")) }
-            },
-            dismissButton = { TextButton(onClick = { showAddRule = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                actions.forEach { (id, label) ->
+                    val sel = action == id
+                    val chipBg by animateColorAsState(
+                        targetValue = if (sel) c.accent else if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
+                        animationSpec = tween(140),
+                        label = "permRuleChipBg"
+                    )
+                    val chipTxt by animateColorAsState(
+                        targetValue = if (sel) c.onAccent else c.textSecondary,
+                        animationSpec = tween(140),
+                        label = "permRuleChipTxt"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(chipBg)
+                            .appleSpringPress(pressedScale = 0.92f) { action = id }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(label, fontSize = 11.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = chipTxt)
+                    }
+                }
+            }
+            AgyCompactTextField(
+                value = target,
+                onValueChange = { target = it },
+                label = trUi("匹配目标（支持 *）", "Target pattern (*)"),
+                placeholder = "git status / /sdcard/*",
+                monospace = true
+            )
+        }
     }
 
     if (showAddWorkspace) {
@@ -2839,163 +3000,21 @@ private fun PermissionsTab(
             rootGranted == true || writeSecureGranted -> c.green
             else -> c.amber
         }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showAccControlDialog = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("无障碍权限检测", "Accessibility Service"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(c.surface)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(trUi("服务状态", "Service Status"), fontSize = 13.sp, color = c.textMuted)
-                            Text(
-                                text = if (accEnabledNow) trUi("已开启", "On") else trUi("未开启", "Off"),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (accEnabledNow) c.green else c.amber
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(trUi("当前守护方式", "Guard Mode"), fontSize = 13.sp, color = c.textMuted)
-                            Text(
-                                text = guardText,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = guardColor
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(trUi("安全设置权限", "Secure Settings"), fontSize = 13.sp, color = c.textMuted)
-                            Text(
-                                text = if (writeSecureGranted) trUi("WRITE_SECURE_SETTINGS 已授权", "WRITE_SECURE_SETTINGS Granted") else trUi("未授权", "Not Granted"),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (writeSecureGranted) c.green else c.amber
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(c.surface)
-                            .clickable {
-                                val next = !autoKeepAcc
-                                autoKeepAcc = next
-                                prefs.autoKeepAccessibility = next
-                                if (next) {
-                                    scope.launch {
-                                        DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
-                                        localRefreshTick++
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                            Text(trUi("掉线自动恢复", "Auto-Restore"), fontSize = 13.5.sp, color = c.textPrimary)
-                            Text(trUi("划掉后台重启后自动拉起无障碍", "Re-enable accessibility automatically after restart"), fontSize = 11.5.sp, color = c.textMuted)
-                        }
-                        Switch(
-                            checked = autoKeepAcc,
-                            onCheckedChange = { enabled ->
-                                autoKeepAcc = enabled
-                                prefs.autoKeepAccessibility = enabled
-                                if (enabled) {
-                                    scope.launch {
-                                        DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
-                                        localRefreshTick++
-                                    }
-                                }
-                            },
-                            colors = agySwitchColors()
-                        )
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(trUi("免 ROOT 无线调试 ADB 授权命令", "Rootless ADB Grant Command"), fontSize = 12.sp, color = c.textMuted)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.codeBg)
-                                .padding(10.dp)
-                        ) {
-                            Text(
-                                text = DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                lineHeight = 15.5.sp,
-                                color = c.textPrimary
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GhostActionPill(trUi("复制命令", "Copy Command")) {
-                                copyTextToClipboard(context, DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD)
-                                Toast.makeText(context, AppI18n.tr("已复制 ADB 授权命令", "Copied ADB grant command"), Toast.LENGTH_SHORT).show()
-                            }
-                            GhostActionPill(trUi("无线调试设置", "Wireless Debugging")) {
-                                DevicePermissionHelper.openDeveloperOptions(context)
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(c.surface)
-                            .clickable {
-                                DevicePermissionHelper.openPermissionSettings(
-                                    context = context,
-                                    id = DevicePermissionHelper.ID_ACCESSIBILITY,
-                                    currentlyGranted = accEnabledNow
-                                )
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(trUi("打开系统无障碍设置页", "Open System Accessibility Settings"), fontSize = 13.5.sp, color = c.textPrimary)
-                        Icon(
-                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = c.textMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            },
-            confirmButton = {
+            title = trUi("无障碍权限检测", "Accessibility Service"),
+            maxWidth = 344.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("关闭", "Close"),
+                    onClick = { showAccControlDialog = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(6.dp))
                 if (accEnabledNow) {
-                    Button(
+                    AgyCompactButton(
+                        text = trUi("关闭无障碍", "Disable"),
+                        style = AgyCompactButtonStyle.DangerTonal,
                         onClick = {
                             autoKeepAcc = false
                             prefs.autoKeepAccessibility = false
@@ -3013,14 +3032,12 @@ private fun PermissionsTab(
                                     Toast.makeText(context, AppI18n.tr("请在系统无障碍页手动关闭", "Please disable it in System Accessibility Settings"), Toast.LENGTH_SHORT).show()
                                 }
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = c.red.copy(alpha = 0.14f),
-                            contentColor = c.red
-                        )
-                    ) { Text(trUi("关闭无障碍", "Disable")) }
+                        }
+                    )
                 } else {
-                    Button(
+                    AgyCompactButton(
+                        text = trUi("开启无障碍", "Enable"),
+                        style = AgyCompactButtonStyle.Primary,
                         onClick = {
                             autoKeepAcc = true
                             prefs.autoKeepAccessibility = true
@@ -3037,15 +3054,114 @@ private fun PermissionsTab(
                                     )
                                 }
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                    ) { Text(trUi("开启无障碍", "Enable")) }
+                        }
+                    )
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAccControlDialog = false }) { Text(trUi("关闭", "Close"), color = c.textSecondary) }
             }
-        )
+        ) {
+            Column(
+                modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AgyPickerWell {
+                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(trUi("服务状态", "Service Status"), fontSize = 12.5.sp, color = c.textMuted)
+                            Text(if (accEnabledNow) trUi("已开启", "On") else trUi("未开启", "Off"), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = if (accEnabledNow) c.green else c.amber)
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(trUi("当前守护方式", "Guard Mode"), fontSize = 12.5.sp, color = c.textMuted)
+                            Text(guardText, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = guardColor)
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(trUi("安全设置权限", "Secure Settings"), fontSize = 12.5.sp, color = c.textMuted)
+                            Text(if (writeSecureGranted) trUi("已授权", "Granted") else trUi("未授权", "Not Granted"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (writeSecureGranted) c.green else c.amber)
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (c.isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.042f))
+                        .appleSpringPress(pressedScale = 0.98f) {
+                            val next = !autoKeepAcc
+                            autoKeepAcc = next
+                            prefs.autoKeepAccessibility = next
+                            if (next) {
+                                scope.launch {
+                                    DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                    localRefreshTick++
+                                }
+                            }
+                        }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(trUi("掉线自动恢复", "Auto-Restore"), fontSize = 13.sp, color = c.textPrimary)
+                        Text(trUi("重启后自动拉起无障碍", "Re-enable after restart"), fontSize = 11.sp, color = c.textMuted)
+                    }
+                    CompactSwitch(
+                        checked = autoKeepAcc,
+                        onCheckedChange = { enabled ->
+                            autoKeepAcc = enabled
+                            prefs.autoKeepAccessibility = enabled
+                            if (enabled) {
+                                scope.launch {
+                                    DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                    localRefreshTick++
+                                }
+                            }
+                        }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.codeBg)
+                        .padding(9.dp)
+                ) {
+                    Text(
+                        text = DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.5.sp,
+                        color = c.textPrimary
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GhostActionPill(trUi("复制命令", "Copy")) {
+                        copyTextToClipboard(context, DevicePermissionHelper.ADB_GRANT_SECURE_SETTINGS_CMD)
+                        Toast.makeText(context, AppI18n.tr("已复制 ADB 授权命令", "Copied ADB grant command"), Toast.LENGTH_SHORT).show()
+                    }
+                    GhostActionPill(trUi("无线调试", "Wireless Debug")) {
+                        DevicePermissionHelper.openDeveloperOptions(context)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (c.isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.042f))
+                        .appleSpringPress(pressedScale = 0.98f) {
+                            DevicePermissionHelper.openPermissionSettings(
+                                context = context,
+                                id = DevicePermissionHelper.ID_ACCESSIBILITY,
+                                currentlyGranted = accEnabledNow
+                            )
+                        }
+                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(trUi("打开系统无障碍设置页", "Open System Accessibility Settings"), fontSize = 13.sp, color = c.textPrimary)
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
     }
 }
 
@@ -3538,39 +3654,40 @@ private fun PluginsTab(
     }
 
     confirmCompatPlugin?.let { entry ->
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { confirmCompatPlugin = null },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("安装「${entry.displayName}」？", "Install \"${entry.displayName}\"?"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    text = entry.noteLabel(isEn).ifBlank {
-                        trUi(
-                            "该插件依赖桌面端二进制或独立 OAuth 授权，在手机 CLI 中可能无法完整运行，是否仍尝试安装？",
-                            "This plugin relies on desktop binaries or standalone OAuth and may not work fully on mobile CLI. Install anyway?"
-                        )
-                    },
-                    fontSize = 13.sp,
-                    color = c.textSecondary
+            title = trUi("安装「${entry.displayName}」？", "Install \"${entry.displayName}\"?"),
+            maxWidth = 312.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { confirmCompatPlugin = null },
+                    style = AgyCompactButtonStyle.Text
                 )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = entry.installTarget
-                    confirmCompatPlugin = null
-                    onInstall(target)
-                }) {
-                    Text(trUi("仍要安装", "Install Anyway"), color = c.accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmCompatPlugin = null }) {
-                    Text(trUi("取消", "Cancel"), color = c.textSecondary)
-                }
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("仍要安装", "Install"),
+                    onClick = {
+                        val target = entry.installTarget
+                        confirmCompatPlugin = null
+                        onInstall(target)
+                    },
+                    style = AgyCompactButtonStyle.Primary
+                )
             }
-        )
+        ) {
+            Text(
+                text = entry.noteLabel(isEn).ifBlank {
+                    trUi(
+                        "依赖桌面端或独立 OAuth，手机端可能不完整。",
+                        "Depends on desktop binaries or standalone OAuth."
+                    )
+                },
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = c.textSecondary
+            )
+        }
     }
 
     if (showInstall) {
@@ -3605,15 +3722,21 @@ private fun PluginsTab(
     }
 
     validateResult?.let { res ->
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { validateResult = null },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("校验结果", "Validation Result"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text(res, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary) },
-            confirmButton = { TextButton(onClick = { validateResult = null }) { Text(trUi("关闭", "Close"), color = c.textPrimary) } }
-        )
+            title = trUi("校验结果", "Validation Result"),
+            footer = {
+                AgyCompactButton(
+                    text = trUi("关闭", "Close"),
+                    onClick = { validateResult = null },
+                    style = AgyCompactButtonStyle.Tonal
+                )
+            }
+        ) {
+            Box(modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
+                Text(res, fontSize = 11.5.sp, lineHeight = 16.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
+            }
+        }
     }
 }
 
@@ -3681,57 +3804,50 @@ private fun McpTab(
         var envs by remember { mutableStateOf("") }
         var headers by remember { mutableStateOf("") }
 
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showAdd = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("添加 MCP 服务器", "Add MCP Server"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("http" to trUi("HTTP 远程", "HTTP Remote"), "stdio" to trUi("Stdio 本地", "Stdio Local")).forEach { (id, label) ->
-                            val sel = type == id
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) c.accent else c.surfaceSubtle)
-                                    .clickable { type = id }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(label, fontSize = 12.sp, color = if (sel) c.onAccent else c.textSecondary)
-                            }
-                        }
-                    }
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(trUi("服务名称", "Server Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(
-                        value = target,
-                        onValueChange = { target = it },
-                        label = { Text(if (type == "http") trUi("服务 URL", "Server URL") else trUi("可执行命令", "Executable Command")) },
-                        placeholder = { Text(if (type == "http") "https://example.com/mcp" else "python3") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (type == "stdio") {
-                        OutlinedTextField(value = args, onValueChange = { args = it }, label = { Text(trUi("启动参数（空格分隔）", "Arguments (space-separated)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = envs, onValueChange = { envs = it }, label = { Text(trUi("环境变量（每行 KEY=VALUE）", "Env Vars (one KEY=VALUE per line)")) }, modifier = Modifier.fillMaxWidth())
-                    } else {
-                        OutlinedTextField(value = headers, onValueChange = { headers = it }, label = { Text(trUi("请求头（每行 Key: Value）", "Headers (one Key: Value per line)")) }, modifier = Modifier.fillMaxWidth())
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
+            title = trUi("添加 MCP 服务器", "Add MCP Server"),
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { showAdd = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("添加", "Add"),
                     enabled = name.isNotBlank() && target.isNotBlank(),
                     onClick = {
                         onAdd(name, type, target, args, envs, headers)
                         showAdd = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("添加", "Add")) }
-            },
-            dismissButton = { TextButton(onClick = { showAdd = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgySegmentedPill(
+                options = listOf("http" to trUi("HTTP 远程", "HTTP Remote"), "stdio" to trUi("Stdio 本地", "Stdio Local")),
+                selected = type,
+                onSelect = { type = it }
+            )
+            AgyCompactTextField(value = name, onValueChange = { name = it }, label = trUi("服务名称", "Server Name"))
+            AgyCompactTextField(
+                value = target,
+                onValueChange = { target = it },
+                label = if (type == "http") trUi("服务 URL", "Server URL") else trUi("可执行命令", "Command"),
+                placeholder = if (type == "http") "https://example.com/mcp" else "python3",
+                monospace = true
+            )
+            AgyAnimatedExpand(visible = type == "stdio") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AgyCompactTextField(value = args, onValueChange = { args = it }, label = trUi("参数（空格分隔）", "Args"), monospace = true)
+                    AgyCompactMultilineField(value = envs, onValueChange = { envs = it }, label = trUi("环境变量（KEY=VALUE）", "Env Vars"), monospace = true, minHeight = 64.dp, maxHeight = 120.dp)
+                }
+            }
+            AgyAnimatedExpand(visible = type == "http") {
+                AgyCompactMultilineField(value = headers, onValueChange = { headers = it }, label = trUi("请求头（Key: Value）", "Headers"), monospace = true, minHeight = 64.dp, maxHeight = 120.dp)
+            }
+        }
     }
 }
 
@@ -3850,93 +3966,93 @@ private fun SkillsAndRulesTab(
 
     if (showRulesEditor) {
         var text by remember(globalRules) { mutableStateOf(globalRules) }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showRulesEditor = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("全局规则 (AGENTS.md)", "Global Rules (AGENTS.md)"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = { Text(trUi("支持 Markdown 格式全局指令", "Markdown global instructions")) },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 360.dp)
-                )
-            },
-            confirmButton = {
-                Button(
+            title = "AGENTS.md",
+            maxWidth = 360.dp,
+            footer = {
+                AgyCompactButton(text = trUi("取消", "Cancel"), onClick = { showRulesEditor = false }, style = AgyCompactButtonStyle.Text)
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("保存", "Save"),
                     onClick = {
                         onSaveGlobalRules(text)
                         showRulesEditor = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("保存", "Save")) }
-            },
-            dismissButton = { TextButton(onClick = { showRulesEditor = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyCompactMultilineField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = trUi("Markdown 全局指令", "Markdown global instructions"),
+                minHeight = 200.dp,
+                maxHeight = 320.dp
+            )
+        }
     }
 
     if (showHooksEditor) {
         var text by remember(hooksJson) { mutableStateOf(hooksJson) }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showHooksEditor = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("生命周期钩子 (hooks.json)", "Lifecycle Hooks (hooks.json)"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 320.dp)
-                    )
-                    TextButton(onClick = {
-                        text = "{\n  \"PreToolUse\": [],\n  \"PostToolUse\": [],\n  \"Stop\": []\n}"
-                    }) { Text(trUi("填入空白结构模板", "Insert Empty Template"), color = c.textSecondary) }
+            title = "hooks.json",
+            maxWidth = 360.dp,
+            headerTrailing = {
+                GhostActionPill(trUi("空白模板", "Template")) {
+                    text = "{\n  \"PreToolUse\": [],\n  \"PostToolUse\": [],\n  \"Stop\": []\n}"
                 }
             },
-            confirmButton = {
-                Button(
+            footer = {
+                AgyCompactButton(text = trUi("取消", "Cancel"), onClick = { showHooksEditor = false }, style = AgyCompactButtonStyle.Text)
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("保存", "Save"),
                     onClick = {
                         onSaveHooksJson(text)
                         showHooksEditor = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("保存", "Save")) }
-            },
-            dismissButton = { TextButton(onClick = { showHooksEditor = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyCompactMultilineField(
+                value = text,
+                onValueChange = { text = it },
+                monospace = true,
+                minHeight = 180.dp,
+                maxHeight = 300.dp
+            )
+        }
     }
 
     editingSkill?.let { sk ->
         var content by remember(sk) { mutableStateOf(sk.content) }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { editingSkill = null },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("编辑技能: ${sk.name}", "Edit Skill: ${sk.name}"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                OutlinedTextField(
-                    value = content,
-                    onValueChange = { content = it },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 360.dp)
-                )
-            },
-            confirmButton = {
-                Button(
+            title = sk.name,
+            maxWidth = 360.dp,
+            footer = {
+                AgyCompactButton(text = trUi("取消", "Cancel"), onClick = { editingSkill = null }, style = AgyCompactButtonStyle.Text)
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("保存", "Save"),
                     onClick = {
                         onSaveSkill(sk.name, content, sk.enabled)
                         editingSkill = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("保存", "Save")) }
-            },
-            dismissButton = { TextButton(onClick = { editingSkill = null }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyCompactMultilineField(
+                value = content,
+                onValueChange = { content = it },
+                minHeight = 200.dp,
+                maxHeight = 320.dp
+            )
+        }
     }
 
     if (creatingSkill) {
@@ -3950,30 +4066,185 @@ private fun SkillsAndRulesTab(
                 }
             )
         }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { creatingSkill = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("新建技能", "New Skill"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(trUi("技能英文目录名", "Skill folder name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text(trUi("SKILL.md 内容", "SKILL.md content")) }, modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 280.dp))
-                }
-            },
-            confirmButton = {
-                Button(
+            title = trUi("新建技能", "New Skill"),
+            maxWidth = 360.dp,
+            footer = {
+                AgyCompactButton(text = trUi("取消", "Cancel"), onClick = { creatingSkill = false }, style = AgyCompactButtonStyle.Text)
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("创建", "Create"),
                     enabled = name.isNotBlank(),
                     onClick = {
                         onSaveSkill(name, content, true)
                         creatingSkill = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("创建", "Create")) }
-            },
-            dismissButton = { TextButton(onClick = { creatingSkill = false }) { Text(trUi("取消", "Cancel"), color = c.textSecondary) } }
-        )
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyCompactTextField(value = name, onValueChange = { name = it }, label = trUi("目录名", "Folder name"), placeholder = "my-skill", monospace = true)
+            AgyCompactMultilineField(value = content, onValueChange = { content = it }, label = "SKILL.md", minHeight = 160.dp, maxHeight = 260.dp)
+        }
+    }
+}
+
+private fun maskApiKeyPreview(raw: String): String {
+    val clean = raw.trim()
+    return when {
+        clean.length <= 8 -> "••••••••"
+        else -> "${clean.take(4)}…${clean.takeLast(4)}"
+    }
+}
+
+@Composable
+private fun ApiKeyManagerDialog(
+    activeKey: String,
+    entries: List<SavedApiKeyEntry>,
+    onSelectKey: (String) -> Unit,
+    onAddKey: (name: String, key: String) -> Unit,
+    onDeleteKey: (SavedApiKeyEntry) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    var showAddForm by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newKey by remember { mutableStateOf("") }
+    val addIconRot by animateFloatAsState(
+        targetValue = if (showAddForm) 45f else 0f,
+        animationSpec = AgyMotion.AppleChevronSpring,
+        label = "apiKeyAddIconRot"
+    )
+
+    AgyCompactDialog(
+        onDismissRequest = onDismiss,
+        title = "Gemini API Key",
+        headerTrailing = {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f))
+                    .appleSpringPress(pressedScale = 0.92f) { showAddForm = !showAddForm }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.Add,
+                    contentDescription = null,
+                    tint = c.accent,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = addIconRot }
+                )
+                Text(
+                    text = if (showAddForm) trUi("收起", "Hide") else trUi("添加", "Add"),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.textPrimary
+                )
+            }
+        },
+        footer = {
+            AnimatedVisibility(
+                visible = activeKey.trim().isNotEmpty(),
+                enter = fadeIn(tween(120)),
+                exit = fadeOut(tween(90))
+            ) {
+                AgyCompactButton(
+                    text = trUi("停用", "Clear"),
+                    onClick = { onSelectKey("") },
+                    style = AgyCompactButtonStyle.Text
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            AgyCompactButton(
+                text = trUi("完成", "Done"),
+                onClick = onDismiss,
+                style = AgyCompactButtonStyle.Primary
+            )
+        }
+    ) {
+        AgyAnimatedExpand(visible = entries.isNotEmpty()) {
+            AgyPickerWell(
+                modifier = Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())
+            ) {
+                entries.forEach { entry ->
+                    val isSelected = activeKey.trim() == entry.key
+                    AgyPickerOptionRow(
+                        selected = isSelected,
+                        title = entry.name,
+                        subtitle = maskApiKeyPreview(entry.key),
+                        subtitleMonospace = true,
+                        onClick = { onSelectKey(entry.key) },
+                        trailing = {
+                            IconButton(
+                                onClick = { onDeleteKey(entry) },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    contentDescription = trUi("删除", "Delete"),
+                                    tint = c.textMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        AgyAnimatedExpand(visible = showAddForm) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (c.isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.042f))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AgyCompactTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    placeholder = trUi("名称（可选）", "Label (optional)")
+                )
+                AgyCompactTextField(
+                    value = newKey,
+                    onValueChange = { newKey = it },
+                    placeholder = "AIza...",
+                    isPassword = true,
+                    monospace = true
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    AgyCompactButton(
+                        text = trUi("取消", "Cancel"),
+                        onClick = {
+                            newName = ""
+                            newKey = ""
+                            showAddForm = false
+                        },
+                        style = AgyCompactButtonStyle.Text
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    AgyCompactButton(
+                        text = trUi("保存 Key", "Save"),
+                        enabled = newKey.trim().isNotEmpty(),
+                        onClick = {
+                            onAddKey(newName, newKey)
+                            newName = ""
+                            newKey = ""
+                            showAddForm = false
+                        },
+                        style = AgyCompactButtonStyle.Primary
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -3986,14 +4257,25 @@ private fun AccountAndLogsTab(
     cliUpdate: CliUpdateState,
     accountProfile: AccountProfile,
     quotaSummary: QuotaSummary,
+    savedAccounts: List<SavedGoogleAccount>,
+    activeAccountId: String,
+    isAddingAccount: Boolean,
+    openGcpTrigger: Boolean,
+    onConsumeOpenGcp: () -> Unit,
     gcpProject: String,
     gcpLocation: String,
     logs: List<String>,
     onRefreshAccountQuota: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
+    onOpenIssues: () -> Unit,
+    onMeasureStorage: suspend () -> StorageBreakdown,
+    onClearStorage: (Set<CleanupCategory>, (CleanupResult) -> Unit) -> Unit,
     onOpenCliUpdate: () -> Unit,
-    onSyncRootToNormal: () -> Unit,
-    onSyncNormalToRoot: () -> Unit,
     onLoginOAuth: (String) -> Unit,
+    onAddGoogleAccount: () -> Unit,
+    onCancelAddAccount: () -> Unit,
+    onSwitchAccount: (id: String) -> Unit,
+    onDeleteAccount: (id: String) -> Unit,
     onLogout: () -> Unit,
     onSaveGcpConfig: (String, String) -> Unit,
     onLoadChangelog: ((String) -> Unit) -> Unit,
@@ -4005,7 +4287,24 @@ private fun AccountAndLogsTab(
     val isEn = isAppEn()
     val context = LocalContext.current
     var showGcpDialog by remember { mutableStateOf(false) }
+    var showMoreAuth by remember { mutableStateOf(false) }
     var changelogText by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteAccount by remember { mutableStateOf<SavedGoogleAccount?>(null) }
+    var showStorageDialog by remember { mutableStateOf(false) }
+    var storageSummary by remember { mutableStateOf<StorageBreakdown?>(null) }
+    val isSignedIn = accountProfile.email.isNotBlank() || accountProfile.displayName.isNotBlank()
+
+    LaunchedEffect(mode) {
+        storageSummary = onMeasureStorage()
+    }
+
+    LaunchedEffect(openGcpTrigger) {
+        if (openGcpTrigger) {
+            showMoreAuth = true
+            showGcpDialog = true
+            onConsumeOpenGcp()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -4029,6 +4328,7 @@ private fun AccountAndLogsTab(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(if (!isSignedIn) Modifier.clickable { onLoginOAuth("oauth-personal") } else Modifier)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -4040,7 +4340,15 @@ private fun AccountAndLogsTab(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = accountProfile.displayName.ifBlank { accountProfile.email.ifBlank { trUi("未检测到已登录账号", "No signed-in account detected") } },
+                                text = accountProfile.displayName.ifBlank {
+                                    accountProfile.email.ifBlank {
+                                        if (isAddingAccount) {
+                                            trUi("等待新账号授权...", "Waiting for new account sign-in...")
+                                        } else {
+                                            trUi("未检测到已登录账号", "No signed-in account detected")
+                                        }
+                                    }
+                                },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.textPrimary,
@@ -4074,7 +4382,7 @@ private fun AccountAndLogsTab(
                         }
                     }
                 }
-                if (quotaSummary.groups.isNotEmpty()) {
+                if (isSignedIn && quotaSummary.groups.isNotEmpty()) {
                     Hairline()
                     Column(
                         modifier = Modifier
@@ -4116,23 +4424,152 @@ private fun AccountAndLogsTab(
         }
 
         Column {
-            GroupHeader(trUi("账号与认证 (${mode.label(false)}模式)", "Account & Auth (${mode.label(true)} Mode)"))
+            GroupHeader(trUi("账号与认证", "Account & Auth"))
             GroupedCard {
-                SettingValueRow(title = trUi("个人 Google 账号登录", "Personal Google Sign-In"), onClick = { onLoginOAuth("oauth-personal") })
-                Hairline()
-                SettingValueRow(title = trUi("企业版账号登录", "Business Account Sign-In"), onClick = { onLoginOAuth("oauth-business") })
-                Hairline()
-                SettingValueRow(
-                    title = trUi("Vertex AI (GCP) 配置与登录", "Vertex AI (GCP) Setup & Sign-In"),
-                    valueText = gcpProject.ifBlank { trUi("未配置", "Not Set") },
-                    onClick = { showGcpDialog = true }
-                )
-                Hairline()
-                SettingValueRow(title = trUi("同步账号：Root → 普通", "Sync Account: Root → Standard"), onClick = onSyncRootToNormal)
-                Hairline()
-                SettingValueRow(title = trUi("同步账号：普通 → Root", "Sync Account: Standard → Root"), onClick = onSyncNormalToRoot)
-                Hairline()
-                SettingValueRow(title = trUi("退出当前账号登录", "Sign Out"), danger = true, onClick = onLogout)
+                savedAccounts.forEach { acc ->
+                    val isActive = (activeAccountId.isNotBlank() && acc.id == activeAccountId) ||
+                        (isSignedIn && accountProfile.email.equals(acc.email, ignoreCase = true))
+                    val displayProfile = if (isActive && isSignedIn) {
+                        accountProfile
+                    } else {
+                        AccountProfile(
+                            displayName = acc.displayName,
+                            email = acc.email,
+                            tierName = acc.tierName,
+                            avatarUrl = acc.avatarUrl
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isActive) { onSwitchAccount(acc.id) }
+                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        com.antigravity.mobile.ui.components.AccountAvatar(profile = displayProfile, size = 32.dp)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = acc.displayName.ifBlank { acc.email },
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = c.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (acc.tierName.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.accentContainer)
+                                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    ) {
+                                        Text(
+                                            text = acc.tierName,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = c.onAccentContainer
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = acc.email,
+                                fontSize = 11.5.sp,
+                                color = c.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (isActive) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = c.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { pendingDeleteAccount = acc },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = trUi("删除账号", "Delete account"),
+                                tint = c.textMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Hairline()
+                }
+                AgyAnimatedExpand(visible = isAddingAccount) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        AnimatedEllipsisText(
+                            text = trUi("等待浏览器完成授权", "Waiting for browser auth"),
+                            fontSize = 12.5.sp,
+                            color = c.textSecondary,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        AgyCompactButton(
+                            text = if (savedAccounts.isNotEmpty()) trUi("取消并切回", "Cancel & Restore") else trUi("取消", "Cancel"),
+                            style = AgyCompactButtonStyle.Tonal,
+                            onClick = onCancelAddAccount
+                        )
+                    }
+                }
+                AgyAnimatedExpand(visible = !isAddingAccount) {
+                    SettingValueRow(
+                        title = if (!isSignedIn && savedAccounts.isEmpty()) {
+                            trUi("Google 账号登录", "Sign in with Google")
+                        } else {
+                            trUi("添加 Google 账号", "Add Google Account")
+                        },
+                        onClick = {
+                            if (!isSignedIn && savedAccounts.isEmpty()) {
+                                onLoginOAuth("oauth-personal")
+                            } else {
+                                onAddGoogleAccount()
+                            }
+                        }
+                    )
+                }
+                if (!isSignedIn) {
+                    Hairline()
+                    SettingValueRow(
+                        title = trUi("其他登录方式", "Other sign-in options"),
+                        valueText = if (showMoreAuth) trUi("收起", "Hide") else trUi("Vertex AI / 企业版", "Vertex AI / Enterprise"),
+                        chevronRotationDeg = if (showMoreAuth) 90f else 0f,
+                        onClick = { showMoreAuth = !showMoreAuth }
+                    )
+                    AgyAnimatedExpand(visible = showMoreAuth) {
+                        Column {
+                            Hairline()
+                            SettingValueRow(
+                                title = trUi("Vertex AI / 企业版 (GCP) 配置与登录", "Vertex AI / Enterprise (GCP)"),
+                                valueText = gcpProject.ifBlank { trUi("未配置", "Not Set") },
+                                onClick = { showGcpDialog = true }
+                            )
+                        }
+                    }
+                } else {
+                    Hairline()
+                    SettingValueRow(
+                        title = trUi("退出登录", "Sign Out"),
+                        danger = true,
+                        onClick = onLogout
+                    )
+                }
             }
         }
 
@@ -4147,6 +4584,12 @@ private fun AccountAndLogsTab(
                         else -> trUi("已最新", "Up to Date")
                     },
                     onClick = onOpenCliUpdate
+                )
+                Hairline()
+                SettingValueRow(
+                    title = trUi("存储与重置", "Storage & Reset"),
+                    valueText = storageSummary?.let { StorageCleanupHelper.formatBytes(it.totalBytes) } ?: "",
+                    onClick = { showStorageDialog = true }
                 )
                 Hairline()
                 SettingValueRow(title = trUi("重启 ACP 引擎", "Restart ACP Engine"), onClick = onRestartEngine)
@@ -4168,7 +4611,10 @@ private fun AccountAndLogsTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 GroupHeader(trUi("运行日志 (${logs.size})", "Runtime Logs (${logs.size})"))
-                GhostActionPill(trUi("复制日志", "Copy Logs")) { copyTextToClipboard(context, logs.joinToString("\n")) }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    GhostActionPill(trUi("复制诊断", "Copy Diagnostics")) { onCopyDiagnostics() }
+                    GhostActionPill(trUi("反馈 Issue", "Report Issue")) { onOpenIssues() }
+                }
             }
             Box(
                 modifier = Modifier
@@ -4194,54 +4640,183 @@ private fun AccountAndLogsTab(
         Spacer(Modifier.height(12.dp))
     }
 
+    pendingDeleteAccount?.let { acc ->
+        AgyCompactDialog(
+            onDismissRequest = { pendingDeleteAccount = null },
+            title = trUi("移除账号", "Remove Account"),
+            maxWidth = 300.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { pendingDeleteAccount = null },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(6.dp))
+                AgyCompactButton(
+                    text = trUi("移除", "Remove"),
+                    onClick = {
+                        pendingDeleteAccount = null
+                        onDeleteAccount(acc.id)
+                    },
+                    style = AgyCompactButtonStyle.Danger
+                )
+            }
+        ) {
+            Text(
+                text = trUi("移除 ${acc.email} 的本地凭据？", "Remove saved credentials for ${acc.email}?"),
+                fontSize = 12.5.sp,
+                color = c.textSecondary
+            )
+        }
+    }
+
     if (showGcpDialog) {
         var editProject by remember(gcpProject) { mutableStateOf(gcpProject) }
         var editLocation by remember(gcpLocation) { mutableStateOf(gcpLocation) }
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { showGcpDialog = false },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("Vertex AI (GCP) 配置", "Vertex AI (GCP) Config"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = editProject, onValueChange = { editProject = it }, label = { Text("GOOGLE_CLOUD_PROJECT") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = editLocation, onValueChange = { editLocation = it }, label = { Text("GOOGLE_CLOUD_LOCATION") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                }
-            },
-            confirmButton = {
-                Button(
+            title = "Vertex AI (GCP)",
+            footer = {
+                AgyCompactButton(
+                    text = trUi("仅保存", "Save Only"),
+                    onClick = {
+                        onSaveGcpConfig(editProject, editLocation)
+                        showGcpDialog = false
+                    },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(6.dp))
+                AgyCompactButton(
+                    text = trUi("保存并认证", "Save & Auth"),
                     onClick = {
                         onSaveGcpConfig(editProject, editLocation)
                         showGcpDialog = false
                         onLoginOAuth("agent-platform")
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
-                ) { Text(trUi("保存并认证", "Save & Auth")) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    onSaveGcpConfig(editProject, editLocation)
-                    showGcpDialog = false
-                }) { Text(trUi("仅保存", "Save Only"), color = c.textSecondary) }
+                    style = AgyCompactButtonStyle.Primary
+                )
             }
-        )
+        ) {
+            AgyCompactTextField(
+                value = editProject,
+                onValueChange = { editProject = it },
+                label = "GOOGLE_CLOUD_PROJECT",
+                placeholder = "my-project-id"
+            )
+            AgyCompactTextField(
+                value = editLocation,
+                onValueChange = { editLocation = it },
+                label = "GOOGLE_CLOUD_LOCATION",
+                placeholder = "global"
+            )
+        }
+    }
+
+    if (showStorageDialog) {
+        var breakdown by remember { mutableStateOf(storageSummary) }
+        var isMeasuring by remember { mutableStateOf(breakdown == null) }
+        var isClearing by remember { mutableStateOf(false) }
+        val selectedCats = remember { mutableStateMapOf(CleanupCategory.CACHE to true) }
+
+        LaunchedEffect(Unit) {
+            isMeasuring = true
+            val fresh = onMeasureStorage()
+            breakdown = fresh
+            storageSummary = fresh
+            isMeasuring = false
+        }
+
+        val availCategories = remember(breakdown) {
+            buildList {
+                add(CleanupCategory.CACHE)
+                add(CleanupCategory.SESSIONS_AND_LOGS)
+                add(CleanupCategory.ACCOUNTS_AND_PREFS)
+                if (breakdown?.hasRootEnv == true) add(CleanupCategory.ROOT_ENV)
+                if (breakdown?.hasHotKernel == true) add(CleanupCategory.CLI_KERNEL)
+            }
+        }
+        val activeSelected = availCategories.filter { selectedCats[it] == true }.toSet()
+        val allChecked = availCategories.isNotEmpty() && activeSelected.size == availCategories.size
+        val hasHeavySelection = activeSelected.any { it != CleanupCategory.CACHE }
+
+        AgyCompactDialog(
+            onDismissRequest = { if (!isClearing) showStorageDialog = false },
+            title = trUi("存储与重置", "Storage & Reset"),
+            maxWidth = 340.dp,
+            headerTrailing = {
+                GhostActionPill(
+                    if (allChecked) trUi("全不选", "None") else trUi("全选", "All")
+                ) {
+                    val target = !allChecked
+                    availCategories.forEach { selectedCats[it] = target }
+                }
+            },
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    enabled = !isClearing,
+                    onClick = { showStorageDialog = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = if (isClearing) trUi("清理中...", "Clearing...") else trUi("确认清理", "Clear"),
+                    enabled = activeSelected.isNotEmpty() && !isClearing && !isMeasuring,
+                    style = if (hasHeavySelection) AgyCompactButtonStyle.Danger else AgyCompactButtonStyle.Primary,
+                    onClick = {
+                        isClearing = true
+                        onClearStorage(activeSelected) { res ->
+                            isClearing = false
+                            if (!res.requiresRestart) {
+                                showStorageDialog = false
+                                storageSummary = null
+                            }
+                        }
+                    }
+                )
+            }
+        ) {
+            AgyPickerWell {
+                availCategories.forEach { cat ->
+                    val checked = selectedCats[cat] == true
+                    val sz = breakdown?.bytes?.get(cat)?.let { StorageCleanupHelper.formatBytes(it) }
+                        ?: if (isMeasuring) "..." else "0 B"
+                    val (title, sub) = when (cat) {
+                        CleanupCategory.CACHE -> trUi("缓存与临时文件", "Cache & temp") to trUi("预览与运行时缓存", "Preview & tmp files")
+                        CleanupCategory.SESSIONS_AND_LOGS -> trUi("历史会话与日志", "Chats & logs") to trUi("仅清理应用内部记录", "Conversations & logs")
+                        CleanupCategory.ACCOUNTS_AND_PREFS -> trUi("账号、Key 与设置", "Accounts & prefs") to trUi("清理后自动重启", "Restarts after clear")
+                        CleanupCategory.ROOT_ENV -> trUi("Root 环境", "Root env") to "/data/adb/agy-root"
+                        CleanupCategory.CLI_KERNEL -> trUi("已下载 CLI 内核", "CLI kernel") to trUi("精简版需重新下载", "Re-download on lite")
+                    }
+                    AgyPickerOptionRow(
+                        selected = checked,
+                        title = title,
+                        subtitle = "$sub · $sz",
+                        subtitleMonospace = (cat == CleanupCategory.ROOT_ENV),
+                        onClick = { selectedCats[cat] = !checked }
+                    )
+                }
+            }
+        }
     }
 
     changelogText?.let { txt ->
-        AlertDialog(
+        AgyCompactDialog(
             onDismissRequest = { changelogText = null },
-            modifier = Modifier.appleDialogEntrance(),
-            containerColor = c.surfaceElevated,
-            titleContentColor = c.textPrimary,
-            title = { Text(trUi("CLI 更新日志", "CLI Changelog"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Box(modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
-                    Text(txt, fontSize = 12.5.sp, lineHeight = 19.sp, color = c.textSecondary)
-                }
-            },
-            confirmButton = { TextButton(onClick = { changelogText = null }) { Text(trUi("关闭", "Close"), color = c.textPrimary) } }
-        )
+            title = trUi("CLI 更新日志", "CLI Changelog"),
+            maxWidth = 360.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("关闭", "Close"),
+                    onClick = { changelogText = null },
+                    style = AgyCompactButtonStyle.Tonal
+                )
+            }
+        ) {
+            Box(modifier = Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState())) {
+                Text(txt, fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+            }
+        }
     }
 }
 

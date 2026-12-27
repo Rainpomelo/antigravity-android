@@ -18,6 +18,14 @@ data class CustomModelEntry(
     val maxTokens: Int = 128000
 )
 
+data class ScannedGeminiModel(
+    val id: String,
+    val displayName: String,
+    val endpointUrl: String,
+    val inputTokenLimit: Int,
+    val outputTokenLimit: Int = 0
+)
+
 data class CliSettingsModel(
     val agentMode: String = "auto",
     val toolPermission: String = "always-proceed",
@@ -687,6 +695,93 @@ class AgyCliManager(private val context: Context) {
             connectTimeout = 8000
             readTimeout = 8000
             instanceFollowRedirects = true
+        }
+    }
+
+    suspend fun scanGeminiModels(
+        apiKey: String,
+        baseUrlOrEndpoint: String,
+        proxyUrl: String
+    ): Result<List<ScannedGeminiModel>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanKey = apiKey.trim()
+            if (cleanKey.isEmpty()) {
+                error(AppI18n.tr("请先在「Gemini API Key」中配置或选中一条 API Key", "Select a Gemini API Key first"))
+            }
+            val rawInput = baseUrlOrEndpoint.trim()
+            val scheme = if (rawInput.startsWith("http://", ignoreCase = true)) "http" else "https"
+            val stripped = rawInput
+                .removePrefix("gemini-api://")
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("?")
+                .substringBefore("/models/")
+                .removeSuffix("/v1beta/models")
+                .removeSuffix("/v1/models")
+                .removeSuffix("/v1beta")
+                .removeSuffix("/models")
+                .trimEnd('/')
+            val hostAndBase = stripped.ifBlank { "generativelanguage.googleapis.com" }
+            val encKey = java.net.URLEncoder.encode(cleanKey, "UTF-8")
+
+            val out = mutableListOf<ScannedGeminiModel>()
+            var pageToken = ""
+            var pages = 0
+            while (pages < 3) {
+                pages++
+                val pageParam = if (pageToken.isNotBlank()) {
+                    "&pageToken=${java.net.URLEncoder.encode(pageToken, "UTF-8")}"
+                } else ""
+                val urlStr = "$scheme://$hostAndBase/v1beta/models?pageSize=200&key=$encKey$pageParam"
+                val conn = openHttpConnection(urlStr, proxyUrl).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("Accept", "application/json")
+                }
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                conn.disconnect()
+                if (code !in 200..299) {
+                    val msg = runCatching {
+                        JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+                    }.getOrDefault("")
+                    error(msg.ifBlank { "HTTP $code" })
+                }
+                val root = JSONObject(body)
+                val arr = root.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val methods = m.optJSONArray("supportedGenerationMethods")
+                    if (methods != null && methods.length() > 0) {
+                        var supportsChat = false
+                        for (j in 0 until methods.length()) {
+                            if (methods.optString(j) == "generateContent") {
+                                supportsChat = true
+                                break
+                            }
+                        }
+                        if (!supportsChat) continue
+                    }
+                    val fullName = m.optString("name", "").trim()
+                    val id = fullName.removePrefix("models/").trim()
+                    if (id.isEmpty()) continue
+                    val disp = m.optString("displayName", id).trim().ifEmpty { id }
+                    val inLim = m.optInt("inputTokenLimit", 128000).takeIf { it > 0 } ?: 128000
+                    val outLim = m.optInt("outputTokenLimit", 0).coerceAtLeast(0)
+                    out.add(
+                        ScannedGeminiModel(
+                            id = id,
+                            displayName = disp,
+                            endpointUrl = "gemini-api://$hostAndBase/models/$id",
+                            inputTokenLimit = inLim,
+                            outputTokenLimit = outLim
+                        )
+                    )
+                }
+                pageToken = root.optString("nextPageToken", "").trim()
+                if (pageToken.isEmpty()) break
+            }
+            out.distinctBy { it.id }.sortedByDescending { it.id }
         }
     }
 

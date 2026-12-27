@@ -220,6 +220,10 @@ class PhoneControlServer(
                     writeResponse(out, status, contentType, respBody, extraHeaders)
                 }
             }
+            path == "/self" || path.startsWith("/self/") -> {
+                val (code, json) = AppSelfBridge.handleHttp(context, path, query, body)
+                writeResponse(out, code, "application/json; charset=utf-8", json.toString())
+            }
             method == "GET" && path == "/health" -> {
                 val vdId = synchronized(vdLock) { virtualDisplay?.display?.displayId ?: -1 }
                 val acc = AgyAccessibilityService.instance
@@ -1219,6 +1223,7 @@ class PhoneControlServer(
             405 -> "Method Not Allowed"
             412 -> "Precondition Failed"
             423 -> "Locked"
+            503 -> "Service Unavailable"
             else -> "Error"
         }
         val bytes = body.toByteArray(StandardCharsets.UTF_8)

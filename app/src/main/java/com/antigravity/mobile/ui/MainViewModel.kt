@@ -59,8 +59,17 @@ data class MainUiState(
     val cliUpdate: CliUpdateState = CliUpdateState(),
     val accountProfile: AccountProfile = AccountProfile(),
     val quotaSummary: QuotaSummary = QuotaSummary(),
+    val savedApiKeys: List<SavedApiKeyEntry> = emptyList(),
+    val savedAccounts: List<SavedGoogleAccount> = emptyList(),
+    val activeAccountId: String = "",
+    val isAddingAccount: Boolean = false,
     val authUrl: String? = null,
     val bannerMessage: String? = null,
+    val lastErrorCode: String? = null,
+    val hasPendingCrash: Boolean = false,
+    val showSignInPrompt: Boolean = false,
+    val suppressBootCapsule: Boolean = false,
+    val manuallyStopped: Boolean = false,
     val autoApprove: Boolean = true,
     val proxyUrl: String = "",
     val apiKey: String = "",
@@ -108,6 +117,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val initialLanguage = prefs.appLanguage.also { AppI18n.apply(it) }
     private val initialIsEn = AppI18n.resolveIsEnglish(initialLanguage)
     private var rawSlashCommands: List<SlashCommand> = DEFAULT_SLASH_COMMANDS
+    private var dismissedSignInPrompt = false
+    private var stoppedForTaskRemoved = false
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -120,6 +131,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             groupSessionsByWorkspace = prefs.groupSessionsByWorkspace,
             accountProfile = prefs.loadCachedAccountProfile(initialMode),
             quotaSummary = prefs.loadCachedQuotaSummary(initialMode),
+            savedApiKeys = prefs.savedApiKeys,
+            savedAccounts = prefs.savedAccounts,
+            activeAccountId = prefs.activeAccountId,
             autoApprove = prefs.autoApprovePermissions,
             proxyUrl = prefs.proxyUrl,
             apiKey = prefs.apiKey,
@@ -136,6 +150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             particleConfig = prefs.particleConfig,
             gcpProject = prefs.gcpProject,
             gcpLocation = prefs.gcpLocation,
+            hasPendingCrash = DiagnosticsHelper.hasPendingCrash(application),
             cliUpdate = CliUpdateState(
                 currentVersion = initialSpec.version,
                 previousVersion = AgyBinaryResolver.getPreviousVersion(application),
@@ -191,6 +206,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val pendingSteeringQueue = ArrayDeque<QueuedPrompt>()
     private var lastQuotaRefreshMs: Long = 0L
     private var accountQuotaJob: Job? = null
+    private var authFlowJob: Job? = null
+    private var authWatcherJob: Job? = null
+    private var pendingPrevAccountId: String? = null
     private var changelogLoadedForVersion: String? = null
     private var changelogJob: Job? = null
 
@@ -440,6 +458,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private fun accountIdForEmail(email: String): String {
+        val norm = email.trim().lowercase()
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(16)
+    }
+
+    private suspend fun recordSavedAccount(mode: ExecutionMode, profile: AccountProfile) {
+        val email = profile.email.trim()
+        if (email.isEmpty()) return
+        val id = accountIdForEmail(email)
+        val snapOk = client.snapshotCurrentAuthToken(mode, id)
+        if (!snapOk && !client.hasSavedAuthToken(id)) return
+        prefs.saveSavedAccountAvatar(id, profile.avatarBytes)
+        val entry = SavedGoogleAccount(
+            id = id,
+            email = email,
+            displayName = profile.displayName.trim(),
+            tierName = profile.tierName.trim(),
+            avatarUrl = profile.avatarUrl.trim(),
+            lastUsedMs = System.currentTimeMillis()
+        )
+        prefs.upsertSavedAccount(entry)
+        prefs.activeAccountId = id
+        _uiState.update {
+            it.copy(
+                savedAccounts = prefs.savedAccounts,
+                activeAccountId = id
+            )
+        }
+    }
+
+    fun addSavedApiKey(name: String, key: String) {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        val existing = prefs.savedApiKeys.toMutableList()
+        val cleanName = name.trim().ifEmpty { "Key ${existing.size + 1}" }
+        val matchIdx = existing.indexOfFirst { it.key == cleanKey }
+        if (matchIdx >= 0) {
+            existing[matchIdx] = existing[matchIdx].copy(name = cleanName)
+        } else {
+            existing.add(
+                SavedApiKeyEntry(
+                    id = UUID.randomUUID().toString().replace("-", "").take(12),
+                    name = cleanName,
+                    key = cleanKey
+                )
+            )
+        }
+        prefs.savedApiKeys = existing
+        _uiState.update { it.copy(savedApiKeys = existing) }
+    }
+
+    fun deleteSavedApiKey(id: String) {
+        val next = prefs.savedApiKeys.filterNot { it.id == id }
+        prefs.savedApiKeys = next
+        _uiState.update { it.copy(savedApiKeys = next) }
+    }
+
     fun refreshAccountAndQuota(force: Boolean = false) {
         val cur = _uiState.value
         val now = System.currentTimeMillis()
@@ -497,6 +573,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (it.mode == targetMode) it.copy(accountProfile = merged) else it
                         }
                         prefs.saveCachedAccountProfile(targetMode, merged)
+                        recordSavedAccount(targetMode, merged)
                     }
                 }
             }
@@ -513,12 +590,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     prefs.saveCachedQuotaSummary(targetMode, readyQuota)
                 }.onFailure { e ->
+                    val raw = e.message.orEmpty().lowercase()
+                    val isAuthErr = raw.contains("authentication") || raw.contains("not logged in") || raw.contains("unauth")
+                    val friendlyErr = if (isAuthErr) null else AppI18n.tr(
+                        "额度暂时获取失败，点刷新重试",
+                        "Couldn't load quota. Tap refresh to retry."
+                    )
                     _uiState.update {
                         if (it.mode == targetMode) {
                             it.copy(
                                 quotaSummary = it.quotaSummary.copy(
                                     isLoading = false,
-                                    error = e.message ?: AppI18n.tr("获取额度失败", "Failed to load quota")
+                                    error = friendlyErr
                                 )
                             )
                         } else {
@@ -556,6 +639,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 if (it.mode == targetMode) it.copy(accountProfile = merged) else it
                             }
                             prefs.saveCachedAccountProfile(targetMode, merged)
+                            recordSavedAccount(targetMode, merged)
                         }
                     }
                 }
@@ -657,6 +741,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onAttachFileUriRequested = { uri -> attachFileUri(uri) }
         AgyEngineService.onRemoveAttachedImageRequested = { idx -> removeAttachedImage(idx) }
         AgyEngineService.onRemoveAttachedFileRequested = { idx -> removeAttachedFile(idx) }
+        registerSelfBridge()
         viewModelScope.launch {
             _uiState.collect { st ->
                 val activeModelOpt = st.configOptions.firstOrNull {
@@ -954,6 +1039,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 isStreaming = false,
                                 runningSessionIds = emptySet(),
                                 unreadCompletedSessionIds = emptySet(),
+                                lastErrorCode = "E_PROCESS_EXIT_${ev.exitCode}",
                                 statusText = AppI18n.tr(
                                     "引擎已退出 (code=${ev.exitCode})",
                                     "Engine exited (code=${ev.exitCode})"
@@ -975,7 +1061,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectAndReady(force: Boolean = false) {
+    fun connectAndReady(force: Boolean = false, forceQuotaRefresh: Boolean = false) {
         if (force) {
             connectJob?.cancel()
         } else if (connectJob?.isActive == true) {
@@ -989,6 +1075,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.ERROR,
+                            lastErrorCode = "E_KERNEL_MISSING",
                             statusText = AppI18n.tr("需先下载 CLI 内核", "CLI kernel download required"),
                             bannerMessage = AppI18n.tr(
                                 "当前为轻量升级包，尚未检测到本地 CLI 内核，请点击「下载内核」安装官方 agy-bin",
@@ -1005,15 +1092,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 val modeLabel = st.mode.label(AppI18n.isEnglish)
-                _uiState.update {
-                    it.copy(
-                        connectionState = ConnectionState.CONNECTING,
-                        statusText = AppI18n.tr("唤醒引擎", "Waking engine"),
-                        bannerMessage = null,
-                        authUrl = null,
-                        cliUpdate = it.cliUpdate.copy(isKernelMissing = false)
-                    )
-                }
+                stoppedForTaskRemoved = false
+                val hasLikelyCreds = st.apiKey.isNotBlank() ||
+                    st.gcpProject.isNotBlank() ||
+                    st.accountProfile.email.isNotBlank() ||
+                    client.hasAnyLocalAuthToken(st.mode)
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.CONNECTING,
+                            suppressBootCapsule = !hasLikelyCreds,
+                            statusText = if (hasLikelyCreds) {
+                                AppI18n.tr("唤醒引擎", "Waking engine")
+                            } else {
+                                AppI18n.tr("未登录", "Not signed in")
+                            },
+                            bannerMessage = null,
+                            lastErrorCode = null,
+                            manuallyStopped = false,
+                            authUrl = null,
+                            cliUpdate = it.cliUpdate.copy(isKernelMissing = false)
+                        )
+                    }
                 AgyEngineService.startOrUpdate(
                     getApplication(),
                     AppI18n.tr(
@@ -1051,6 +1150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.ERROR,
+                            lastErrorCode = DiagnosticsHelper.classifyErrorCode(rawMsg, startRes.exceptionOrNull(), st.mode),
                             statusText = AppI18n.tr("启动失败", "Startup failed"),
                             bannerMessage = friendly
                         )
@@ -1072,7 +1172,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
 
-                val newRes = client.newSession(st.workspaceCwd, st.additionalDirs)
+                // Mirror shared OAuth token silently before creating session if target mode lacks one
+                client.ensureSharedTokenIfMissing(st.mode)
+                var newRes = client.newSession(st.workspaceCwd, st.additionalDirs)
+                if (newRes.isFailure) {
+                    val firstErr = newRes.exceptionOrNull()
+                    if (firstErr is AcpRpcException && firstErr.code == -32000) {
+                        val otherMode = if (st.mode == ExecutionMode.ROOT) ExecutionMode.NORMAL else ExecutionMode.ROOT
+                        if (client.mirrorAuthToken(otherMode)) {
+                            newRes = client.newSession(st.workspaceCwd, st.additionalDirs)
+                        }
+                    }
+                }
                 if (newRes.isSuccess) {
                     val cachedCfg = savedCliDeferred.await()
                     if (cachedCfg != null) {
@@ -1124,7 +1235,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             orchestratorPlanner = cachedCfg?.orchestratorPlanner ?: it.orchestratorPlanner,
                             orchestratorExecutor = cachedCfg?.orchestratorExecutor ?: it.orchestratorExecutor,
                             statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}",
-                            bannerMessage = null
+                            bannerMessage = null,
+                            lastErrorCode = null,
+                            suppressBootCapsule = false,
+                            showSignInPrompt = false,
+                            manuallyStopped = false
                         )
                     }
                     refreshSessions()
@@ -1134,30 +1249,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     // Defer /usage & /credits CLI spawns until after session/list settles so cold start isn't competing with 2 extra agy-bin processes
                     viewModelScope.launch {
-                        kotlinx.coroutines.delay(1200L)
+                        kotlinx.coroutines.delay(if (forceQuotaRefresh) 350L else 1200L)
                         if (_uiState.value.connectionState == ConnectionState.READY && _uiState.value.mode == st.mode) {
-                            refreshAccountAndQuota(force = false)
+                            refreshAccountAndQuota(force = forceQuotaRefresh)
                         }
                     }
                 } else {
                     savedCliDeferred.cancel()
                     val err = newRes.exceptionOrNull()
                     if (err is AcpRpcException && err.code == -32000) {
+                        prefs.clearAccountQuotaCache(st.mode)
+                        rawSessions = emptyList()
                         _uiState.update {
                             it.copy(
                                 connectionState = ConnectionState.AUTH_REQUIRED,
-                                statusText = AppI18n.tr("需要登录 Google 账号", "Google sign-in required"),
-                                bannerMessage = if (st.mode == ExecutionMode.NORMAL) {
-                                    AppI18n.tr(
-                                        "普通模式尚未登录：可点击「从 Root 同步账号」一键导入，或点「Google 登录」",
-                                        "Standard mode is not signed in. Tap \"Sync from Root\" to import, or tap \"Google Sign-In\"."
-                                    )
-                                } else {
-                                    AppI18n.tr(
-                                        "Root 环境凭据失效或未连通网络（请检查 VPN/代理设置）",
-                                        "Root credentials expired or network unreachable. Check VPN/proxy settings."
-                                    )
-                                }
+                                lastErrorCode = "E_AUTH_REQUIRED",
+                                suppressBootCapsule = true,
+                                sessions = emptyList(),
+                                accountProfile = AccountProfile(),
+                                quotaSummary = QuotaSummary(),
+                                showSignInPrompt = !dismissedSignInPrompt,
+                                statusText = AppI18n.tr("未登录", "Not signed in"),
+                                bannerMessage = null
                             )
                         }
                     } else {
@@ -1173,6 +1286,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 connectionState = ConnectionState.ERROR,
+                                lastErrorCode = DiagnosticsHelper.classifyErrorCode(rawErr, err, st.mode),
                                 statusText = if (rawErr.contains("Timed out", ignoreCase = true)) {
                                     AppI18n.tr("连接超时", "Connection timed out")
                                 } else {
@@ -1446,7 +1560,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissBanner() {
-        _uiState.update { if (it.bannerMessage != null) it.copy(bannerMessage = null) else it }
+        _uiState.update {
+            if (it.bannerMessage != null || it.lastErrorCode != null) {
+                it.copy(bannerMessage = null, lastErrorCode = null)
+            } else it
+        }
+    }
+
+    fun dismissPendingCrash() {
+        DiagnosticsHelper.dismissPendingCrash(getApplication())
+        _uiState.update { it.copy(hasPendingCrash = false) }
+    }
+
+    fun copyDiagnostics(clearCrashAfter: Boolean = false) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val st = _uiState.value
+            val report = DiagnosticsHelper.buildReport(
+                context = app,
+                mode = st.mode,
+                connectionState = st.connectionState,
+                kernelVersion = st.engineVersion.ifBlank { st.cliUpdate.currentVersion },
+                proxyUrl = st.proxyUrl,
+                hasApiKey = st.apiKey.isNotBlank(),
+                errorCode = st.lastErrorCode,
+                errorSummary = st.bannerMessage ?: st.statusText,
+                memoryLogs = logs.value
+            )
+            com.antigravity.mobile.ui.components.copyTextToClipboard(app, report)
+            if (clearCrashAfter) {
+                DiagnosticsHelper.dismissPendingCrash(app)
+                _uiState.update { it.copy(hasPendingCrash = false) }
+            }
+            android.widget.Toast.makeText(
+                app,
+                AppI18n.tr("已复制诊断信息（已自动脱敏）", "Diagnostics copied (redacted)"),
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun openGitHubIssues() {
+        openExternalUrl(DiagnosticsHelper.ISSUES_URL)
     }
 
     fun newConversation() {
@@ -3449,6 +3604,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun scanGeminiModels(
+        apiKey: String,
+        baseUrl: String,
+        proxyUrl: String,
+        onResult: (Result<List<ScannedGeminiModel>>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = cliManager.scanGeminiModels(
+                apiKey = apiKey,
+                baseUrlOrEndpoint = baseUrl,
+                proxyUrl = proxyUrl
+            )
+            onResult(res)
+        }
+    }
+
     fun fetchAvailableAgents() {
         viewModelScope.launch {
             val st = _uiState.value
@@ -3743,43 +3914,504 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("Vertex AI (GCP) 配置已保存", "Vertex AI (GCP) settings saved")) }
     }
 
-    fun startOAuthLogin(methodId: String = "oauth-personal") {
+    fun dismissSignInPrompt() {
+        dismissedSignInPrompt = true
+        _uiState.update { it.copy(showSignInPrompt = false) }
+    }
+
+    fun requestOpenSignInPrompt() {
+        _uiState.update { it.copy(showSignInPrompt = true) }
+    }
+
+    fun onAppForegrounded() {
+        val st = _uiState.value
+        if (stoppedForTaskRemoved ||
+            (st.connectionState == ConnectionState.DISCONNECTED && !st.manuallyStopped && connectJob?.isActive != true)
+        ) {
+            stoppedForTaskRemoved = false
+            connectAndReady()
+        }
+    }
+
+    private fun startAuthLogWatcher(
+        mode: ExecutionMode,
+        sinceMs: Long,
+        onIneligible: () -> Unit
+    ) {
+        authWatcherJob?.cancel()
+        authWatcherJob = viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(1200L)
+                val marker = client.readLatestAuthLogMarker(mode, sinceMs)
+                if (marker == "ineligible") {
+                    onIneligible()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun restoreAfterCanceledOrRejectedAdd(
+        prevAccountId: String?,
+        feedbackMsg: String,
+        bannerIfNoPrev: String? = null,
+        errorCodeIfNoPrev: String? = null
+    ) {
+        authWatcherJob?.cancel()
+        authWatcherJob = null
+        val activeAddJob = authFlowJob
+        authFlowJob = null
+        activeAddJob?.cancel()
+        pendingPrevAccountId = null
+
         viewModelScope.launch {
-            _uiState.update { it.copy(authUrl = null, bannerMessage = AppI18n.tr("正在发起登录 ($methodId)...", "Starting sign-in ($methodId)...")) }
+            client.stop()
+            if (prevAccountId != null && client.restoreSavedAuthToken(prevAccountId)) {
+                val restoredMeta = prefs.savedAccounts.firstOrNull { it.id == prevAccountId }
+                prefs.activeAccountId = prevAccountId
+                val optimistic = restoredMeta?.let {
+                    AccountProfile(
+                        displayName = it.displayName,
+                        email = it.email,
+                        tierName = it.tierName,
+                        avatarUrl = it.avatarUrl,
+                        avatarBytes = prefs.loadSavedAccountAvatar(prevAccountId)
+                    )
+                } ?: AccountProfile()
+                _uiState.update {
+                    it.copy(
+                        isAddingAccount = false,
+                        authUrl = null,
+                        activeAccountId = prevAccountId,
+                        accountProfile = optimistic,
+                        bannerMessage = null,
+                        lastErrorCode = null
+                    )
+                }
+                _settingsState.update { it.copy(feedbackMessage = feedbackMsg) }
+                connectAndReady(force = true, forceQuotaRefresh = true)
+            } else {
+                client.clearMirroredAuthTokens()
+                rawSessions = emptyList()
+                _uiState.update {
+                    it.copy(
+                        isAddingAccount = false,
+                        authUrl = null,
+                        activeAccountId = "",
+                        sessions = emptyList(),
+                        accountProfile = AccountProfile(),
+                        quotaSummary = QuotaSummary(),
+                        connectionState = ConnectionState.AUTH_REQUIRED,
+                        lastErrorCode = errorCodeIfNoPrev,
+                        bannerMessage = bannerIfNoPrev
+                    )
+                }
+                _settingsState.update { it.copy(feedbackMessage = feedbackMsg) }
+                connectAndReady(force = true)
+            }
+        }
+    }
+
+    fun cancelAddGoogleAccount() {
+        val prevId = pendingPrevAccountId
+            ?: prefs.savedAccounts.firstOrNull()?.id?.takeIf { client.hasSavedAuthToken(it) }
+        restoreAfterCanceledOrRejectedAdd(
+            prevAccountId = prevId,
+            feedbackMsg = if (prevId != null) {
+                AppI18n.tr("已取消添加，已切回原账号", "Canceled; restored previous account")
+            } else {
+                AppI18n.tr("已取消登录", "Sign-in canceled")
+            }
+        )
+    }
+
+    fun startOAuthLogin(methodId: String = "oauth-personal") {
+        authFlowJob?.cancel()
+        authWatcherJob?.cancel()
+        val startMs = System.currentTimeMillis()
+        val modeNow = _uiState.value.mode
+        if (methodId == "oauth-personal") {
+            startAuthLogWatcher(modeNow, startMs) {
+                val msg = AppI18n.tr(
+                    "该 Google 账号暂不符合 Antigravity 使用资格（ineligible，常见为地区或账号限制）",
+                    "This Google account isn't eligible for Antigravity (ineligible — often a region or account restriction)"
+                )
+                restoreAfterCanceledOrRejectedAdd(
+                    prevAccountId = null,
+                    feedbackMsg = msg,
+                    bannerIfNoPrev = msg,
+                    errorCodeIfNoPrev = "E_AUTH_INELIGIBLE"
+                )
+            }
+        }
+        authFlowJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    authUrl = null,
+                    showSignInPrompt = false,
+                    bannerMessage = AppI18n.tr("正在发起登录 ($methodId)...", "Starting sign-in ($methodId)...")
+                )
+            }
             _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("正在发起登录，即将跳转浏览器...", "Starting sign-in, opening browser...")) }
             val res = client.authenticate(methodId)
+            authWatcherJob?.cancel()
+            authWatcherJob = null
             res.onSuccess {
+                client.mirrorAuthToken(_uiState.value.mode)
                 lastQuotaRefreshMs = 0L
                 accountQuotaJob?.cancel()
-                _uiState.update { it.copy(authUrl = null, bannerMessage = AppI18n.tr("登录成功，正在初始化会话...", "Signed in. Initializing session...")) }
+                dismissedSignInPrompt = false
+                _uiState.update {
+                    it.copy(
+                        authUrl = null,
+                        lastErrorCode = null,
+                        showSignInPrompt = false,
+                        isAddingAccount = false,
+                        bannerMessage = AppI18n.tr("登录成功，正在初始化会话...", "Signed in. Initializing session...")
+                    )
+                }
                 _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("登录成功", "Signed in")) }
-                refreshAccountAndQuota(force = true)
-                connectAndReady(force = true)
+                connectAndReady(force = true, forceQuotaRefresh = true)
             }.onFailure { e ->
-                _uiState.update { it.copy(bannerMessage = AppI18n.tr("登录未完成: ${e.message}", "Sign-in incomplete: ${e.message}")) }
+                if (e is kotlinx.coroutines.CancellationException) return@onFailure
+                val raw = e.message.orEmpty()
+                val code = when {
+                    raw.contains("Timed out", ignoreCase = true) -> "E_AUTH_TIMEOUT"
+                    e is AcpRpcException -> "E_AUTH_RPC_${e.code}"
+                    else -> "E_AUTH_FAILED"
+                }
+                _uiState.update {
+                    it.copy(
+                        lastErrorCode = code,
+                        bannerMessage = AppI18n.tr("登录未完成: ${e.message}", "Sign-in incomplete: ${e.message}")
+                    )
+                }
                 _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("登录失败: ${e.message}", "Sign-in failed: ${e.message}")) }
             }
         }
     }
 
-    fun logoutAccount() {
-        viewModelScope.launch {
-            val res = client.logout()
-            res.onSuccess {
-                lastQuotaRefreshMs = 0L
-                accountQuotaJob?.cancel()
-                prefs.clearAccountQuotaCache(_uiState.value.mode)
-                _uiState.update {
-                    it.copy(
-                        accountProfile = AccountProfile(),
-                        quotaSummary = QuotaSummary()
+    fun addGoogleAccount() {
+        authFlowJob?.cancel()
+        authWatcherJob?.cancel()
+        authFlowJob = viewModelScope.launch {
+            val st = _uiState.value
+            val prevProfile = st.accountProfile
+            if (prevProfile.email.isNotBlank()) {
+                recordSavedAccount(st.mode, prevProfile)
+            }
+            val prevAccountId = prefs.activeAccountId.takeIf { it.isNotBlank() && client.hasSavedAuthToken(it) }
+                ?: prefs.savedAccounts.firstOrNull()?.id?.takeIf { client.hasSavedAuthToken(it) }
+            if (prevAccountId == null && st.connectionState == ConnectionState.AUTH_REQUIRED) {
+                startOAuthLogin("oauth-personal")
+                return@launch
+            }
+
+            pendingPrevAccountId = prevAccountId
+            connectJob?.cancel()
+            accountQuotaJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    isAddingAccount = true,
+                    activeAccountId = "",
+                    accountProfile = AccountProfile(),
+                    quotaSummary = QuotaSummary(),
+                    authUrl = null,
+                    showSignInPrompt = false,
+                    bannerMessage = AppI18n.tr("正在准备添加 Google 账号...", "Preparing to add Google account...")
+                )
+            }
+            _settingsState.update {
+                it.copy(feedbackMessage = AppI18n.tr("正在发起新账号登录，即将跳转浏览器...", "Starting new account sign-in..."))
+            }
+
+            // Restart ACP cleanly without active token so agy-bin prompts browser login without revoking prior account
+            client.stop()
+            client.clearMirroredAuthTokens()
+            val startRes = client.start(
+                mode = st.mode,
+                autoApprove = st.autoApprove,
+                proxyUrl = st.proxyUrl,
+                apiKey = st.apiKey,
+                agentName = prefs.defaultAgent,
+                additionalDirs = st.additionalDirs,
+                gcpProject = st.gcpProject,
+                gcpLocation = st.gcpLocation,
+                enableSandbox = prefs.enableTerminalSandbox
+            )
+            val authStartMs = System.currentTimeMillis()
+            if (startRes.isSuccess) {
+                startAuthLogWatcher(st.mode, authStartMs) {
+                    val msg = if (prevAccountId != null) {
+                        AppI18n.tr(
+                            "该 Google 账号暂不符合 Antigravity 使用资格（ineligible），已自动切回原账号",
+                            "This Google account isn't eligible for Antigravity (ineligible); restored previous account"
+                        )
+                    } else {
+                        AppI18n.tr(
+                            "该 Google 账号暂不符合 Antigravity 使用资格（ineligible，常见为地区或账号限制）",
+                            "This Google account isn't eligible for Antigravity (ineligible)"
+                        )
+                    }
+                    restoreAfterCanceledOrRejectedAdd(
+                        prevAccountId = prevAccountId,
+                        feedbackMsg = msg,
+                        bannerIfNoPrev = if (prevAccountId == null) msg else null,
+                        errorCodeIfNoPrev = if (prevAccountId == null) "E_AUTH_INELIGIBLE" else null
                     )
                 }
-                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已退出当前账号登录", "Signed out")) }
-                connectAndReady(force = true)
-            }.onFailure { e ->
-                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("退出登录失败: ${e.message}", "Sign-out failed: ${e.message}")) }
             }
+            val authRes = if (startRes.isSuccess) {
+                client.authenticate("oauth-personal")
+            } else {
+                Result.failure(startRes.exceptionOrNull() ?: IllegalStateException("Engine start failed"))
+            }
+            authWatcherJob?.cancel()
+            authWatcherJob = null
+
+            authRes.onSuccess {
+                pendingPrevAccountId = null
+                client.mirrorAuthToken(st.mode)
+                lastQuotaRefreshMs = 0L
+                accountQuotaJob?.cancel()
+                prefs.clearAccountQuotaCache(ExecutionMode.NORMAL)
+                prefs.clearAccountQuotaCache(ExecutionMode.ROOT)
+                prefs.activeAccountId = ""
+                dismissedSignInPrompt = false
+                _uiState.update {
+                    it.copy(
+                        isAddingAccount = false,
+                        authUrl = null,
+                        lastErrorCode = null,
+                        showSignInPrompt = false,
+                        activeAccountId = "",
+                        accountProfile = AccountProfile(),
+                        quotaSummary = QuotaSummary(),
+                        bannerMessage = AppI18n.tr("登录成功，正在加载新账号...", "Signed in. Loading new account...")
+                    )
+                }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已添加并切换到新账号", "Added and switched to new account")) }
+                connectAndReady(force = true, forceQuotaRefresh = true)
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) return@onFailure
+                pendingPrevAccountId = null
+                if (prevAccountId != null && client.restoreSavedAuthToken(prevAccountId)) {
+                    val restoredMeta = prefs.savedAccounts.firstOrNull { it.id == prevAccountId }
+                    prefs.activeAccountId = prevAccountId
+                    val optimistic = restoredMeta?.let {
+                        AccountProfile(
+                            displayName = it.displayName,
+                            email = it.email,
+                            tierName = it.tierName,
+                            avatarUrl = it.avatarUrl,
+                            avatarBytes = prefs.loadSavedAccountAvatar(prevAccountId)
+                        )
+                    } ?: AccountProfile()
+                    _uiState.update {
+                        it.copy(
+                            isAddingAccount = false,
+                            activeAccountId = prevAccountId,
+                            accountProfile = optimistic,
+                            authUrl = null,
+                            bannerMessage = null
+                        )
+                    }
+                    _settingsState.update {
+                        it.copy(
+                            feedbackMessage = AppI18n.tr(
+                                "未完成添加账号，已保留原账号",
+                                "Account addition canceled; kept previous account"
+                            )
+                        )
+                    }
+                    connectAndReady(force = true, forceQuotaRefresh = true)
+                } else {
+                    val raw = e.message.orEmpty()
+                    val code = when {
+                        raw.contains("Timed out", ignoreCase = true) -> "E_AUTH_TIMEOUT"
+                        e is AcpRpcException -> "E_AUTH_RPC_${e.code}"
+                        else -> "E_AUTH_FAILED"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isAddingAccount = false,
+                            connectionState = ConnectionState.AUTH_REQUIRED,
+                            lastErrorCode = code,
+                            bannerMessage = AppI18n.tr("登录未完成: ${e.message}", "Sign-in incomplete: ${e.message}")
+                        )
+                    }
+                    _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("登录失败: ${e.message}", "Sign-in failed: ${e.message}")) }
+                }
+            }
+        }
+    }
+
+    fun switchToSavedAccount(accountId: String) {
+        authFlowJob?.cancel()
+        authFlowJob = null
+        authWatcherJob?.cancel()
+        authWatcherJob = null
+        pendingPrevAccountId = null
+        viewModelScope.launch {
+            val target = _uiState.value.savedAccounts.firstOrNull { it.id == accountId } ?: return@launch
+            if (!_uiState.value.isAddingAccount &&
+                accountId == _uiState.value.activeAccountId &&
+                _uiState.value.connectionState == ConnectionState.READY &&
+                _uiState.value.accountProfile.email.equals(target.email, ignoreCase = true)
+            ) {
+                return@launch
+            }
+            val prevProfile = _uiState.value.accountProfile
+            if (prevProfile.email.isNotBlank() && prevProfile.email != target.email) {
+                recordSavedAccount(_uiState.value.mode, prevProfile)
+            }
+            val restored = client.restoreSavedAuthToken(accountId)
+            if (!restored) {
+                _uiState.update { it.copy(isAddingAccount = false) }
+                _settingsState.update {
+                    it.copy(
+                        feedbackMessage = AppI18n.tr(
+                            "该账号本地凭据缺失，请删除后重新登录",
+                            "Saved credentials missing for this account. Remove it and sign in again."
+                        )
+                    )
+                }
+                return@launch
+            }
+            prefs.upsertSavedAccount(target.copy(lastUsedMs = System.currentTimeMillis()))
+            prefs.activeAccountId = accountId
+            prefs.clearAccountQuotaCache(ExecutionMode.NORMAL)
+            prefs.clearAccountQuotaCache(ExecutionMode.ROOT)
+            lastQuotaRefreshMs = 0L
+            accountQuotaJob?.cancel()
+            dismissedSignInPrompt = false
+            val optimisticProfile = AccountProfile(
+                displayName = target.displayName,
+                email = target.email,
+                tierName = target.tierName,
+                avatarUrl = target.avatarUrl,
+                avatarBytes = prefs.loadSavedAccountAvatar(accountId)
+            )
+            _uiState.update {
+                it.copy(
+                    isAddingAccount = false,
+                    savedAccounts = prefs.savedAccounts,
+                    activeAccountId = accountId,
+                    accountProfile = optimisticProfile,
+                    quotaSummary = QuotaSummary(),
+                    bannerMessage = null,
+                    lastErrorCode = null
+                )
+            }
+            _settingsState.update {
+                it.copy(feedbackMessage = AppI18n.tr("正在切换到 ${target.email}...", "Switching to ${target.email}..."))
+            }
+            connectAndReady(force = true, forceQuotaRefresh = true)
+        }
+    }
+
+    fun deleteSavedAccount(accountId: String) {
+        viewModelScope.launch {
+            val wasActive = accountId == _uiState.value.activeAccountId ||
+                _uiState.value.savedAccounts.firstOrNull { it.id == accountId }?.email
+                    ?.equals(_uiState.value.accountProfile.email, ignoreCase = true) == true
+            client.deleteSavedAuthToken(accountId)
+            prefs.removeSavedAccount(accountId)
+            val remaining = prefs.savedAccounts
+            if (!wasActive) {
+                _uiState.update { it.copy(savedAccounts = remaining) }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已移除该账号", "Account removed")) }
+                return@launch
+            }
+            if (remaining.isNotEmpty()) {
+                val next = remaining.maxByOrNull { it.lastUsedMs } ?: remaining.first()
+                _uiState.update { it.copy(savedAccounts = remaining, activeAccountId = "") }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已移除当前账号，正在切回 ${next.email}", "Removed active account, switching to ${next.email}")) }
+                switchToSavedAccount(next.id)
+            } else {
+                connectJob?.cancel()
+                accountQuotaJob?.cancel()
+                client.stop()
+                client.clearMirroredAuthTokens()
+                prefs.clearAccountQuotaCache(ExecutionMode.NORMAL)
+                prefs.clearAccountQuotaCache(ExecutionMode.ROOT)
+                prefs.activeAccountId = ""
+                lastQuotaRefreshMs = 0L
+                dismissedSignInPrompt = false
+                rawSessions = emptyList()
+                _uiState.update {
+                    it.copy(
+                        savedAccounts = emptyList(),
+                        activeAccountId = "",
+                        sessions = emptyList(),
+                        currentSessionId = null,
+                        messages = emptyList(),
+                        accountProfile = AccountProfile(),
+                        quotaSummary = QuotaSummary(),
+                        bannerMessage = null
+                    )
+                }
+                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已移除该账号", "Account removed")) }
+                connectAndReady(force = true)
+            }
+        }
+    }
+
+    fun logoutAccount() {
+        authFlowJob?.cancel()
+        authFlowJob = null
+        authWatcherJob?.cancel()
+        authWatcherJob = null
+        pendingPrevAccountId = null
+        viewModelScope.launch {
+            val st = _uiState.value
+            val curEmail = st.accountProfile.email.trim()
+            val toRemoveIds = buildSet {
+                if (st.activeAccountId.isNotBlank()) add(st.activeAccountId)
+                if (curEmail.isNotEmpty()) {
+                    add(accountIdForEmail(curEmail))
+                    prefs.savedAccounts
+                        .filter { it.email.equals(curEmail, ignoreCase = true) }
+                        .forEach { add(it.id) }
+                }
+            }
+            toRemoveIds.forEach { id ->
+                client.deleteSavedAuthToken(id)
+                prefs.removeSavedAccount(id)
+            }
+            connectJob?.cancel()
+            accountQuotaJob?.cancel()
+            client.stop()
+            client.clearMirroredAuthTokens()
+            lastQuotaRefreshMs = 0L
+            prefs.clearAccountQuotaCache(ExecutionMode.NORMAL)
+            prefs.clearAccountQuotaCache(ExecutionMode.ROOT)
+            prefs.activeAccountId = ""
+            dismissedSignInPrompt = false
+            rawSessions = emptyList()
+            val remaining = prefs.savedAccounts
+            _uiState.update {
+                it.copy(
+                    isAddingAccount = false,
+                    savedAccounts = remaining,
+                    activeAccountId = "",
+                    sessions = emptyList(),
+                    currentSessionId = null,
+                    messages = emptyList(),
+                    accountProfile = AccountProfile(),
+                    quotaSummary = QuotaSummary(),
+                    bannerMessage = null
+                )
+            }
+            _settingsState.update {
+                it.copy(
+                    feedbackMessage = AppI18n.tr(
+                        "已退出登录并移除该账号凭据",
+                        "Signed out and removed saved credentials"
+                    )
+                )
+            }
+            connectAndReady(force = true)
         }
     }
 
@@ -4363,6 +4995,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun shutdownForTaskRemoved() {
+        stoppedForTaskRemoved = true
         connectJob?.cancel()
         connectJob = null
         client.stop(releaseWakeLock = true, immediateKill = true)
@@ -4376,17 +5009,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 connectionState = ConnectionState.DISCONNECTED,
+                manuallyStopped = false,
                 isStreaming = false,
                 runningSessionIds = emptySet(),
                 unreadCompletedSessionIds = emptySet(),
                 isSwitchingMode = false,
                 pendingElicitation = null,
-                statusText = AppI18n.tr("已从后台退出", "Exited from background")
+                bannerMessage = null,
+                lastErrorCode = null,
+                statusText = AppI18n.tr("唤醒引擎", "Waking engine")
             )
         }
     }
 
     fun stopEngine() {
+        stoppedForTaskRemoved = false
         connectJob?.cancel()
         connectJob = null
         client.stop()
@@ -4402,6 +5039,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 connectionState = ConnectionState.DISCONNECTED,
+                manuallyStopped = true,
                 isStreaming = false,
                 runningSessionIds = emptySet(),
                 unreadCompletedSessionIds = emptySet(),
@@ -4412,6 +5050,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 statusText = AppI18n.tr("引擎已手动停止", "Engine stopped"),
                 currentSessionId = null
             )
+        }
+    }
+
+    suspend fun measureStorageBreakdown(): StorageBreakdown {
+        return StorageCleanupHelper.measure(
+            context = getApplication(),
+            checkRoot = _uiState.value.mode == ExecutionMode.ROOT
+        )
+    }
+
+    fun clearSelectedStorage(
+        selected: Set<CleanupCategory>,
+        onRestartApp: () -> Unit,
+        onComplete: (CleanupResult) -> Unit
+    ) {
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            val checkRoot = _uiState.value.mode == ExecutionMode.ROOT
+            val needsStop = selected.any {
+                it == CleanupCategory.SESSIONS_AND_LOGS ||
+                    it == CleanupCategory.ACCOUNTS_AND_PREFS ||
+                    it == CleanupCategory.ROOT_ENV ||
+                    it == CleanupCategory.CLI_KERNEL
+            }
+            if (needsStop) {
+                connectJob?.cancel()
+                accountQuotaJob?.cancel()
+                authFlowJob?.cancel()
+                authWatcherJob?.cancel()
+                client.stop()
+                AgyEngineService.dismissLiveTask(getApplication())
+                AgyEngineService.stop(getApplication())
+            }
+            val result = StorageCleanupHelper.execute(
+                context = getApplication(),
+                selected = selected,
+                checkRoot = checkRoot
+            )
+            onComplete(result)
+            if (result.requiresRestart) {
+                onRestartApp()
+            } else {
+                if (CleanupCategory.SESSIONS_AND_LOGS in selected) {
+                    rawSessions = emptyList()
+                    _uiState.update {
+                        it.copy(
+                            sessions = emptyList(),
+                            currentSessionId = null,
+                            messages = emptyList()
+                        )
+                    }
+                }
+                val freedStr = StorageCleanupHelper.formatBytes(result.freedBytes)
+                _settingsState.update {
+                    it.copy(
+                        feedbackMessage = AppI18n.tr("已清理，释放 $freedStr", "Cleared $freedStr")
+                    )
+                }
+                if (needsStop) {
+                    connectAndReady(force = true)
+                }
+            }
         }
     }
 
@@ -4741,6 +5441,382 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        AppSelfBridge.handler = null
         client.stop()
+    }
+
+    private fun registerSelfBridge() {
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun parseBoolLocal(raw: String): Boolean? = when (raw.trim().lowercase()) {
+            "1", "true", "yes", "on" -> true
+            "0", "false", "no", "off" -> false
+            else -> null
+        }
+        fun okJson(block: org.json.JSONObject.() -> Unit = {}): Pair<Int, org.json.JSONObject> =
+            200 to org.json.JSONObject().apply {
+                put("ok", true)
+                block()
+            }
+        fun errJson(code: Int, msg: String): Pair<Int, org.json.JSONObject> =
+            code to org.json.JSONObject().apply {
+                put("ok", false)
+                put("error", msg)
+            }
+        AppSelfBridge.handler = object : AppSelfBridge.Handler {
+            override fun snapshotJson(): org.json.JSONObject {
+                val st = _uiState.value
+                val flavor = if (BuildConfig.INCLUDES_BUNDLED_CLI) "full" else "lite"
+                val ov = LiveTaskStateHolder.overlayVisibility.value
+                val modelOpt = st.configOptions.firstOrNull {
+                    it.category == "model" || it.id.contains("model", ignoreCase = true)
+                }
+                val effortOpt = st.configOptions.firstOrNull {
+                    it.category == "thought_level" || it.id.contains("effort", ignoreCase = true) || it.id.contains("reasoning", ignoreCase = true)
+                }
+                return org.json.JSONObject().apply {
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appCode", BuildConfig.VERSION_CODE)
+                    put("flavor", flavor)
+                    put("kernelVersion", st.engineVersion.ifBlank { st.cliUpdate.currentVersion })
+                    put("mode", st.mode.name.lowercase())
+                    put("connectionState", st.connectionState.name.lowercase())
+                    put("isStreaming", st.isStreaming)
+                    put("activeSessionId", st.currentSessionId ?: "")
+                    put("activeSessionTitle", st.currentSessionTitle)
+                    put("sessionsCount", st.sessions.size)
+                    put("activeModel", modelOpt?.currentValue ?: "")
+                    put("availableModels", org.json.JSONArray(modelOpt?.choices?.map { it.value }.orEmpty()))
+                    put("activeEffort", effortOpt?.currentValue ?: "")
+                    put("availableEfforts", org.json.JSONArray(effortOpt?.choices?.map { it.value }.orEmpty()))
+                    put("accessibilityEnabled", AgyAccessibilityService.instance != null)
+                    put("overlayVisible", ov.visible)
+                    put("settings", AppSelfBridge.buildPrefsJson(prefs, st.mode))
+                    put("apiKeys", AppSelfBridge.buildMaskedApiKeysJson(prefs))
+                    put("accountsCount", st.savedAccounts.size)
+                    put("activeAccountId", st.activeAccountId)
+                    put("hasCrashReport", st.hasPendingCrash)
+                }
+            }
+
+            override fun setSetting(key: String, value: String, confirm: Boolean): Pair<Int, org.json.JSONObject> {
+                val st = _uiState.value
+                return when (key) {
+                    "theme" -> {
+                        val m = ThemeMode.entries.firstOrNull { it.name.equals(value.trim(), true) }
+                            ?: return errJson(400, "theme must be dark|light|system")
+                        mainHandler.post { setThemeMode(m) }
+                        okJson { put("key", key); put("value", m.name.lowercase()) }
+                    }
+                    "language" -> {
+                        val l = AppLanguage.fromCode(value.trim().lowercase())
+                        mainHandler.post { setAppLanguage(l) }
+                        okJson { put("key", key); put("value", l.code) }
+                    }
+                    "workspace" -> {
+                        val cwd = value.trim()
+                        if (cwd.isEmpty()) return errJson(400, "workspace path cannot be empty")
+                        mainHandler.post { updateWorkspaceAndDirs(cwd, st.additionalDirs) }
+                        okJson { put("key", key); put("value", cwd) }
+                    }
+                    "add_dirs" -> {
+                        val dirs = value.split('\n', ',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                        mainHandler.post { updateWorkspaceAndDirs(st.workspaceCwd, dirs) }
+                        okJson { put("key", key); put("value", org.json.JSONArray(dirs)) }
+                    }
+                    "auto_approve" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        prefs.autoApprovePermissions = b
+                        _uiState.update { it.copy(autoApprove = b) }
+                        okJson { put("key", key); put("value", b); put("restartRequired", true) }
+                    }
+                    "sandbox" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        prefs.enableTerminalSandbox = b
+                        okJson { put("key", key); put("value", b); put("restartRequired", true) }
+                    }
+                    "proxy" -> {
+                        val p = value.trim()
+                        prefs.proxyUrl = p
+                        _uiState.update { it.copy(proxyUrl = p) }
+                        okJson { put("key", key); put("value", p); put("restartRequired", true) }
+                    }
+                    "default_agent" -> {
+                        val a = value.trim()
+                        prefs.defaultAgent = a
+                        _settingsState.update { it.copy(defaultAgent = a) }
+                        okJson { put("key", key); put("value", a); put("restartRequired", true) }
+                    }
+                    "gcp_project" -> {
+                        val g = value.trim()
+                        prefs.gcpProject = g
+                        _uiState.update { it.copy(gcpProject = g) }
+                        okJson { put("key", key); put("value", g); put("restartRequired", true) }
+                    }
+                    "gcp_location" -> {
+                        val g = value.trim().ifEmpty { "global" }
+                        prefs.gcpLocation = g
+                        _uiState.update { it.copy(gcpLocation = g) }
+                        okJson { put("key", key); put("value", g); put("restartRequired", true) }
+                    }
+                    "dynamic_color" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        mainHandler.post { setUseDynamicColor(b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "super_island" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        mainHandler.post { setAlwaysShowSuperIsland(b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "context_indicator" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        mainHandler.post { setShowContextIndicator(b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "auto_expand_thinking" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        mainHandler.post { setAutoExpandThinking(b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "auto_keep_accessibility" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        prefs.autoKeepAccessibility = b
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "overlay_conflict" -> {
+                        val parts = value.trim().lowercase().split(':', limit = 2)
+                        val targetMode = if (parts.size == 2) {
+                            if (parts[0] == "root") ExecutionMode.ROOT else ExecutionMode.NORMAL
+                        } else st.mode
+                        val rawPol = parts.last()
+                        val pol = OverlayConflictMode.entries.firstOrNull { it.name.equals(rawPol, true) }
+                            ?: return errJson(400, "overlay_conflict must be warn_close|passthrough (optional normal:/root: prefix)")
+                        prefs.setOverlayConflictMode(targetMode, pol)
+                        if (targetMode == st.mode) {
+                            _uiState.update { it.copy(overlayConflictMode = pol) }
+                        }
+                        okJson { put("key", key); put("mode", targetMode.name.lowercase()); put("value", pol.name.lowercase()) }
+                    }
+                    "voice_trigger" -> {
+                        val vm = VoiceTriggerMode.entries.firstOrNull { it.name.equals(value.trim(), true) }
+                            ?: return errJson(400, "voice_trigger must be hold_to_talk|tap_to_toggle")
+                        mainHandler.post { setVoiceTriggerMode(vm) }
+                        okJson { put("key", key); put("value", vm.name.lowercase()) }
+                    }
+                    "group_sessions" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        prefs.groupSessionsByWorkspace = b
+                        _uiState.update { it.copy(groupSessionsByWorkspace = b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "particle" -> {
+                        val next = AppSelfBridge.applyParticlePatch(prefs.particleConfig, value)
+                        mainHandler.post { setParticleConfig(next) }
+                        okJson { put("key", key); put("scope", next.scope.name.lowercase()); put("presetId", next.presetId) }
+                    }
+                    "palette" -> {
+                        val raw = value.trim()
+                        val isDarkTarget = when {
+                            raw.startsWith("light:", true) -> false
+                            raw.startsWith("dark:", true) -> true
+                            raw.startsWith("{") -> runCatching { org.json.JSONObject(raw).optString("mode") }.getOrDefault("").equals("dark", true)
+                            else -> st.themeMode != ThemeMode.LIGHT
+                        }
+                        val payload = if (raw.startsWith("light:", true) || raw.startsWith("dark:", true)) {
+                            raw.substringAfter(':')
+                        } else raw
+                        val curPal = if (isDarkTarget) prefs.darkPalette else prefs.lightPalette
+                        val nextPal = AppSelfBridge.parsePalettePatch(curPal, payload)
+                        mainHandler.post {
+                            if (isDarkTarget) setDarkPalette(nextPal) else setLightPalette(nextPal)
+                        }
+                        okJson { put("key", key); put("mode", if (isDarkTarget) "dark" else "light"); put("presetId", nextPal.presetId) }
+                    }
+                    "model" -> {
+                        val opt = st.configOptions.firstOrNull {
+                            it.category == "model" || it.id.contains("model", ignoreCase = true)
+                        } ?: return errJson(400, "No active model config option available")
+                        val target = value.trim()
+                        if (target.isEmpty()) return errJson(400, "Missing model value")
+                        mainHandler.post { setConfigOption(opt.id, target) }
+                        okJson { put("key", key); put("optionId", opt.id); put("value", target) }
+                    }
+                    "effort" -> {
+                        val opt = st.configOptions.firstOrNull {
+                            it.category == "thought_level" || it.id.contains("effort", ignoreCase = true) || it.id.contains("reasoning", ignoreCase = true)
+                        } ?: return errJson(400, "No active effort config option available")
+                        val target = value.trim().lowercase()
+                        mainHandler.post { setConfigOption(opt.id, target) }
+                        okJson { put("key", key); put("optionId", opt.id); put("value", target) }
+                    }
+                    "api_key_add" -> {
+                        val obj = runCatching { org.json.JSONObject(value) }.getOrNull()
+                            ?: return errJson(400, "api_key_add expects JSON {\"name\":\"...\",\"key\":\"...\",\"select\":true}")
+                        val name = obj.optString("name", "").trim()
+                        val rawKey = obj.optString("key", "").trim()
+                        val select = obj.optBoolean("select", false)
+                        if (rawKey.isEmpty()) return errJson(400, "Missing key field")
+                        mainHandler.post {
+                            addSavedApiKey(name, rawKey)
+                            if (select) {
+                                prefs.apiKey = rawKey
+                                _uiState.update { it.copy(apiKey = rawKey) }
+                            }
+                        }
+                        okJson {
+                            put("key", key)
+                            put("name", name)
+                            put("masked", AppSelfBridge.maskSecret(rawKey))
+                            put("selected", select)
+                            if (select) put("restartRequired", true)
+                        }
+                    }
+                    "api_key_select" -> {
+                        val id = value.trim()
+                        if (id.equals("clear", true) || id.isEmpty()) {
+                            prefs.apiKey = ""
+                            _uiState.update { it.copy(apiKey = "") }
+                            return okJson { put("key", key); put("cleared", true); put("restartRequired", true) }
+                        }
+                        val found = prefs.savedApiKeys.firstOrNull { it.id == id || it.name == id }
+                            ?: return errJson(404, "Saved API key not found: $id")
+                        prefs.apiKey = found.key
+                        _uiState.update { it.copy(apiKey = found.key) }
+                        okJson {
+                            put("key", key)
+                            put("id", found.id)
+                            put("name", found.name)
+                            put("masked", AppSelfBridge.maskSecret(found.key))
+                            put("restartRequired", true)
+                        }
+                    }
+                    "api_key_delete" -> {
+                        if (!confirm) return errJson(400, "CONFIRM_REQUIRED: api_key_delete requires confirm=true.")
+                        val id = value.trim()
+                        val found = prefs.savedApiKeys.firstOrNull { it.id == id }
+                            ?: return errJson(404, "Saved API key not found: $id")
+                        mainHandler.post { deleteSavedApiKey(found.id) }
+                        okJson { put("key", key); put("deletedId", found.id); put("name", found.name) }
+                    }
+                    else -> errJson(400, "Unknown setting key: $key")
+                }
+            }
+
+            override fun listAccountsJson(): org.json.JSONObject {
+                val st = _uiState.value
+                val arr = org.json.JSONArray()
+                st.savedAccounts.forEach { a ->
+                    arr.put(org.json.JSONObject().apply {
+                        put("id", a.id)
+                        put("displayName", a.displayName)
+                        put("email", a.email)
+                        put("tierName", a.tierName)
+                        put("active", a.id == st.activeAccountId)
+                        put("lastUsedMs", a.lastUsedMs)
+                    })
+                }
+                return org.json.JSONObject().apply {
+                    put("activeAccountId", st.activeAccountId)
+                    put("accounts", arr)
+                }
+            }
+
+            override fun accountAction(sub: String, id: String, confirm: Boolean): Pair<Int, org.json.JSONObject> {
+                return when (sub) {
+                    "switch" -> {
+                        val found = prefs.savedAccounts.firstOrNull { it.id == id || it.email.equals(id, true) }
+                            ?: return errJson(404, "Saved account not found: $id")
+                        mainHandler.post { switchToSavedAccount(found.id) }
+                        okJson { put("switchedTo", found.id); put("email", found.email) }
+                    }
+                    "delete" -> {
+                        val found = prefs.savedAccounts.firstOrNull { it.id == id || it.email.equals(id, true) }
+                            ?: return errJson(404, "Saved account not found: $id")
+                        mainHandler.post { deleteSavedAccount(found.id) }
+                        okJson { put("deleted", found.id); put("email", found.email) }
+                    }
+                    "logout" -> {
+                        mainHandler.post { logoutAccount() }
+                        okJson { put("loggedOut", true) }
+                    }
+                    else -> errJson(400, "Unknown account sub-action: $sub")
+                }
+            }
+
+            override fun listSessionsJson(): org.json.JSONObject {
+                val st = _uiState.value
+                val arr = org.json.JSONArray()
+                st.sessions.take(50).forEach { s ->
+                    arr.put(org.json.JSONObject().apply {
+                        put("sessionId", s.sessionId)
+                        put("title", s.title)
+                        put("cwd", s.cwd)
+                        put("pinned", s.isPinned)
+                        put("isCurrent", s.sessionId == st.currentSessionId)
+                        put("updatedAt", s.updatedAt ?: "")
+                    })
+                }
+                return org.json.JSONObject().apply {
+                    put("total", st.sessions.size)
+                    put("sessions", arr)
+                }
+            }
+
+            override fun sessionAction(
+                sub: String,
+                id: String,
+                title: String,
+                pinned: Boolean?,
+                confirm: Boolean
+            ): Pair<Int, org.json.JSONObject> {
+                if (id.isEmpty()) return errJson(400, "Missing session id")
+                return when (sub) {
+                    "pin" -> {
+                        val curPinned = id in prefs.pinnedSessionIds
+                        val want = pinned ?: !curPinned
+                        mainHandler.post {
+                            if (want != (id in prefs.pinnedSessionIds)) {
+                                togglePinSession(id)
+                            }
+                        }
+                        okJson { put("sessionId", id); put("pinned", want) }
+                    }
+                    "rename" -> {
+                        mainHandler.post { renameSession(id, title) }
+                        okJson { put("sessionId", id); put("title", title.trim()) }
+                    }
+                    "delete" -> {
+                        mainHandler.post { deleteSession(id) }
+                        okJson { put("deletedSessionId", id) }
+                    }
+                    else -> errJson(400, "Unknown session sub-action: $sub")
+                }
+            }
+
+            override fun cleanStorage(selected: Set<CleanupCategory>, onResult: (CleanupResult) -> Unit) {
+                clearSelectedStorage(
+                    selected = selected,
+                    onRestartApp = {},
+                    onComplete = onResult
+                )
+            }
+
+            override fun engineAction(sub: String, targetMode: ExecutionMode?) {
+                when (sub) {
+                    "restart" -> connectAndReady(force = true)
+                    "connect" -> connectAndReady()
+                    "stop" -> stopEngine()
+                    "mode" -> if (targetMode != null) switchMode(targetMode)
+                }
+            }
+
+            override fun logsJson(tail: Int): org.json.JSONObject {
+                val redactedLogs = client.logs.value.takeLast(tail).map { DiagnosticsHelper.redact(it) }
+                return org.json.JSONObject().apply {
+                    put("lastCrash", DiagnosticsHelper.redact(DiagnosticsHelper.readPendingCrash(getApplication())))
+                    put("runtimeLogs", org.json.JSONArray(redactedLogs))
+                }
+            }
+        }
     }
 }

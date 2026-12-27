@@ -158,6 +158,65 @@ class PhoneMcpHandler(
                 put("required", JSONArray().put("status").put("detail"))
             })
         })
+        put(JSONObject().apply {
+            put("name", "app_self")
+            put("description", "Inspect and control Antigravity itself (live settings, theme/palette/particles, language, model/effort, workspace, proxy, storage breakdown, cleanup, saved accounts metadata, sessions pin/rename/delete, redacted logs, engine restart/stop/mode switch, open Settings tab, toast). Never returns raw OAuth tokens or API keys. High-impact actions (clean non-cache, account delete/logout, session delete, api_key_delete) require confirm=true.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("action", JSONObject().apply {
+                        put("type", "string")
+                        put("enum", JSONArray(listOf("status", "set", "storage", "clean", "accounts", "account", "sessions", "session", "logs", "engine", "ui")))
+                        put("description", "Self-control action.")
+                    })
+                    put("sub", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Sub-action for account (switch|delete|logout), session (pin|rename|delete), engine (restart|stop|connect|mode), ui (open-settings|toast).")
+                    })
+                    put("key", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Setting key for action=set (theme|language|workspace|add_dirs|auto_approve|sandbox|proxy|default_agent|gcp_project|gcp_location|dynamic_color|super_island|context_indicator|auto_expand_thinking|auto_keep_accessibility|overlay_conflict|voice_trigger|group_sessions|particle|palette|model|effort|api_key_add|api_key_delete|api_key_select).")
+                    })
+                    put("value", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Value for action=set (or mode normal|root for engine sub=mode).")
+                    })
+                    put("id", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Target account/session/key id.")
+                    })
+                    put("title", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "New title for session sub=rename.")
+                    })
+                    put("pinned", JSONObject().apply {
+                        put("type", "boolean")
+                        put("description", "Pin state for session sub=pin.")
+                    })
+                    put("cats", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Comma-separated cleanup categories for action=clean (cache|sessions|accounts|root_env|cli_kernel|all). Never touches /sdcard.")
+                    })
+                    put("confirm", JSONObject().apply {
+                        put("type", "boolean")
+                        put("description", "Required true for destructive actions.")
+                    })
+                    put("tab", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Settings tab index 0..5 for ui sub=open-settings.")
+                    })
+                    put("tail", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Line count for action=logs (default 40).")
+                    })
+                    put("msg", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Toast message for ui sub=toast.")
+                    })
+                })
+                put("required", JSONArray().put("action"))
+            })
+        })
     }
 
     private fun dispatchTool(name: String, args: JSONObject): JSONObject {
@@ -179,6 +238,7 @@ class PhoneMcpHandler(
             server.updateIslandForMcp(st, dt, pg)
             textResult("OK island status=$st progress=$pg")
         }
+        "app_self" -> AppSelfBridge.handleMcp(context, args)
         "phone_act" -> {
             val stepsArr = args.optJSONArray("steps") ?: JSONArray()
             val returnMode = args.optString("return_mode", "tree").lowercase()

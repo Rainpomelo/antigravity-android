@@ -13,7 +13,11 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -3426,63 +3430,117 @@ fun ModelDropdownPopup(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
                             )
                         } else {
-                            modelOpt.choices.forEach { ch ->
-                                val selected = ch.value == modelOpt.currentValue
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (selected) {
-                                                c.accentContainer.copy(alpha = if (c.isDark) 0.85f else 0.72f)
-                                            } else {
-                                                Color.Transparent
-                                            }
-                                        )
-                                        .appleSpringPress(pressedScale = 0.96f) {
-                                            if (!selected) {
-                                                onSelectOption(modelOpt.id, ch.value)
-                                            }
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(end = 6.dp)
-                                    ) {
-                                        Text(
-                                            text = ch.name,
-                                            fontSize = 13.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (selected) c.onAccentContainer else c.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (ch.description.isNotBlank()) {
-                                            Text(
-                                                text = ch.description,
-                                                fontSize = 10.5.sp,
-                                                color = if (selected) {
-                                                    c.onAccentContainer.copy(alpha = 0.78f)
-                                                } else {
-                                                    c.textMuted
-                                                },
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
+                            var optimisticModelVal by remember(modelOpt.currentValue) {
+                                mutableStateOf(modelOpt.currentValue)
+                            }
+                            val selectedIdx = modelOpt.choices.indexOfFirst { it.value == optimisticModelVal }
+                            val rowBounds = remember(modelOpt.choices.size) {
+                                mutableStateMapOf<Int, Pair<Float, Float>>()
+                            }
+                            val targetBounds = if (selectedIdx >= 0) rowBounds[selectedIdx] else null
+                            val pillY by animateFloatAsState(
+                                targetValue = targetBounds?.first ?: 0f,
+                                animationSpec = spring(dampingRatio = 0.74f, stiffness = 480f),
+                                label = "modelDropPillY"
+                            )
+                            val pillH by animateFloatAsState(
+                                targetValue = targetBounds?.second ?: 0f,
+                                animationSpec = spring(dampingRatio = 0.74f, stiffness = 480f),
+                                label = "modelDropPillH"
+                            )
+                            val pillAlpha by animateFloatAsState(
+                                targetValue = if (targetBounds != null && targetBounds.second > 0f) 1f else 0f,
+                                animationSpec = tween(140),
+                                label = "modelDropPillAlpha"
+                            )
 
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = c.onAccentContainer,
-                                            modifier = Modifier.size(14.dp)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                // Single GPU-accelerated sliding highlight pill glides between models with spring physics
+                                if (pillH > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(with(density) { pillH.toDp() })
+                                            .graphicsLayer {
+                                                translationY = pillY
+                                                alpha = pillAlpha
+                                            }
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                c.accentContainer.copy(alpha = if (c.isDark) 0.85f else 0.72f)
+                                            )
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                                ) {
+                                    modelOpt.choices.forEachIndexed { idx, ch ->
+                                        val selected = ch.value == optimisticModelVal
+                                        val textColor by animateColorAsState(
+                                            targetValue = if (selected) c.onAccentContainer else c.textPrimary,
+                                            animationSpec = tween(150),
+                                            label = "modelRowText"
                                         )
+                                        val descColor by animateColorAsState(
+                                            targetValue = if (selected) {
+                                                c.onAccentContainer.copy(alpha = 0.78f)
+                                            } else {
+                                                c.textMuted
+                                            },
+                                            animationSpec = tween(150),
+                                            label = "modelRowDesc"
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .onPlaced { coords ->
+                                                    rowBounds[idx] = coords.positionInParent().y to coords.size.height.toFloat()
+                                                }
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .appleSpringPress(pressedScale = 0.98f) {
+                                                    if (!selected) {
+                                                        optimisticModelVal = ch.value
+                                                        onSelectOption(modelOpt.id, ch.value)
+                                                    }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(end = 6.dp)
+                                            ) {
+                                                Text(
+                                                    text = ch.name,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = textColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (ch.description.isNotBlank()) {
+                                                    Text(
+                                                        text = ch.description,
+                                                        fontSize = 10.5.sp,
+                                                        color = descColor,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+
+                                            // Fixed 18dp slot prevents text jitter when check badge springs in/out
+                                            Box(
+                                                modifier = Modifier.size(18.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                AgyAnimatedCheck(visible = selected, size = 16.dp)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -5598,10 +5656,12 @@ fun AccountQuotaSheet(
     quota: QuotaSummary,
     mode: ExecutionMode,
     onRefresh: () -> Unit,
+    onOpenSignIn: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val c = agyColors()
     val maxHeightDp = (LocalConfiguration.current.screenHeightDp * 0.85f).dp
+    val isSignedIn = profile.email.isNotBlank() || profile.displayName.isNotBlank()
 
     AppleBottomSheet(
         onDismiss = onDismiss,
@@ -5659,6 +5719,7 @@ fun AccountQuotaSheet(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(20.dp))
                         .background(c.surfaceElevated)
+                        .then(if (!isSignedIn) Modifier.clickable { onOpenSignIn() } else Modifier)
                         .padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -5710,7 +5771,7 @@ fun AccountQuotaSheet(
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = if (mode == ExecutionMode.ROOT) "ROOT" else trUi("普通", "Normal"),
+                            text = if (mode == ExecutionMode.ROOT) "ROOT" else trUi("普通", "Standard"),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (mode == ExecutionMode.ROOT) c.onAccentContainer else c.textSecondary
@@ -5718,16 +5779,25 @@ fun AccountQuotaSheet(
                     }
                 }
 
-                if (!quota.error.isNullOrBlank()) {
+                if (isSignedIn && !quota.error.isNullOrBlank()) {
                     Text(
-                        text = trUi("额度拉取提示：${quota.error}", "Quota notice: ${quota.error}"),
+                        text = quota.error,
                         fontSize = 12.sp,
                         color = c.amber,
                         modifier = Modifier.padding(horizontal = 4.dp)
                     )
                 }
 
-                if (quota.groups.isEmpty()) {
+                if (!isSignedIn) {
+                    Button(
+                        onClick = onOpenSignIn,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Text(trUi("登录 Google 账号", "Sign in with Google"), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    }
+                } else if (quota.groups.isEmpty()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

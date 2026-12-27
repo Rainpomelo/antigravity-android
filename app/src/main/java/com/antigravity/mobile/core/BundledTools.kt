@@ -52,6 +52,9 @@ object BundledTools {
         }
         ensureSymlink(phoneCtlBin, File(libDir, "libphonectl.so"))
 
+        val xdgOpenFile = File(binDir, "xdg-open")
+        writeIfChanged(xdgOpenFile, buildXdgOpenScript(), executable = true)
+
         val staleBashEnv = File(binDir, ".bash_env")
         if (staleBashEnv.exists()) {
             runCatching { staleBashEnv.delete() }
@@ -78,11 +81,21 @@ object BundledTools {
         runCatching {
             val geminiDir = File(homeDir, ".gemini").apply { mkdirs() }
             val agentsFile = File(geminiDir, "AGENTS.md")
-            if (agentsFile.exists() && agentsFile.readText(Charsets.UTF_8).isNotBlank()) {
+            if (!agentsFile.exists() || agentsFile.readText(Charsets.UTF_8).isBlank()) {
+                agentsFile.writeText(NORMAL_DEFAULT_AGENTS_MD, Charsets.UTF_8)
                 return
             }
-            agentsFile.writeText(NORMAL_DEFAULT_AGENTS_MD, Charsets.UTF_8)
+            val cur = agentsFile.readText(Charsets.UTF_8)
+            if (!cur.contains(SELF_CONTROL_DOC_MARKER)) {
+                agentsFile.writeText(cur.trimEnd() + "\n\n" + SELF_CONTROL_DOC_SECTION, Charsets.UTF_8)
+            }
         }
+    }
+
+    fun ensureSelfControlDocStageFile(context: Context): File {
+        val stageFile = File(context.filesDir, "agy-self-doc.md")
+        writeIfChanged(stageFile, SELF_CONTROL_DOC_SECTION, executable = false)
+        return stageFile
     }
 
     fun ensurePhoneCtlStageFile(context: Context): File {
@@ -92,9 +105,16 @@ object BundledTools {
         return stageFile
     }
 
+    fun ensureXdgOpenStageFile(context: Context): File {
+        val stageFile = File(context.filesDir, "xdg-open")
+        writeIfChanged(stageFile, buildXdgOpenScript(), executable = true)
+        return stageFile
+    }
+
     fun rootToolsInitShellSnippet(context: Context, shellEscape: (String) -> String): String {
         val libDir = context.applicationInfo.nativeLibraryDir
         val phoneCtlStage = ensurePhoneCtlStageFile(context)
+        val xdgOpenStage = ensureXdgOpenStageFile(context)
         val pairs = buildList {
             DIRECT_TOOLS.forEach { (cmdName, soName) ->
                 add(cmdName to File(libDir, soName).absolutePath)
@@ -111,11 +131,62 @@ object BundledTools {
         }
         val phoneCtlSrc = shellEscape(phoneCtlStage.absolutePath)
         val phoneCtlDst = shellEscape("/data/adb/agy-root/bin/phone-ctl")
-        val stamp = "$libDir:${buildPhoneCtlScript("/data/adb/agy-root/bin/bash").hashCode()}"
+        val xdgSrc = shellEscape(xdgOpenStage.absolutePath)
+        val xdgDst = shellEscape("/data/adb/agy-root/bin/xdg-open")
+        val selfDocStage = ensureSelfControlDocStageFile(context)
+        val selfDocSrc = shellEscape(selfDocStage.absolutePath)
+        val rootAgentsDst = shellEscape("/data/adb/agy-root/.gemini/AGENTS.md")
+        val selfDocMarkerEsc = shellEscape(SELF_CONTROL_DOC_MARKER)
+        val stamp = "$libDir:${buildPhoneCtlScript("/data/adb/agy-root/bin/bash").hashCode()}:${buildXdgOpenScript().hashCode()}:${SELF_CONTROL_DOC_SECTION.hashCode()}"
         val stampEsc = shellEscape(stamp)
         val stampFile = shellEscape("/data/adb/agy-root/bin/.tools_stamp")
-        return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; printf '%s' $stampEsc > $stampFile; fi"
+        val selfDocSnippet = "if [ -f $selfDocSrc ]; then mkdir -p /data/adb/agy-root/.gemini; if [ ! -f $rootAgentsDst ]; then cp -f $selfDocSrc $rootAgentsDst; elif ! grep -qF $selfDocMarkerEsc $rootAgentsDst 2>/dev/null; then printf '\\n\\n' >> $rootAgentsDst && cat $selfDocSrc >> $rootAgentsDst; fi; fi"
+        return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi"
     }
+
+    private fun buildXdgOpenScript(): String = """
+#!/system/bin/sh
+URL="${'$'}{1:-}"
+[ -z "${'$'}URL" ] && exit 1
+
+SCRIPT_DIR="${'$'}(cd "${'$'}(dirname "${'$'}0")" 2>/dev/null && pwd || echo "")"
+EP_FILE="${'$'}{AGY_PHONE_CTL_EP:-/data/data/com.antigravity.mobile/cache/phone_ctl_endpoint.json}"
+if [ -n "${'$'}{AGY_JQ:-}" ] && [ -x "${'$'}AGY_JQ" ]; then
+  JQ="${'$'}AGY_JQ"
+elif [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/jq" ]; then
+  JQ="${'$'}SCRIPT_DIR/jq"
+elif command -v jq >/dev/null 2>&1; then
+  JQ="${'$'}(command -v jq)"
+else
+  JQ=""
+fi
+
+if command -v curl >/dev/null 2>&1; then
+  CURL="${'$'}(command -v curl)"
+else
+  CURL="/system/bin/curl"
+fi
+
+if [ -f "${'$'}EP_FILE" ] && [ -n "${'$'}JQ" ] && [ -x "${'$'}CURL" ]; then
+  PORT="${'$'}("${'$'}JQ" -r '.port // empty' "${'$'}EP_FILE" 2>/dev/null || true)"
+  TOKEN="${'$'}("${'$'}JQ" -r '.token // empty' "${'$'}EP_FILE" 2>/dev/null || true)"
+  if [ -n "${'$'}PORT" ] && [ -n "${'$'}TOKEN" ]; then
+    ENC="${'$'}("${'$'}JQ" -rn --arg v "${'$'}URL" '${'$'}v|@uri' 2>/dev/null || true)"
+    if [ -n "${'$'}ENC" ]; then
+      CODE="${'$'}("${'$'}CURL" -sS --noproxy '127.0.0.1,localhost' -m 3 -o /dev/null -w "%{http_code}" -X POST -H "X-Agy-Token: ${'$'}TOKEN" "http://127.0.0.1:${'$'}PORT/url?uri=${'$'}ENC" 2>/dev/null || echo 000)"
+      if [ "${'$'}CODE" = "200" ]; then
+        exit 0
+      fi
+    fi
+  fi
+fi
+
+printf '%s\n' "${'$'}URL" >&2
+if [ "${'$'}(id -u 2>/dev/null || echo 1)" -eq 0 ]; then
+  /system/bin/am start -a android.intent.action.VIEW -d "${'$'}URL" >/dev/null 2>&1 || true
+fi
+exit 0
+""".trimStart()
 
     private fun buildPhoneCtlScript(bashPath: String): String = """
 #!$bashPath
@@ -180,14 +251,14 @@ read_ep() {
 
 api_get() {
   read_ep
-  "${'$'}CURL" -sS -w "\n%{http_code}" -H "X-Agy-Token: ${'$'}TOKEN" "http://127.0.0.1:${'$'}PORT${'$'}1"
+  "${'$'}CURL" -sS --noproxy '127.0.0.1,localhost' -w "\n%{http_code}" -H "X-Agy-Token: ${'$'}TOKEN" "http://127.0.0.1:${'$'}PORT${'$'}1"
 }
 
 api_post() {
   read_ep
   local path="${'$'}1"
   local body="${'$'}{2:-}"
-  "${'$'}CURL" -sS -w "\n%{http_code}" -X POST -H "X-Agy-Token: ${'$'}TOKEN" -H "Content-Type: text/plain; charset=utf-8" --data-binary "${'$'}body" "http://127.0.0.1:${'$'}PORT${'$'}path"
+  "${'$'}CURL" -sS --noproxy '127.0.0.1,localhost' -w "\n%{http_code}" -X POST -H "X-Agy-Token: ${'$'}TOKEN" -H "Content-Type: text/plain; charset=utf-8" --data-binary "${'$'}body" "http://127.0.0.1:${'$'}PORT${'$'}path"
 }
 
 split_resp() {
@@ -1052,6 +1123,86 @@ case "${'$'}CMD" in
     split_resp "${'$'}resp"
     echo "${'$'}RESP_BODY"
     ;;
+  self)
+    sub_act="${'$'}{ARGS[1]:-status}"
+    confirm_q=""
+    filtered_args=()
+    for tok in "${'$'}{ARGS[@]:2}"; do
+      if [ "${'$'}tok" = "--confirm" ]; then
+        confirm_q="&confirm=true"
+      else
+        filtered_args+=("${'$'}tok")
+      fi
+    done
+    case "${'$'}sub_act" in
+      status|storage|accounts|sessions)
+        resp=${'$'}(api_get "/self/${'$'}sub_act") || die "self ${'$'}sub_act failed"
+        ;;
+      logs)
+        lt="${'$'}{filtered_args[0]:-40}"
+        resp=${'$'}(api_get "/self/logs?tail=${'$'}lt") || die "self logs failed"
+        ;;
+      set)
+        sk="${'$'}{filtered_args[0]:-}"
+        sv="${'$'}{filtered_args[1]:-}"
+        [ -n "${'$'}sk" ] || die "Usage: phone-ctl self set <key> <value> [--confirm]"
+        e_k=${'$'}(url_enc "${'$'}sk")
+        resp=${'$'}(api_post "/self/set?key=${'$'}e_k${'$'}confirm_q" "${'$'}sv") || die "self set failed"
+        ;;
+      clean)
+        scats="${'$'}{filtered_args[0]:-}"
+        [ -n "${'$'}scats" ] || die "Usage: phone-ctl self clean <cache|sessions|accounts|root_env|cli_kernel|all> [--confirm]"
+        e_c=${'$'}(url_enc "${'$'}scats")
+        resp=${'$'}(api_post "/self/clean?cats=${'$'}e_c${'$'}confirm_q" "") || die "self clean failed"
+        ;;
+      account)
+        asub="${'$'}{filtered_args[0]:-}"
+        aid="${'$'}{filtered_args[1]:-}"
+        e_s=${'$'}(url_enc "${'$'}asub")
+        e_i=${'$'}(url_enc "${'$'}aid")
+        resp=${'$'}(api_post "/self/account?sub=${'$'}e_s&id=${'$'}e_i${'$'}confirm_q" "") || die "self account failed"
+        ;;
+      session)
+        ssub="${'$'}{filtered_args[0]:-}"
+        sid="${'$'}{filtered_args[1]:-}"
+        sval="${'$'}{filtered_args[2]:-}"
+        e_s=${'$'}(url_enc "${'$'}ssub")
+        e_i=${'$'}(url_enc "${'$'}sid")
+        if [ "${'$'}ssub" = "pin" ]; then
+          e_p=${'$'}(url_enc "${'$'}sval")
+          resp=${'$'}(api_post "/self/session?sub=${'$'}e_s&id=${'$'}e_i&pinned=${'$'}e_p${'$'}confirm_q" "") || die "self session failed"
+        else
+          e_t=${'$'}(url_enc "${'$'}sval")
+          resp=${'$'}(api_post "/self/session?sub=${'$'}e_s&id=${'$'}e_i&title=${'$'}e_t${'$'}confirm_q" "") || die "self session failed"
+        fi
+        ;;
+      engine)
+        esub="${'$'}{filtered_args[0]:-}"
+        eval_arg="${'$'}{filtered_args[1]:-}"
+        e_s=${'$'}(url_enc "${'$'}esub")
+        e_v=${'$'}(url_enc "${'$'}eval_arg")
+        resp=${'$'}(api_post "/self/engine?sub=${'$'}e_s&value=${'$'}e_v" "") || die "self engine failed"
+        ;;
+      ui)
+        usub="${'$'}{filtered_args[0]:-}"
+        uval="${'$'}{filtered_args[1]:-}"
+        e_s=${'$'}(url_enc "${'$'}usub")
+        if [ "${'$'}usub" = "open-settings" ]; then
+          e_t=${'$'}(url_enc "${'$'}{uval:-0}")
+          resp=${'$'}(api_post "/self/ui?sub=${'$'}e_s&tab=${'$'}e_t" "") || die "self ui failed"
+        else
+          e_m=${'$'}(url_enc "${'$'}uval")
+          resp=${'$'}(api_post "/self/ui?sub=${'$'}e_s&msg=${'$'}e_m" "") || die "self ui failed"
+        fi
+        ;;
+      *)
+        die "Usage: phone-ctl self <status|set|storage|clean|accounts|account|sessions|session|logs|engine|ui>"
+        ;;
+    esac
+    split_resp "${'$'}resp"
+    printf '%s\n' "${'$'}RESP_BODY"
+    [ "${'$'}RESP_CODE" -lt 400 ] 2>/dev/null || exit 1
+    ;;
   *)
     cat << 'EOF'
 phone-ctl commands:
@@ -1073,9 +1224,29 @@ phone-ctl commands:
   sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>
   batch [--with-tree | --with-shot] [--wait <ms>] [--vd] "<step1>" "<step2>" ...
   island <short_status> <detail> [progress]
+  self <status|set|storage|clean|accounts|account|sessions|session|logs|engine|ui> [--confirm]
 EOF
     ;;
 esac
+""".trimStart()
+
+    private const val SELF_CONTROL_DOC_MARKER = "<!-- agy-self-control -->"
+
+    private val SELF_CONTROL_DOC_SECTION = """
+$SELF_CONTROL_DOC_MARKER
+## App Self-Control (`phone-ctl self` / MCP `app_self`)
+
+You have direct live control over Antigravity Android itself (never echoes raw OAuth tokens or API keys, never touches `/sdcard` during cleanup):
+- `phone-ctl self status` — inspect version, mode, engine state, active model/session, all settings, masked API keys, accounts count, and overlay/accessibility state.
+- `phone-ctl self set <key> <value> [--confirm]` — live-update settings: `theme` (`dark|light|system`), `language` (`system|zh|en`), `workspace`, `add_dirs`, `auto_approve`, `sandbox`, `proxy`, `default_agent`, `gcp_project`, `gcp_location`, `dynamic_color`, `super_island`, `context_indicator`, `auto_expand_thinking`, `auto_keep_accessibility`, `overlay_conflict` (`warn_close|passthrough`), `voice_trigger` (`hold_to_talk|tap_to_toggle`), `group_sessions`, `particle` (`off|welcome|all` or JSON), `palette` (`light:<preset>`/`dark:<preset>` or JSON), `model`, `effort`, `api_key_add` (JSON `{name,key,select}`), `api_key_select` (`<id>` or `clear`), `api_key_delete` (`<id> --confirm`).
+- `phone-ctl self storage` — measure app-owned storage breakdown per category.
+- `phone-ctl self clean <cache|sessions|accounts|root_env|cli_kernel|all> [--confirm]` — clean internal storage (`cache` needs no confirm; all others require `--confirm`; restart-requiring wipes return OK first and restart ~1s later).
+- `phone-ctl self accounts` / `phone-ctl self account <switch|delete|logout> [id] [--confirm]` — manage saved accounts (`delete`/`logout` require `--confirm`).
+- `phone-ctl self sessions` / `phone-ctl self session <pin|rename|delete> <id> [value] [--confirm]` — manage conversations (`delete` requires `--confirm`).
+- `phone-ctl self logs [tail]` — read redacted runtime logs + last crash report.
+- `phone-ctl self engine <restart|stop|connect|mode> [normal|root]` — scheduled ~1s later so the current tool call finishes cleanly.
+- `phone-ctl self ui <open-settings [0..5] | toast "<msg>">` — open Settings tab or show a brief toast.
+- MCP equivalent: `app_self` with matching JSON parameters (`action`, `sub`, `key`, `value`, `id`, `title`, `pinned`, `cats`, `confirm`, `tab`, `tail`, `msg`).
 """.trimStart()
 
     private val NORMAL_DEFAULT_AGENTS_MD = """
@@ -1114,5 +1285,7 @@ In Normal User Mode, `phone-ctl` operates the main screen via Antigravity's fore
 ### Strict Safety Red Lines
 - **NEVER** tap Final Payment / Pay Now / Submit Order / Confirm Transfer / Send Message / Delete / Uninstall / Grant Sensitive Permissions without stopping right before that final action and asking the user to confirm!
 - Never enter passwords, PINs, or solve CAPTCHAs — stop immediately and hand over to the user.
+
+$SELF_CONTROL_DOC_SECTION
 """.trimStart()
 }

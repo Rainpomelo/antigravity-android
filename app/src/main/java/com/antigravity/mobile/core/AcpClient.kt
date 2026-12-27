@@ -1278,6 +1278,237 @@ class AcpClient(private val context: Context) {
         accountTierName = ""
     }
 
+    /**
+     * Silently mirrors only the single OAuth token file to the opposite execution mode
+     * (keeps separate $HOME dirs so root-owned logs/sessions never lock out Normal mode).
+     */
+    suspend fun mirrorAuthToken(fromMode: ExecutionMode): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalToken = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token").absolutePath
+            val rootToken = "/data/adb/agy-root/.gemini/antigravity-cli/antigravity-oauth-token"
+            val myUid = AndroidProcess.myUid()
+            val script = if (fromMode == ExecutionMode.ROOT) {
+                val dstDir = File(ensureNormalHome(), ".gemini/antigravity-cli").absolutePath
+                "if [ -s ${shellEscape(rootToken)} ]; then mkdir -p ${shellEscape(dstDir)} && cp -f ${shellEscape(rootToken)} ${shellEscape(normalToken)} && chown $myUid:$myUid ${shellEscape(normalToken)} && chmod 600 ${shellEscape(normalToken)} && echo MIRROR_OK; fi"
+            } else {
+                val dstDir = "/data/adb/agy-root/.gemini/antigravity-cli"
+                "if [ -s ${shellEscape(normalToken)} ]; then mkdir -p ${shellEscape(dstDir)} && cp -f ${shellEscape(normalToken)} ${shellEscape(rootToken)} && chown 0:0 ${shellEscape(rootToken)} && chmod 600 ${shellEscape(rootToken)} && echo MIRROR_OK; fi"
+            }
+            val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+            val done = p.waitFor(2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!done) {
+                p.destroyForcibly()
+                return@runCatching false
+            }
+            val out = p.inputStream.bufferedReader().readText()
+            p.exitValue() == 0 && out.contains("MIRROR_OK")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * If targetMode lacks a token file, silently mirrors from the opposite mode when available.
+     */
+    suspend fun ensureSharedTokenIfMissing(targetMode: ExecutionMode): Boolean = withContext(Dispatchers.IO) {
+        val normalFile = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token")
+        if (targetMode == ExecutionMode.NORMAL) {
+            if (normalFile.isFile && normalFile.length() > 0L) return@withContext false
+            mirrorAuthToken(ExecutionMode.ROOT)
+        } else {
+            if (!normalFile.isFile || normalFile.length() == 0L) return@withContext false
+            val hasRootToken = runCatching {
+                val p = ProcessBuilder(
+                    "/system/bin/su", "-c",
+                    "test -s /data/adb/agy-root/.gemini/antigravity-cli/antigravity-oauth-token && echo YES || echo NO"
+                ).redirectErrorStream(true).start()
+                val done = p.waitFor(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                if (!done) {
+                    p.destroyForcibly()
+                    return@runCatching true
+                }
+                p.inputStream.bufferedReader().readText().contains("YES")
+            }.getOrDefault(true)
+            if (hasRootToken) false else mirrorAuthToken(ExecutionMode.NORMAL)
+        }
+    }
+
+    suspend fun clearMirroredAuthTokens() = withContext(Dispatchers.IO) {
+        runCatching { File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token").delete() }
+        runCatching {
+            val p = ProcessBuilder(
+                "/system/bin/su", "-c",
+                "rm -f /data/adb/agy-root/.gemini/antigravity-cli/antigravity-oauth-token"
+            ).redirectErrorStream(true).start()
+            if (!p.waitFor(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)) p.destroyForcibly()
+        }
+    }
+
+    suspend fun hasAnyLocalAuthToken(mode: ExecutionMode): Boolean = withContext(Dispatchers.IO) {
+        val normalFile = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token")
+        if (normalFile.isFile && normalFile.length() > 0L) return@withContext true
+        if (mode != ExecutionMode.ROOT) return@withContext false
+        runCatching {
+            val p = ProcessBuilder(
+                "/system/bin/su", "-c",
+                "test -s /data/adb/agy-root/.gemini/antigravity-cli/antigravity-oauth-token && echo YES || echo NO"
+            ).redirectErrorStream(true).start()
+            val done = p.waitFor(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!done) {
+                p.destroyForcibly()
+                return@runCatching false
+            }
+            p.inputStream.bufferedReader().readText().contains("YES")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Checks the newest acp-server log created after sinceMs for safe server-side auth outcome markers.
+     * Never returns raw tokens, emails, or log bodies.
+     */
+    suspend fun readLatestAuthLogMarker(mode: ExecutionMode, sinceMs: Long): String? =
+        withContext(Dispatchers.IO) {
+            val minEpochSec = ((sinceMs - 2500L) / 1000L).coerceAtLeast(0L)
+            val tailText = if (mode == ExecutionMode.ROOT) {
+                runCatching {
+                    val script = """
+                        LOG=$(ls -t /data/adb/agy-root/.gemini/antigravity-cli/log/acp-server-*.log 2>/dev/null | head -n 1)
+                        [ -z "${'$'}LOG" ] && exit 0
+                        MTIME=$(stat -c %Y "${'$'}LOG" 2>/dev/null || echo 0)
+                        if [ "${'$'}MTIME" -ge $minEpochSec ]; then
+                          tail -n 80 "${'$'}LOG" 2>/dev/null
+                        fi
+                    """.trimIndent()
+                    val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+                    val done = p.waitFor(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    if (!done) {
+                        p.destroyForcibly()
+                        return@runCatching ""
+                    }
+                    p.inputStream.bufferedReader().readText()
+                }.getOrDefault("")
+            } else {
+                runCatching {
+                    val logDir = File(ensureNormalHome(), ".gemini/antigravity-cli/log")
+                    val newest = logDir.listFiles { f ->
+                        f.isFile && f.name.startsWith("acp-server-") && f.name.endsWith(".log") &&
+                            f.lastModified() >= sinceMs - 2500L
+                    }?.maxByOrNull { it.lastModified() } ?: return@runCatching ""
+                    val bytes = newest.length()
+                    newest.inputStream().use { ins ->
+                        if (bytes > 16_384L) ins.skip(bytes - 16_384L)
+                        ins.bufferedReader(Charsets.UTF_8).readText()
+                    }
+                }.getOrDefault("")
+            }
+            if (tailText.contains("error_kind=ineligible") || tailText.contains("reason=ineligible")) {
+                "ineligible"
+            } else {
+                null
+            }
+        }
+
+    private fun accountVaultDir(): File {
+        val dir = File(context.filesDir, "saved_accounts")
+        if (!dir.exists()) dir.mkdirs()
+        dir.setReadable(false, false)
+        dir.setReadable(true, true)
+        dir.setWritable(false, false)
+        dir.setWritable(true, true)
+        dir.setExecutable(false, false)
+        dir.setExecutable(true, true)
+        return dir
+    }
+
+    private fun sanitizeVaultId(accountId: String): String =
+        accountId.replace(Regex("[^a-zA-Z0-9_-]"), "")
+
+    private fun savedAccountTokenFile(accountId: String): File =
+        File(accountVaultDir(), "token_${sanitizeVaultId(accountId)}.json")
+
+    fun hasSavedAuthToken(accountId: String): Boolean {
+        val safe = sanitizeVaultId(accountId)
+        if (safe.isEmpty()) return false
+        val f = savedAccountTokenFile(safe)
+        return f.isFile && f.length() > 0L
+    }
+
+    suspend fun snapshotCurrentAuthToken(mode: ExecutionMode, accountId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val safe = sanitizeVaultId(accountId)
+            if (safe.isEmpty()) return@withContext false
+            val dst = savedAccountTokenFile(safe)
+            val normalFile = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token")
+            if (mode == ExecutionMode.NORMAL && normalFile.isFile && normalFile.length() > 0L) {
+                return@withContext runCatching {
+                    normalFile.copyTo(dst, overwrite = true)
+                    dst.setReadable(false, false)
+                    dst.setReadable(true, true)
+                    dst.setWritable(false, false)
+                    dst.setWritable(true, true)
+                    dst.isFile && dst.length() > 0L
+                }.getOrDefault(false)
+            }
+            val rootToken = "/data/adb/agy-root/.gemini/antigravity-cli/antigravity-oauth-token"
+            val myUid = AndroidProcess.myUid()
+            val script = "if [ -s ${shellEscape(rootToken)} ]; then mkdir -p ${shellEscape(dst.parent ?: "")} && cp -f ${shellEscape(rootToken)} ${shellEscape(dst.absolutePath)} && chown $myUid:$myUid ${shellEscape(dst.absolutePath)} && chmod 600 ${shellEscape(dst.absolutePath)} && echo VAULT_OK; fi"
+            val okRoot = runCatching {
+                val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+                val done = p.waitFor(2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                if (!done) {
+                    p.destroyForcibly()
+                    return@runCatching false
+                }
+                val out = p.inputStream.bufferedReader().readText()
+                p.exitValue() == 0 && out.contains("VAULT_OK")
+            }.getOrDefault(false)
+            if (okRoot) return@withContext true
+            // Fallback to Normal token if present
+            if (normalFile.isFile && normalFile.length() > 0L) {
+                runCatching {
+                    normalFile.copyTo(dst, overwrite = true)
+                    dst.setReadable(false, false)
+                    dst.setReadable(true, true)
+                    dst.setWritable(false, false)
+                    dst.setWritable(true, true)
+                    dst.isFile && dst.length() > 0L
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+        }
+
+    suspend fun restoreSavedAuthToken(accountId: String): Boolean = withContext(Dispatchers.IO) {
+        val safe = sanitizeVaultId(accountId)
+        if (safe.isEmpty()) return@withContext false
+        val src = savedAccountTokenFile(safe)
+        if (!src.isFile || src.length() == 0L) return@withContext false
+        val normalDst = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token")
+        val normalOk = runCatching {
+            normalDst.parentFile?.mkdirs()
+            src.copyTo(normalDst, overwrite = true)
+            normalDst.setReadable(false, false)
+            normalDst.setReadable(true, true)
+            normalDst.setWritable(false, false)
+            normalDst.setWritable(true, true)
+            normalDst.isFile && normalDst.length() > 0L
+        }.getOrDefault(false)
+        val rootDstDir = "/data/adb/agy-root/.gemini/antigravity-cli"
+        val rootDst = "$rootDstDir/antigravity-oauth-token"
+        runCatching {
+            val script = "mkdir -p ${shellEscape(rootDstDir)} && cp -f ${shellEscape(src.absolutePath)} ${shellEscape(rootDst)} && chown 0:0 ${shellEscape(rootDst)} && chmod 600 ${shellEscape(rootDst)} && echo RESTORE_OK"
+            val p = ProcessBuilder("/system/bin/su", "-c", script).redirectErrorStream(true).start()
+            val done = p.waitFor(2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!done) p.destroyForcibly()
+        }
+        normalOk
+    }
+
+    fun deleteSavedAuthToken(accountId: String) {
+        val safe = sanitizeVaultId(accountId)
+        if (safe.isEmpty()) return
+        runCatching { savedAccountTokenFile(safe).delete() }
+        runCatching { File(accountVaultDir(), "avatar_$safe.bin").delete() }
+    }
+
     suspend fun syncRootAuthToNormal(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val homeDir = ensureNormalHome()

@@ -150,6 +150,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         com.antigravity.mobile.core.AgyEngineService.clearTaskDismissed()
         com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, true)
+        viewModel.onAppForegrounded()
         if (AppPrefs(this).autoKeepAccessibility && AgyAccessibilityService.instance == null) {
             lifecycleScope.launch {
                 DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(applicationContext)

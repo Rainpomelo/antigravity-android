@@ -91,6 +91,21 @@ data class PersistedElicitationStep(
     val timestampMs: Long = 0L
 )
 
+data class SavedApiKeyEntry(
+    val id: String,
+    val name: String,
+    val key: String
+)
+
+data class SavedGoogleAccount(
+    val id: String,
+    val email: String,
+    val displayName: String,
+    val tierName: String = "",
+    val avatarUrl: String = "",
+    val lastUsedMs: Long = 0L
+)
+
 class AppPrefs(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("agy_mobile_prefs", Context.MODE_PRIVATE)
@@ -752,5 +767,131 @@ class AppPrefs(context: Context) {
             }
         }
         if (dirty) editor.apply()
+    }
+
+    var savedApiKeys: List<SavedApiKeyEntry>
+        get() {
+            if (!prefs.contains("saved_api_keys_json")) {
+                val legacy = apiKey.trim()
+                return if (legacy.isNotEmpty()) {
+                    listOf(
+                        SavedApiKeyEntry(
+                            id = "legacy_default",
+                            name = AppI18n.tr("默认 Key", "Default Key"),
+                            key = legacy
+                        )
+                    )
+                } else {
+                    emptyList()
+                }
+            }
+            val raw = prefs.getString("saved_api_keys_json", "[]") ?: "[]"
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id", "").trim()
+                        val key = obj.optString("key", "").trim()
+                        if (id.isEmpty() || key.isEmpty()) continue
+                        val name = obj.optString("name", "").trim().ifEmpty { "Key ${size + 1}" }
+                        add(SavedApiKeyEntry(id = id, name = name, key = key))
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+        set(value) {
+            val arr = JSONArray()
+            value.forEach { entry ->
+                val k = entry.key.trim()
+                if (entry.id.isNotBlank() && k.isNotEmpty()) {
+                    arr.put(JSONObject().apply {
+                        put("id", entry.id.trim())
+                        put("name", entry.name.trim().ifEmpty { "Key" })
+                        put("key", k)
+                    })
+                }
+            }
+            prefs.edit().putString("saved_api_keys_json", arr.toString()).apply()
+        }
+
+    var activeAccountId: String
+        get() = prefs.getString("active_saved_account_id", "") ?: ""
+        set(value) = prefs.edit().putString("active_saved_account_id", value.trim()).apply()
+
+    var savedAccounts: List<SavedGoogleAccount>
+        get() {
+            val raw = prefs.getString("saved_google_accounts_json", "[]") ?: "[]"
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id", "").trim()
+                        val email = obj.optString("email", "").trim()
+                        if (id.isEmpty() || email.isEmpty()) continue
+                        add(
+                            SavedGoogleAccount(
+                                id = id,
+                                email = email,
+                                displayName = obj.optString("displayName", ""),
+                                tierName = obj.optString("tierName", ""),
+                                avatarUrl = obj.optString("avatarUrl", ""),
+                                lastUsedMs = obj.optLong("lastUsedMs", 0L)
+                            )
+                        )
+                    }
+                }.sortedByDescending { it.lastUsedMs }
+            }.getOrDefault(emptyList())
+        }
+        private set(value) {
+            val arr = JSONArray()
+            value.sortedByDescending { it.lastUsedMs }.forEach { acc ->
+                arr.put(JSONObject().apply {
+                    put("id", acc.id)
+                    put("email", acc.email)
+                    put("displayName", acc.displayName)
+                    put("tierName", acc.tierName)
+                    put("avatarUrl", acc.avatarUrl)
+                    put("lastUsedMs", acc.lastUsedMs)
+                })
+            }
+            prefs.edit().putString("saved_google_accounts_json", arr.toString()).apply()
+        }
+
+    fun upsertSavedAccount(account: SavedGoogleAccount) {
+        if (account.id.isBlank() || account.email.isBlank()) return
+        val existing = savedAccounts.filterNot {
+            it.id == account.id || it.email.equals(account.email, ignoreCase = true)
+        }
+        savedAccounts = existing + account
+    }
+
+    fun removeSavedAccount(id: String) {
+        val next = savedAccounts.filterNot { it.id == id }
+        savedAccounts = next
+        if (activeAccountId == id) {
+            activeAccountId = ""
+        }
+        runCatching { savedAccountAvatarFile(id).delete() }
+    }
+
+    private fun savedAccountAvatarFile(id: String): java.io.File {
+        val safe = id.replace(Regex("[^a-zA-Z0-9_-]"), "")
+        val dir = java.io.File(appContext.filesDir, "saved_accounts").apply { mkdirs() }
+        return java.io.File(dir, "avatar_$safe.bin")
+    }
+
+    fun saveSavedAccountAvatar(id: String, bytes: ByteArray?) {
+        if (id.isBlank() || bytes == null || bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) return
+        runCatching { savedAccountAvatarFile(id).writeBytes(bytes) }
+    }
+
+    fun loadSavedAccountAvatar(id: String): ByteArray? {
+        if (id.isBlank()) return null
+        val f = savedAccountAvatarFile(id)
+        return if (f.isFile && f.length() in 1L..(2L * 1024L * 1024L)) {
+            runCatching { f.readBytes() }.getOrNull()
+        } else null
     }
 }

@@ -27,6 +27,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -106,6 +109,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.antigravity.mobile.core.AppI18n
+import com.antigravity.mobile.core.AppSelfBridge
 import com.antigravity.mobile.core.AudioCaptureHelper
 import com.antigravity.mobile.core.ChatMessage
 import com.antigravity.mobile.core.ConnectionState
@@ -168,6 +172,16 @@ fun MainScreen(vm: MainViewModel) {
     }
     var showModelSheet by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
+    var settingsInitialTab by remember { mutableIntStateOf(0) }
+    var settingsAutoOpenAction by remember { mutableStateOf<String?>(null) }
+    val pendingOpenTab by AppSelfBridge.pendingOpenSettingsTab.collectAsState()
+    LaunchedEffect(pendingOpenTab) {
+        val tab = pendingOpenTab ?: return@LaunchedEffect
+        vm.loadSettingsCenter()
+        settingsInitialTab = tab.coerceIn(0, 5)
+        showSettingsScreen = true
+        AppSelfBridge.consumePendingOpenSettingsTab()
+    }
     var showCwdDialog by remember { mutableStateOf(false) }
     var showPermissionMenu by remember { mutableStateOf(false) }
     var showComposerAddMenu by remember { mutableStateOf(false) }
@@ -435,7 +449,21 @@ fun MainScreen(vm: MainViewModel) {
 
     val isEn = isAppEn()
     val defaultModelLabel = trUi("默认模型", "Default model")
-    val currentModelName = remember(state.configOptions, state.orchestratorPlanner, settingsState.availableModels, defaultModelLabel) {
+    val notSignedInLabel = trUi("未登录", "Not signed in")
+    val currentModelName = remember(
+        state.connectionState,
+        state.suppressBootCapsule,
+        state.configOptions,
+        state.orchestratorPlanner,
+        settingsState.availableModels,
+        defaultModelLabel,
+        notSignedInLabel
+    ) {
+        if (state.connectionState == ConnectionState.AUTH_REQUIRED ||
+            (state.connectionState == ConnectionState.CONNECTING && state.suppressBootCapsule)
+        ) {
+            return@remember notSignedInLabel
+        }
         val modelOpt = state.configOptions.firstOrNull {
             it.category == "model" || it.id.contains("model", ignoreCase = true)
         }
@@ -453,7 +481,7 @@ fun MainScreen(vm: MainViewModel) {
 
     val statusDotColor = when (state.connectionState) {
         ConnectionState.READY -> c.green
-        ConnectionState.CONNECTING -> c.amber
+        ConnectionState.CONNECTING -> if (state.suppressBootCapsule) c.red else c.amber
         ConnectionState.AUTH_REQUIRED, ConnectionState.ERROR -> c.red
         ConnectionState.DISCONNECTED -> c.textMuted
     }
@@ -772,6 +800,9 @@ fun MainScreen(vm: MainViewModel) {
                     HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
 
                     // Compact Account Profile & Live Quota Card
+                    val isSignedInDrawer = state.accountProfile.email.isNotBlank() || state.accountProfile.displayName.isNotBlank()
+                    val isAccountLoadingDrawer = !isSignedInDrawer &&
+                        (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -779,8 +810,12 @@ fun MainScreen(vm: MainViewModel) {
                             .background(c.surfaceElevated.copy(alpha = 0.72f))
                             .clickable {
                                 scope.launch { drawerState.close() }
-                                vm.refreshAccountAndQuota(force = false)
-                                showAccountQuotaSheet = true
+                                if (isSignedInDrawer || isAccountLoadingDrawer) {
+                                    vm.refreshAccountAndQuota(force = false)
+                                    showAccountQuotaSheet = true
+                                } else {
+                                    vm.requestOpenSignInPrompt()
+                                }
                             }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -922,6 +957,7 @@ fun MainScreen(vm: MainViewModel) {
                             .clickable {
                                 scope.launch { drawerState.close() }
                                 vm.loadSettingsCenter()
+                                settingsInitialTab = 0
                                 showSettingsScreen = true
                             }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -1082,7 +1118,9 @@ fun MainScreen(vm: MainViewModel) {
                                 ) {
                                     MinimalEmptyState(
                                         greetingIndex = greetingIndex,
-                                        isReady = state.connectionState == ConnectionState.READY,
+                                        isReady = state.connectionState == ConnectionState.READY ||
+                                            state.connectionState == ConnectionState.AUTH_REQUIRED ||
+                                            (state.connectionState == ConnectionState.CONNECTING && state.suppressBootCapsule),
                                         replayNonce = newChatNonce
                                     )
                                 }
@@ -2003,7 +2041,14 @@ fun MainScreen(vm: MainViewModel) {
                                 baseBg = c.bg,
                                 shape = RoundedCornerShape(999.dp),
                                 cornerRadiusDp = 20.dp,
-                                onClick = { showModelSheet = !showModelSheet },
+                                onClick = {
+                                    if (state.connectionState == ConnectionState.AUTH_REQUIRED || state.suppressBootCapsule) {
+                                        showModelSheet = false
+                                        vm.requestOpenSignInPrompt()
+                                    } else {
+                                        showModelSheet = !showModelSheet
+                                    }
+                                },
                                 modifier = Modifier.height(40.dp)
                             ) {
                                 Row(
@@ -2011,21 +2056,45 @@ fun MainScreen(vm: MainViewModel) {
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                                 ) {
+                                    val animatedDotColor by animateColorAsState(
+                                        targetValue = statusDotColor,
+                                        animationSpec = tween(220),
+                                        label = "statusDotColor"
+                                    )
                                     Box(
                                         modifier = Modifier
                                             .size(7.dp)
                                             .clip(CircleShape)
-                                            .background(statusDotColor)
+                                            .background(animatedDotColor)
                                     )
-                                    Text(
-                                        text = currentModelName,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = c.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.widthIn(max = 180.dp)
-                                    )
+                                    AnimatedContent(
+                                        targetState = currentModelName,
+                                        transitionSpec = {
+                                            (slideInVertically(
+                                                animationSpec = spring(dampingRatio = 0.74f, stiffness = 460f)
+                                            ) { it / 2 } + fadeIn(tween(150))) togetherWith
+                                                (slideOutVertically(
+                                                    animationSpec = tween(110)
+                                                ) { -it / 2 } + fadeOut(tween(100))) using
+                                                SizeTransform(
+                                                    clip = false,
+                                                    sizeAnimationSpec = { _, _ ->
+                                                        spring(dampingRatio = 0.74f, stiffness = 420f)
+                                                    }
+                                                )
+                                        },
+                                        label = "topModelLabelSwap"
+                                    ) { label ->
+                                        Text(
+                                            text = label,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 180.dp)
+                                        )
+                                    }
                                     val modelChevronRot by animateFloatAsState(
                                         targetValue = if (showModelSheet) 180f else 0f,
                                         animationSpec = AgyMotion.AppleChevronSpring,
@@ -2043,7 +2112,7 @@ fun MainScreen(vm: MainViewModel) {
                             }
 
                             ModelDropdownPopup(
-                                expanded = showModelSheet,
+                                expanded = showModelSheet && state.connectionState != ConnectionState.AUTH_REQUIRED,
                                 currentModelName = currentModelName,
                                 statusDotColor = statusDotColor,
                                 options = state.configOptions,
@@ -2108,6 +2177,7 @@ fun MainScreen(vm: MainViewModel) {
 
                 // Sleek floating boot capsule while connecting (+ crisp Ready flash) vs full alert card for errors/auth
                 val isConnectingOnly = state.connectionState == ConnectionState.CONNECTING &&
+                    !state.suppressBootCapsule &&
                     state.bannerMessage == null &&
                     state.authUrl == null
                 var wasConnectingForCapsule by remember { mutableStateOf(isConnectingOnly) }
@@ -2153,47 +2223,125 @@ fun MainScreen(vm: MainViewModel) {
                     )
                 }
 
-                // Actionable status / auth banner directly below floating header
-                val showAlertBanner = !showBootCapsule &&
-                    (state.connectionState != ConnectionState.READY || state.bannerMessage != null || state.authUrl != null)
+                // Actionable status / auth banner directly below floating header (compact, calm, always dismissible)
+                val isUnexpectedDisconnected = state.connectionState == ConnectionState.DISCONNECTED && state.manuallyStopped
+                val isAuthFailure = state.lastErrorCode != null && state.lastErrorCode != "E_AUTH_REQUIRED"
+                val alertKey = "${state.connectionState}|${state.lastErrorCode}|${state.bannerMessage}|${state.authUrl}"
+                var dismissedAlertKey by remember { mutableStateOf<String?>(null) }
+                val rawShowAlertBanner = !showBootCapsule &&
+                    (state.connectionState == ConnectionState.ERROR ||
+                        isUnexpectedDisconnected ||
+                        state.bannerMessage != null ||
+                        state.authUrl != null ||
+                        isAuthFailure)
+                val showAlertBanner = rawShowAlertBanner && dismissedAlertKey != alertKey
+                val showCrashCard = !showBootCapsule &&
+                    !showAlertBanner &&
+                    state.hasPendingCrash &&
+                    state.connectionState == ConnectionState.READY
                 AnimatedVisibility(
                     visible = showAlertBanner,
                     enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
                     exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
                 ) {
-                    val isAlert = state.connectionState == ConnectionState.ERROR || state.connectionState == ConnectionState.AUTH_REQUIRED
+                    val isAlert = state.connectionState == ConnectionState.ERROR || isAuthFailure
+                    val errCode = state.lastErrorCode
+                    val bannerDensity = LocalDensity.current
+                    val bannerShape = RoundedCornerShape(18.dp)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (isAlert) c.redBg else c.surfaceElevated)
-                            .then(
-                                if (canDismissBanner) Modifier.clickable { vm.dismissBanner() } else Modifier
+                            .graphicsLayer {
+                                shadowElevation = with(bannerDensity) { (if (c.isDark) 8.dp else 6.dp).toPx() }
+                                shape = bannerShape
+                                clip = true
+                                ambientShadowColor = Color.Black.copy(alpha = if (c.isDark) 0.35f else 0.10f)
+                                spotShadowColor = Color.Black.copy(alpha = if (c.isDark) 0.35f else 0.10f)
+                            }
+                            .background(c.surfaceElevated)
+                            .border(
+                                width = 0.6.dp,
+                                color = if (isAlert) c.red.copy(alpha = if (c.isDark) 0.38f else 0.25f) else c.border.copy(alpha = 0.7f),
+                                shape = bannerShape
                             )
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(start = 13.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isAlert) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = if (isAlert) c.red else c.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isAlert) trUi("操作未完成", "Action incomplete") else trUi("提示", "Notice"),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary
+                            )
+                            if (isAlert && !errCode.isNullOrBlank()) {
+                                Text(
+                                    text = errCode,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = c.red.copy(alpha = 0.88f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(c.red.copy(alpha = 0.10f))
+                                        .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f))
+                                    .appleSpringPress(pressedScale = 0.88f) {
+                                        dismissedAlertKey = alertKey
+                                        vm.dismissBanner()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = trUi("关闭", "Dismiss"),
+                                    tint = c.textMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+
                         AnimatedEllipsisText(
                             text = state.bannerMessage ?: state.statusText,
-                            fontSize = 13.sp,
-                            color = if (isAlert) c.red else c.textSecondary,
-                            animate = !isAlert
+                            fontSize = 12.sp,
+                            color = c.textSecondary,
+                            animate = !isAlert,
+                            modifier = Modifier.padding(end = 6.dp)
                         )
+
                         if (state.connectionState == ConnectionState.AUTH_REQUIRED ||
                             state.authUrl != null ||
                             state.connectionState == ConnectionState.ERROR ||
-                            state.connectionState == ConnectionState.DISCONNECTED
+                            state.connectionState == ConnectionState.DISCONNECTED ||
+                            state.lastErrorCode != null
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                                 if (state.connectionState == ConnectionState.AUTH_REQUIRED) {
-                                    if (state.mode == ExecutionMode.NORMAL) {
-                                        SmallActionPill(trUi("从 Root 同步账号", "Sync from Root"), primary = true) { vm.syncRootAuth() }
-                                    }
-                                    SmallActionPill(trUi("Google 登录", "Google Sign-In"), primary = state.mode == ExecutionMode.ROOT) { vm.startOAuthLogin() }
+                                    SmallActionPill(trUi("Google 登录", "Google Sign-In"), primary = true) { vm.startOAuthLogin() }
                                 }
                                 state.authUrl?.let { url ->
-                                    SmallActionPill(trUi("打开浏览器授权", "Open Browser"), primary = true) { vm.openExternalUrl(url) }
+                                    SmallActionPill(trUi("打开浏览器", "Open Browser"), primary = true) { vm.openExternalUrl(url) }
                                 }
                                 if (state.connectionState == ConnectionState.ERROR || state.connectionState == ConnectionState.DISCONNECTED) {
                                     if (state.cliUpdate.isKernelMissing) {
@@ -2203,11 +2351,50 @@ fun MainScreen(vm: MainViewModel) {
                                     } else {
                                         SmallActionPill(trUi("重连", "Reconnect"), primary = true) { vm.connectAndReady() }
                                     }
-                                    SmallActionPill(trUi("日志", "Logs"), primary = false) {
-                                        vm.loadSettingsCenter()
-                                        showSettingsScreen = true
-                                    }
                                 }
+                                SmallActionPill(trUi("复制诊断", "Copy Diagnostics"), primary = false) {
+                                    vm.copyDiagnostics()
+                                }
+                                SmallActionPill(trUi("日志", "Logs"), primary = false) {
+                                    vm.loadSettingsCenter()
+                                    settingsInitialTab = 5
+                                    showSettingsScreen = true
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // One-time calm crash recovery banner shown after an unexpected exit
+                AnimatedVisibility(
+                    visible = showCrashCard,
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(c.surfaceElevated)
+                            .border(0.6.dp, c.border.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = trUi(
+                                "上次应用意外退出，可复制脱敏崩溃日志反馈",
+                                "App exited unexpectedly last time. Copy the redacted crash log to report it."
+                            ),
+                            fontSize = 13.sp,
+                            color = c.textPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SmallActionPill(trUi("复制诊断", "Copy Diagnostics"), primary = true) {
+                                vm.copyDiagnostics(clearCrashAfter = true)
+                            }
+                            SmallActionPill(trUi("忽略", "Dismiss"), primary = false) {
+                                vm.dismissPendingCrash()
                             }
                         }
                     }
@@ -2315,6 +2502,9 @@ fun MainScreen(vm: MainViewModel) {
                     uiState = state,
                     settingsState = settingsState,
                     logs = logs,
+                    initialTab = settingsInitialTab,
+                    autoOpenAction = settingsAutoOpenAction,
+                    onConsumeAutoOpen = { settingsAutoOpenAction = null },
                     onBack = { showSettingsScreen = false },
                     onRefreshAll = { vm.loadSettingsCenter() },
                     onSaveGeneralAndSecurity = { cli, auto, proxy, key, theme, agent ->
@@ -2333,6 +2523,7 @@ fun MainScreen(vm: MainViewModel) {
                     onParticleConfigChange = { vm.setParticleConfig(it) },
                     onOpenCliUpdate = { openCliUpdateSheet() },
                     onFetchModels = { vm.fetchAvailableModels() },
+                    onScanGeminiModels = { key, base, proxy, cb -> vm.scanGeminiModels(key, base, proxy, cb) },
                     onFetchAgents = { vm.fetchAvailableAgents() },
                     onRefreshPlugins = { vm.refreshPlugins() },
                     onTogglePlugin = { n, en -> vm.togglePlugin(n, en) },
@@ -2350,10 +2541,14 @@ fun MainScreen(vm: MainViewModel) {
                     onSaveSkill = { n, content, en -> vm.saveSkill(n, content, en) },
                     onDeleteSkill = { n, en -> vm.deleteSkill(n, en) },
                     onValidatePlugin = { target, cb -> vm.validatePlugin(target, cb) },
-                    onSyncRootToNormal = { vm.syncRootAuth() },
-                    onSyncNormalToRoot = { vm.syncNormalAuthToRoot() },
                     onLoginOAuth = { methodId -> vm.startOAuthLogin(methodId) },
                     onLogout = { vm.logoutAccount() },
+                    onAddApiKey = { name, key -> vm.addSavedApiKey(name, key) },
+                    onDeleteApiKey = { id -> vm.deleteSavedApiKey(id) },
+                    onAddGoogleAccount = { vm.addGoogleAccount() },
+                    onCancelAddAccount = { vm.cancelAddGoogleAccount() },
+                    onSwitchAccount = { id -> vm.switchToSavedAccount(id) },
+                    onDeleteAccount = { id -> vm.deleteSavedAccount(id) },
                     onSaveGcpConfig = { proj, loc -> vm.saveGcpConfig(proj, loc) },
                     onLoadChangelog = { cb -> vm.loadChangelog(cb) },
                     onRestartEngine = { vm.connectAndReady() },
@@ -2361,6 +2556,24 @@ fun MainScreen(vm: MainViewModel) {
                     onLoadRawJson = { isCfg, cb -> vm.loadRawJson(isCfg, cb) },
                     onSaveRawJson = { isCfg, raw -> vm.saveRawJson(isCfg, raw) },
                     onRefreshAccountQuota = { vm.refreshAccountAndQuota(force = true) },
+                    onCopyDiagnostics = { vm.copyDiagnostics() },
+                    onOpenIssues = { vm.openGitHubIssues() },
+                    onMeasureStorage = { vm.measureStorageBreakdown() },
+                    onClearStorage = { selected, onDone ->
+                        vm.clearSelectedStorage(
+                            selected = selected,
+                            onRestartApp = {
+                                val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                                }
+                                if (launch != null) {
+                                    context.startActivity(launch)
+                                }
+                                kotlin.system.exitProcess(0)
+                            },
+                            onComplete = onDone
+                        )
+                    },
                     onClearToast = { vm.clearSettingsToast() }
                 )
             }
@@ -2395,9 +2608,156 @@ fun MainScreen(vm: MainViewModel) {
             quota = state.quotaSummary,
             mode = state.mode,
             onRefresh = { vm.refreshAccountAndQuota(force = true) },
+            onOpenSignIn = {
+                showAccountQuotaSheet = false
+                vm.requestOpenSignInPrompt()
+            },
             onDismiss = { showAccountQuotaSheet = false }
         )
     }
+
+    if (state.showSignInPrompt) {
+        AgyCompactDialog(
+            onDismissRequest = { vm.dismissSignInPrompt() },
+            maxWidth = 282.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
+                    .padding(top = 14.dp, bottom = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                GeminiSparkleIcon(size = 38.dp)
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = trUi("欢迎使用 Antigravity", "Welcome to Antigravity"),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.textPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = trUi("登录账号即可开始对话 · 普通与 Root 共用", "Sign in to chat · Shared across modes"),
+                            fontSize = 11.5.sp,
+                            color = c.textMuted,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    val googleBtnShape = remember { RoundedCornerShape(999.dp) }
+                    val googleBtnBg = if (c.isDark) Color.White else Color.White
+                    val googleBtnShadow = remember { Color.Black.copy(alpha = 0.12f) }
+                    val signInDensity = LocalDensity.current
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .graphicsLayer {
+                                shadowElevation = with(signInDensity) { (if (c.isDark) 6.dp else 3.dp).toPx() }
+                                shape = googleBtnShape
+                                clip = true
+                                ambientShadowColor = googleBtnShadow
+                                spotShadowColor = googleBtnShadow
+                            }
+                            .background(googleBtnBg)
+                            .border(
+                                width = if (c.isDark) 0.dp else 0.6.dp,
+                                color = if (c.isDark) Color.Transparent else Color.Black.copy(alpha = 0.06f),
+                                shape = googleBtnShape
+                            )
+                            .appleSpringPress(pressedScale = 0.96f) { vm.startOAuthLogin("oauth-personal") },
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Canvas(modifier = Modifier.size(16.dp)) {
+                            val strokeW = size.minDimension * 0.21f
+                            val inset = strokeW / 2f
+                            val arcSize = androidx.compose.ui.geometry.Size(size.width - strokeW, size.height - strokeW)
+                            val tl = Offset(inset, inset)
+                            // Red top arc
+                            drawArc(color = Color(0xFFEA4335), startAngle = -150f, sweepAngle = 105f, useCenter = false, topLeft = tl, size = arcSize, style = Stroke(strokeW, cap = StrokeCap.Butt))
+                            // Yellow left arc
+                            drawArc(color = Color(0xFFFBBC05), startAngle = 150f, sweepAngle = 60f, useCenter = false, topLeft = tl, size = arcSize, style = Stroke(strokeW, cap = StrokeCap.Butt))
+                            // Green bottom arc
+                            drawArc(color = Color(0xFF34A853), startAngle = 45f, sweepAngle = 105f, useCenter = false, topLeft = tl, size = arcSize, style = Stroke(strokeW, cap = StrokeCap.Butt))
+                            // Blue right arc + crossbar
+                            drawArc(color = Color(0xFF4285F4), startAngle = -10f, sweepAngle = 55f, useCenter = false, topLeft = tl, size = arcSize, style = Stroke(strokeW, cap = StrokeCap.Butt))
+                            drawLine(
+                                color = Color(0xFF4285F4),
+                                start = Offset(size.width * 0.50f, size.height * 0.50f),
+                                end = Offset(size.width - inset * 0.2f, size.height * 0.50f),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Butt
+                            )
+                        }
+                        Spacer(Modifier.width(9.dp))
+                        Text(
+                            text = trUi("使用 Google 登录", "Continue with Google"),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF1F1F1F)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val subPillBg = if (c.isDark) Color.White.copy(alpha = 0.07f) else Color.Black.copy(alpha = 0.045f)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(subPillBg)
+                                .appleSpringPress(pressedScale = 0.95f) {
+                                    vm.dismissSignInPrompt()
+                                    vm.loadSettingsCenter()
+                                    settingsInitialTab = 5
+                                    settingsAutoOpenAction = "gcp"
+                                    showSettingsScreen = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = trUi("Vertex AI", "Vertex AI"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.textSecondary
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(subPillBg)
+                                .appleSpringPress(pressedScale = 0.95f) {
+                                    vm.dismissSignInPrompt()
+                                    vm.loadSettingsCenter()
+                                    settingsInitialTab = 0
+                                    settingsAutoOpenAction = "apiKey"
+                                    showSettingsScreen = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "API Key",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
     previewRequest?.let { (items, idx) ->
         MediaPreviewDialog(
