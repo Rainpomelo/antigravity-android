@@ -934,11 +934,12 @@ class AcpClient(private val context: Context) {
 
     suspend fun newSession(
         cwd: String,
-        additionalDirs: List<String> = emptyList()
+        additionalDirs: List<String> = emptyList(),
+        includePhoneMcp: Boolean = true
     ): Result<Pair<String, List<ConfigOption>>> = runCatching {
         val params = JSONObject().apply {
             put("cwd", cwd)
-            put("mcpServers", buildPhoneMcpServersJson())
+            put("mcpServers", if (includePhoneMcp) buildPhoneMcpServersJson() else JSONArray())
             val dirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() }
             if (dirs.isNotEmpty()) put("additionalDirectories", JSONArray(dirs))
         }

@@ -12,6 +12,9 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -131,6 +134,11 @@ fun SettingsScreen(
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
     onToggleAlwaysShowFloatingCapsule: (Boolean) -> Unit = {},
+    onToggleFastControlUseDirectApi: (Boolean) -> Unit = {},
+    onToggleShowControlPointer: (Boolean) -> Unit = {},
+    onFastControlModelChange: (String) -> Unit = {},
+    onFastControlDirectApiModelChange: (String) -> Unit = {},
+    onTestFastControlLatency: (String, Boolean, String, (FastPhoneExecutor.LatencyTestResult) -> Unit) -> Unit = { _, _, _, _ -> },
     onOpenCapsulePositionCalibrator: () -> Unit = {},
     onToggleShowContextIndicator: (Boolean) -> Unit,
     onToggleAutoExpandThinking: (Boolean) -> Unit = {},
@@ -300,8 +308,28 @@ fun SettingsScreen(
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         val refreshInteraction = remember { MutableInteractionSource() }
+                        var refreshSpinTrigger by remember { mutableIntStateOf(0) }
+                        val refreshAngle = remember { Animatable(0f) }
+                        LaunchedEffect(settingsState.isLoading, refreshSpinTrigger) {
+                            if (settingsState.isLoading || refreshSpinTrigger > 0) {
+                                do {
+                                    refreshAngle.snapTo(refreshAngle.value % 360f)
+                                    val target = 360f
+                                    val remainingFraction = ((target - refreshAngle.value) / 360f).coerceIn(0.15f, 1f)
+                                    val easing = if (settingsState.isLoading) LinearEasing else FastOutSlowInEasing
+                                    val dur = ((if (settingsState.isLoading) 650 else 560) * remainingFraction).toInt().coerceAtLeast(180)
+                                    refreshAngle.animateTo(
+                                        targetValue = target,
+                                        animationSpec = tween(durationMillis = dur, easing = easing)
+                                    )
+                                    refreshAngle.snapTo(0f)
+                                } while (settingsState.isLoading)
+                                refreshSpinTrigger = 0
+                            }
+                        }
                         IconButton(
                             onClick = {
+                                refreshSpinTrigger++
                                 devicePermRefreshTick++
                                 onRefreshAll()
                             },
@@ -310,7 +338,14 @@ fun SettingsScreen(
                                 .size(32.dp)
                                 .applePressScale(refreshInteraction, pressedScale = 0.86f)
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = trUi("刷新", "Refresh"), tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = trUi("刷新", "Refresh"),
+                                tint = c.textSecondary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .graphicsLayer { rotationZ = refreshAngle.value }
+                            )
                         }
                         val saveEnabled = hasUnsavedEngineChanges && !isSaveBusy
                         Row(
@@ -418,15 +453,7 @@ fun SettingsScreen(
                     }
                 }
 
-                if (settingsState.isLoading) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().height(2.dp),
-                        color = c.accent,
-                        trackColor = c.surfaceElevated
-                    )
-                } else {
-                    HorizontalDivider(thickness = 0.6.dp, color = c.border)
-                }
+                HorizontalDivider(thickness = 0.6.dp, color = c.border)
             }
         }
     ) { innerPadding ->
@@ -479,6 +506,15 @@ fun SettingsScreen(
                         onToggleAlwaysShowSuperIsland = onToggleAlwaysShowSuperIsland,
                         alwaysShowFloatingCapsule = uiState.alwaysShowFloatingCapsule,
                         onToggleAlwaysShowFloatingCapsule = onToggleAlwaysShowFloatingCapsule,
+                        fastControlUseDirectApi = uiState.fastControlUseDirectApi,
+                        onToggleFastControlUseDirectApi = onToggleFastControlUseDirectApi,
+                        showControlPointer = uiState.showControlPointer,
+                        onToggleShowControlPointer = onToggleShowControlPointer,
+                        fastControlModel = uiState.fastControlModel,
+                        onFastControlModelChange = onFastControlModelChange,
+                        fastControlDirectApiModel = uiState.fastControlDirectApiModel,
+                        onFastControlDirectApiModelChange = onFastControlDirectApiModelChange,
+                        onTestFastControlLatency = onTestFastControlLatency,
                         capsuleAnchorVersion = uiState.capsuleAnchorVersion,
                         onOpenCapsulePositionCalibrator = onOpenCapsulePositionCalibrator,
                         showContextIndicator = uiState.showContextIndicator,
@@ -979,6 +1015,15 @@ private fun GeneralTab(
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
     alwaysShowFloatingCapsule: Boolean,
     onToggleAlwaysShowFloatingCapsule: (Boolean) -> Unit,
+    fastControlUseDirectApi: Boolean,
+    onToggleFastControlUseDirectApi: (Boolean) -> Unit,
+    showControlPointer: Boolean,
+    onToggleShowControlPointer: (Boolean) -> Unit,
+    fastControlModel: String,
+    onFastControlModelChange: (String) -> Unit,
+    fastControlDirectApiModel: String,
+    onFastControlDirectApiModelChange: (String) -> Unit,
+    onTestFastControlLatency: (String, Boolean, String, (FastPhoneExecutor.LatencyTestResult) -> Unit) -> Unit,
     capsuleAnchorVersion: Int,
     onOpenCapsulePositionCalibrator: () -> Unit,
     showContextIndicator: Boolean,
@@ -1013,6 +1058,7 @@ private fun GeneralTab(
     var showParticleEditor by remember { mutableStateOf(false) }
     var showModelModal by remember { mutableStateOf(false) }
     var editingOrchRole by remember { mutableStateOf<String?>(null) }
+    var showFastControlModelModal by remember { mutableStateOf(false) }
     var showCustomModelsModal by remember { mutableStateOf(false) }
     var showAddCustomModel by remember { mutableStateOf(false) }
 
@@ -1128,6 +1174,64 @@ private fun GeneralTab(
                     }
                 }
                 Hairline()
+                SettingToggleRow(
+                    title = trUi("控机 API", "Control API"),
+                    subtitle = trUi("使用 Gemini API Key 直连；关闭时复用当前账号", "Use Gemini API Key directly; reuses current account when off"),
+                    checked = fastControlUseDirectApi,
+                    onCheckedChange = onToggleFastControlUseDirectApi
+                )
+                Hairline()
+                SettingValueRow(
+                    title = trUi("控机模型", "Control Model"),
+                    subtitle = trUi("留空自动选择轻量模型", "Auto-selects a lightweight model when blank"),
+                    valueText = OrchestratorModelCatalog.formatModelWithEffort(fastControlModel, trUi("自动", "Auto"), availableModels = models),
+                    onClick = { showFastControlModelModal = true }
+                )
+                if (fastControlUseDirectApi) {
+                    Hairline()
+                    var directModelInput by remember(fastControlDirectApiModel) { mutableStateOf(fastControlDirectApiModel) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = trUi("API 模型", "API Model"),
+                                fontSize = 12.5.sp,
+                                color = c.textPrimary
+                            )
+                            Text(
+                                text = trUi("留空默认 gemini-2.5-flash", "Blank defaults to gemini-2.5-flash"),
+                                fontSize = 11.sp,
+                                color = c.textMuted
+                            )
+                        }
+                        OutlinedTextField(
+                            value = directModelInput,
+                            onValueChange = {
+                                directModelInput = it
+                                onFastControlDirectApiModelChange(it)
+                            },
+                            placeholder = { Text("gemini-2.5-flash", fontSize = 12.sp, color = c.textMuted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, color = c.textPrimary),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = c.surfaceSubtle,
+                                unfocusedContainerColor = c.surfaceSubtle,
+                                focusedBorderColor = c.accent.copy(alpha = 0.6f),
+                                unfocusedBorderColor = c.border,
+                                focusedTextColor = c.textPrimary,
+                                unfocusedTextColor = c.textPrimary
+                            ),
+                            modifier = Modifier.width(168.dp)
+                        )
+                    }
+                }
+                Hairline()
                 SettingValueRow(
                     title = trUi("自定义模型", "Custom Models"),
                     valueText = trUi("${draft.customModels.size} 个", "${draft.customModels.size}"),
@@ -1219,6 +1323,13 @@ private fun GeneralTab(
                     subtitle = trUi("在真实屏幕上拖动校准，横竖屏独立保存并支持中轴磁吸", "Calibrate on the live screen with center-axis snap; saved per orientation"),
                     valueText = anchorSummary,
                     onClick = onOpenCapsulePositionCalibrator
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = trUi("控机指针", "Control Pointer"),
+                    subtitle = trUi("控机点击和滑动时显示鼠标指针动画，不增加操作耗时", "Show animated cursor feedback during taps and swipes"),
+                    checked = showControlPointer,
+                    onCheckedChange = onToggleShowControlPointer
                 )
                 Hairline()
                 SettingToggleRow(
@@ -1555,6 +1666,159 @@ private fun GeneralTab(
                         onSelect = { selectedEffort = it }
                     )
                 }
+            }
+        }
+    }
+
+    if (showFastControlModelModal) {
+        val families = remember(models) {
+            OrchestratorModelCatalog.familiesForRole(isPlanner = false, availableModels = models)
+        }
+        val (initBase, initEffort) = remember(fastControlModel) {
+            OrchestratorModelCatalog.splitModelEffort(fastControlModel)
+        }
+        var selectedBase by remember(fastControlModel) { mutableStateOf(initBase) }
+        var selectedEffort by remember(fastControlModel) {
+            val fam = families.firstOrNull { it.baseId.equals(initBase, ignoreCase = true) }
+            val fallback = when {
+                fam != null && "low" in fam.efforts -> "low"
+                fam != null -> fam.defaultEffort
+                else -> "low"
+            }
+            val eff = if (initEffort.isNotEmpty() && (fam == null || initEffort in fam.efforts)) initEffort else fallback
+            mutableStateOf(eff)
+        }
+        var isTestingLatency by remember { mutableStateOf(false) }
+        var latencyResult by remember { mutableStateOf<FastPhoneExecutor.LatencyTestResult?>(null) }
+        val selectedFamily = families.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
+        val resolveCandidateModel = {
+            if (selectedBase.isBlank()) {
+                ""
+            } else {
+                val fam = families.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
+                val eff = if (fam != null && selectedEffort in fam.efforts) {
+                    selectedEffort
+                } else if (fam != null && "low" in fam.efforts) {
+                    "low"
+                } else {
+                    fam?.defaultEffort ?: selectedEffort
+                }
+                if (eff.isNotBlank()) "$selectedBase-$eff" else selectedBase
+            }
+        }
+
+        AgyCompactDialog(
+            onDismissRequest = { showFastControlModelModal = false },
+            title = trUi("控机模型", "Control Model"),
+            headerTrailing = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GhostActionPill(
+                        if (isTestingLatency) trUi("测速中...", "Testing...") else trUi("测速", "Test")
+                    ) {
+                        if (!isTestingLatency) {
+                            isTestingLatency = true
+                            latencyResult = null
+                            onTestFastControlLatency(
+                                resolveCandidateModel(),
+                                fastControlUseDirectApi,
+                                fastControlDirectApiModel
+                            ) { res ->
+                                isTestingLatency = false
+                                latencyResult = res
+                            }
+                        }
+                    }
+                    GhostActionPill(trUi("拉取模型", "Fetch")) { onFetchModels() }
+                }
+            },
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { showFastControlModelModal = false },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("确定", "OK"),
+                    onClick = {
+                        onFastControlModelChange(resolveCandidateModel())
+                        showFastControlModelModal = false
+                    },
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyPickerWell(
+                modifier = Modifier.heightIn(max = 228.dp).verticalScroll(rememberScrollState())
+            ) {
+                AgyPickerOptionRow(
+                    selected = selectedBase.isBlank(),
+                    title = trUi("自动", "Auto"),
+                    subtitle = trUi("自动选择轻量模型", "Automatically pick a lightweight model"),
+                    onClick = {
+                        selectedBase = ""
+                        latencyResult = null
+                    }
+                )
+                families.forEach { fam ->
+                    AgyPickerOptionRow(
+                        selected = selectedBase.equals(fam.baseId, ignoreCase = true),
+                        title = fam.displayName,
+                        subtitle = fam.baseId,
+                        subtitleMonospace = true,
+                        onClick = {
+                            selectedBase = fam.baseId
+                            selectedEffort = if ("low" in fam.efforts) "low" else fam.defaultEffort
+                            latencyResult = null
+                        }
+                    )
+                }
+            }
+
+            AgyAnimatedExpand(visible = selectedFamily != null && selectedFamily.efforts.isNotEmpty()) {
+                val efforts = selectedFamily?.efforts.orEmpty()
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        trUi("推理强度", "Reasoning Effort"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textMuted,
+                        modifier = Modifier.padding(start = 3.dp)
+                    )
+                    AgySegmentedPill(
+                        options = efforts.map { it to OrchestratorModelCatalog.effortDisplayName(it) },
+                        selected = selectedEffort,
+                        onSelect = {
+                            selectedEffort = it
+                            latencyResult = null
+                        }
+                    )
+                }
+            }
+
+            AgyAnimatedExpand(visible = isTestingLatency || latencyResult != null) {
+                val res = latencyResult
+                val statusText = when {
+                    isTestingLatency -> trUi("正在测试响应延迟...", "Measuring response latency...")
+                    res != null && res.ok -> "${res.channelLabel} · ${"%.2f".format(res.latencyMs / 1000.0)}s (${res.latencyMs}ms)"
+                    res != null -> res.detail.ifBlank { trUi("测速失败", "Test failed") }
+                    else -> ""
+                }
+                Text(
+                    text = statusText,
+                    fontSize = 11.5.sp,
+                    color = when {
+                        isTestingLatency -> c.textMuted
+                        res?.ok == true -> c.accent
+                        else -> MaterialTheme.colorScheme.error
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
             }
         }
     }

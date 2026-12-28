@@ -73,6 +73,10 @@ data class MainUiState(
     val autoApprove: Boolean = true,
     val proxyUrl: String = "",
     val apiKey: String = "",
+    val fastControlUseDirectApi: Boolean = false,
+    val fastControlModel: String = "",
+    val fastControlDirectApiModel: String = "",
+    val showControlPointer: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val useDynamicColor: Boolean = false,
@@ -141,6 +145,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoApprove = prefs.autoApprovePermissions,
             proxyUrl = prefs.proxyUrl,
             apiKey = prefs.apiKey,
+            fastControlUseDirectApi = prefs.fastControlUseDirectApi,
+            fastControlModel = prefs.fastControlModel,
+            fastControlDirectApiModel = prefs.fastControlDirectApiModel,
+            showControlPointer = prefs.showControlPointer,
             themeMode = prefs.themeMode,
             appLanguage = initialLanguage,
             useDynamicColor = prefs.useDynamicColor,
@@ -719,6 +727,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         AppI18n.apply(prefs.appLanguage)
+        FastPhoneExecutor.activeAcpClient = client
         client.learnedInlineLimitMb = prefs.learnedInlineMediaLimitMb
         client.onInlineMediaLimitLearned = { limitMb, _, _ ->
             prefs.learnedInlineMediaLimitMb = limitMb
@@ -2632,6 +2641,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelGeneration() {
+        FastPhoneExecutor.cancelActiveRun()
         val sid = _uiState.value.currentSessionId ?: return
         nextTurnToken(sid)
         inFlightPrompts.remove(sid)
@@ -3470,12 +3480,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            val cliRes = cliManager.loadCliSettings(st.mode)
-            val pluginsRes = cliManager.listPlugins(st.mode, st.proxyUrl, st.apiKey)
-            val mcpRes = cliManager.listMcpServers(st.mode, st.proxyUrl, st.apiKey)
-            val skillsRes = cliManager.listSkills(st.mode)
-            val rules = cliManager.readGlobalRules(st.mode)
-            val hooks = cliManager.readHooksJson(st.mode)
+            val cliDef = async(Dispatchers.IO) { cliManager.loadCliSettings(st.mode) }
+            val pluginsDef = async(Dispatchers.IO) { cliManager.listPlugins(st.mode, st.proxyUrl, st.apiKey) }
+            val mcpDef = async(Dispatchers.IO) { cliManager.listMcpServers(st.mode, st.proxyUrl, st.apiKey) }
+            val skillsDef = async(Dispatchers.IO) { cliManager.listSkills(st.mode) }
+            val rulesDef = async(Dispatchers.IO) { cliManager.readGlobalRules(st.mode) }
+            val hooksDef = async(Dispatchers.IO) { cliManager.readHooksJson(st.mode) }
+            val cliRes = cliDef.await()
+            val pluginsRes = pluginsDef.await()
+            val mcpRes = mcpDef.await()
+            val skillsRes = skillsDef.await()
+            val rules = rulesDef.await()
+            val hooks = hooksDef.await()
             val cliLoaded = cliRes.getOrNull()
             if (cliLoaded != null) {
                 _uiState.update {
@@ -3897,9 +3913,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppForegrounded() {
         val st = _uiState.value
-        if (stoppedForTaskRemoved ||
-            (st.connectionState == ConnectionState.DISCONNECTED && !st.manuallyStopped && connectJob?.isActive != true)
-        ) {
+        val engineDead = !client.isProcessAlive
+        val isKernelMissingError = st.connectionState == ConnectionState.ERROR &&
+            st.lastErrorCode == "E_KERNEL_MISSING"
+        val shouldAutoReconnect = !st.manuallyStopped &&
+            !isKernelMissingError &&
+            connectJob?.isActive != true && (
+                st.connectionState == ConnectionState.DISCONNECTED ||
+                st.connectionState == ConnectionState.ERROR ||
+                (st.connectionState == ConnectionState.READY && engineDead) ||
+                (st.connectionState == ConnectionState.CONNECTING && engineDead)
+            )
+        if (stoppedForTaskRemoved || shouldAutoReconnect) {
             stoppedForTaskRemoved = false
             connectAndReady()
         }
@@ -4409,6 +4434,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.alwaysShowFloatingCapsule = enabled
         _uiState.update { it.copy(alwaysShowFloatingCapsule = enabled) }
         AgyEngineService.setAlwaysShowFloatingCapsule(getApplication(), enabled)
+    }
+
+    fun setFastControlUseDirectApi(enabled: Boolean) {
+        prefs.fastControlUseDirectApi = enabled
+        _uiState.update { it.copy(fastControlUseDirectApi = enabled) }
+    }
+
+    fun setShowControlPointer(enabled: Boolean) {
+        prefs.showControlPointer = enabled
+        if (!enabled) ControlPointerOverlay.hideImmediately()
+        _uiState.update { it.copy(showControlPointer = enabled) }
+    }
+
+    fun setFastControlModel(modelId: String) {
+        val clean = modelId.trim()
+        prefs.fastControlModel = clean
+        _uiState.update { it.copy(fastControlModel = clean) }
+    }
+
+    fun setFastControlDirectApiModel(modelId: String) {
+        val clean = modelId.trim()
+        prefs.fastControlDirectApiModel = clean
+        _uiState.update { it.copy(fastControlDirectApiModel = clean) }
+    }
+
+    fun testFastControlLatency(
+        modelOverride: String,
+        useDirectApiOverride: Boolean,
+        directApiModelOverride: String,
+        onResult: (FastPhoneExecutor.LatencyTestResult) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = FastPhoneExecutor.testLatency(
+                context = getApplication(),
+                modelOverride = modelOverride,
+                useDirectApiOverride = useDirectApiOverride,
+                directApiModelOverride = directApiModelOverride
+            )
+            withContext(Dispatchers.Main) { onResult(res) }
+        }
     }
 
     fun notifyCapsuleAnchorChanged() {
@@ -5423,6 +5488,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        FastPhoneExecutor.activeAcpClient = null
         AppSelfBridge.handler = null
         client.stop()
     }
@@ -5511,6 +5577,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "dynamic_color" -> prefs.useDynamicColor.toString()
                     "super_island" -> prefs.alwaysShowSuperIsland.toString()
                     "floating_capsule" -> prefs.alwaysShowFloatingCapsule.toString()
+                    "fast_control_direct_api" -> prefs.fastControlUseDirectApi.toString()
+                    "fast_control_model" -> prefs.fastControlModel
+                    "fast_control_direct_api_model" -> prefs.fastControlDirectApiModel
                     "context_indicator" -> prefs.showContextIndicator.toString()
                     "auto_expand_thinking" -> prefs.autoExpandThinking.toString()
                     "auto_keep_accessibility" -> prefs.autoKeepAccessibility.toString()
@@ -5609,6 +5678,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
                         mainHandler.post { setAlwaysShowFloatingCapsule(b) }
                         okJson { put("key", key); put("value", b) }
+                    }
+                    "fast_control_direct_api" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        mainHandler.post { setFastControlUseDirectApi(b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "fast_control_model" -> {
+                        val clean = value.trim()
+                        mainHandler.post { setFastControlModel(clean) }
+                        okJson { put("key", key); put("value", clean) }
+                    }
+                    "fast_control_direct_api_model" -> {
+                        val clean = value.trim()
+                        mainHandler.post { setFastControlDirectApiModel(clean) }
+                        okJson { put("key", key); put("value", clean) }
                     }
                     "context_indicator" -> {
                         val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")

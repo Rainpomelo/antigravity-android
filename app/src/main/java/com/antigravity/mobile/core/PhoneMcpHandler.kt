@@ -87,6 +87,29 @@ class PhoneMcpHandler(
         val modeNote = if (isRoot) "Current mode: ROOT (uid=0)." else "Current mode: Standard (non-Root; use Accessibility actions)."
         return JSONArray().apply {
         put(JSONObject().apply {
+            put("name", "phone_auto")
+            put("description", "FAST autonomous device-control sub-executor ($modeNote). PREFERRED for multi-step UI tasks (opening apps, searching, navigating settings, reading info, filling forms). Runs an isolated ephemeral fast model loop with inline screenshots (completely bypasses media_0.jpg read_file round trips!) and returns ONE compact report. Stops automatically at payment/order/transfer/send/delete/uninstall/CAPTCHA screens returning STATUS: NEED_CONFIRM or BLOCKED. Reuses your existing signed-in account at zero extra cost by default.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("goal", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Clear Chinese or English goal describing what to accomplish on the phone.")
+                    })
+                    put("max_steps", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Optional step limit 1..12 (default 8).")
+                    })
+                    put("mode", JSONObject().apply {
+                        put("type", "string")
+                        put("enum", JSONArray().put("auto").put("tree").put("vision"))
+                        put("description", "Perception mode: \"auto\" (default adaptive hybrid: fast tree, attaches inline image only when needed), \"tree\" (UI tree only), or \"vision\" (attach image every step).")
+                    })
+                })
+                put("required", JSONArray().put("goal"))
+            })
+        })
+        put(JSONObject().apply {
             put("name", "phone_shot")
             put("description", "Capture the current Android main screen as a compressed JPEG. $modeNote In ROOT mode with floating overlay open, automatically tries zero-flicker app-layer capture first (TaskLayerCapture) and falls back to full-screen capture if unavailable; pass fullScreen=true only when you need system dialogs/IME/notifications. Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
             put("inputSchema", JSONObject().apply {
@@ -124,18 +147,18 @@ class PhoneMcpHandler(
         })
         put(JSONObject().apply {
             put("name", "phone_act")
-            put("description", "Execute one or more Android GUI actions (tap, tap-norm 0..1000, click node_id, swipe, scroll up/down/left/right, type utf8 text, key back/home/enter/recents/del/wakeup, open app, wait ms) in a single call. Defaults to return_mode=\"tree\" (~80ms, 1 round trip — ALWAYS prefer this for lists/prices/buttons!). Use return_mode=\"shot\" only when visual inspection is actually required. If your last step is already \"wait ...\", do NOT pass extra wait_ms.")
+            put("description", "For multi-step app tasks (2+ actions like open+search+sort), ALWAYS call phone_auto instead of looping phone_act. Execute one or more Android GUI actions in a SINGLE call. Steps: tap <x> <y>, tap-norm <0..1000> <0..1000>, click <node_id>, click-text <label>, click-text-exact <label>, wait-text <label> [timeout_ms], wait-idle [max_ms], swipe <x1> <y1> <x2> <y2> [ms], scroll <up|down|left|right>, scroll-node <up|down> [id], type <utf8 text>, key <back|home|enter|recents|del|wakeup>, open <app>, url <uri>, shortcut <name> [arg] (use \"shortcut list\"), wait <ms>. ALWAYS prefer shortcut + wait-idle/wait-text (NEVER hardcode wait 2000/2500)! Defaults to return_mode=\"tree\" (~38ms + event-driven settle wait).")
             put("inputSchema", JSONObject().apply {
                 put("type", "object")
                 put("properties", JSONObject().apply {
                     put("steps", JSONObject().apply {
                         put("type", "array")
                         put("items", JSONObject().apply { put("type", "string") })
-                        put("description", "Sequence of steps, e.g. [\"tap-norm 450 128\", \"wait 400\", \"type 6000 C28\", \"key enter\", \"wait 900\"].")
+                        put("description", "Sequence of steps, e.g. [\"shortcut taobao_search 耳机\", \"wait-text 价格\"] or [\"click-text 搜索\", \"type 6000 C28\", \"key enter\", \"wait-idle\"].")
                     })
                     put("wait_ms", JSONObject().apply {
                         put("type", "integer")
-                        put("description", "Optional trailing wait before returning tree/shot (skipped automatically if the last step is already a wait).")
+                        put("description", "Optional explicit trailing sleep (omit to use fast event-driven UI settle wait automatically).")
                     })
                     put("return_mode", JSONObject().apply {
                         put("type", "string")
@@ -313,154 +336,50 @@ class PhoneMcpHandler(
         }
         "app_self" -> AppSelfBridge.handleMcp(context, args)
         "phone_sys" -> SystemControlBridge.handleMcp(context, args)
+        "phone_auto" -> {
+            val goal = args.optString("goal", "").trim()
+            val maxSteps = args.optInt("max_steps", 8).coerceIn(1, 12)
+            val mode = args.optString("mode", "auto")
+            val report = FastPhoneExecutor.run(
+                context = context,
+                server = server,
+                mcpHandler = this,
+                goal = goal,
+                maxSteps = maxSteps,
+                mode = mode
+            )
+            val isErr = report.startsWith("STATUS: BLOCKED") && report.contains("无法启动")
+            textResult(report, isError = isErr)
+        }
         "phone_act" -> {
             val stepsArr = args.optJSONArray("steps") ?: JSONArray()
             val returnMode = args.optString("return_mode", "tree").lowercase()
+            val hasExplicitWait = args.has("wait_ms")
             val waitMs = args.optInt("wait_ms", if (returnMode == "tree") 250 else 400).coerceIn(0, 5000)
             val maxW = args.optInt("maxW", 600).coerceIn(320, 900)
             val appOnly = args.optBoolean("appOnly", false)
             val fullScreen = args.optBoolean("fullScreen", false)
 
-            val logLines = mutableListOf<String>()
             val blockedMsg = server.checkOverlayWarnCloseMsg()
             if (blockedMsg != null && returnMode != "tree") {
                 return textResult(blockedMsg, isError = true)
             }
 
-            val prefs = AppPrefs(context)
-            val isRoot = prefs.executionMode == ExecutionMode.ROOT
-            val (sw, sh) = server.getMainDisplaySizeForMcp()
-            val acc = AgyAccessibilityService.instance
-
-            // Only engage overlay passthrough if a step's target overlaps the floating overlay card
             val stepList = buildList {
                 for (i in 0 until stepsArr.length()) {
                     val s = stepsArr.optString(i).trim()
                     if (s.isNotEmpty()) add(s)
                 }
             }
-            val needsTouchPt = stepList.any { step -> stepOverlapsOverlay(step, sw, sh) }
-            val ptActive = if (needsTouchPt && acc != null && prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH) {
-                acc.setOverlayPassthrough(true, false)
-            } else false
-
-            try {
-                for (rawStep in stepList) {
-                    val sp = rawStep.indexOf(' ')
-                    val cmd = (if (sp < 0) rawStep else rawStep.substring(0, sp)).lowercase()
-                    val arg = if (sp < 0) "" else rawStep.substring(sp + 1).trim()
-                    val resLine = when (cmd) {
-                        "tap" -> {
-                            val parts = arg.split(Regex("\\s+"))
-                            val x = parts.getOrNull(0)?.toFloatOrNull() ?: error("invalid tap: $rawStep")
-                            val y = parts.getOrNull(1)?.toFloatOrNull() ?: error("invalid tap: $rawStep")
-                            server.execTapForMcp(isRoot, x, y)
-                            "TAP ${x.toInt()} ${y.toInt()}"
-                        }
-                        "tap-norm" -> {
-                            val parts = arg.split(Regex("\\s+"))
-                            val nx = parts.getOrNull(0)?.toFloatOrNull() ?: error("invalid tap-norm: $rawStep")
-                            val ny = parts.getOrNull(1)?.toFloatOrNull() ?: error("invalid tap-norm: $rawStep")
-                            val px = nx * sw / 1000f
-                            val py = ny * sh / 1000f
-                            server.execTapForMcp(isRoot, px, py)
-                            "TAP_NORM (${nx.toInt()},${ny.toInt()}) -> ${px.toInt()},${py.toInt()}"
-                        }
-                        "click" -> {
-                            val nid = arg.toIntOrNull() ?: error("invalid click id: $rawStep")
-                            val service = acc ?: error("Accessibility disabled")
-                            val (okClick, detail) = service.clickNode(nid)
-                            if (okClick) {
-                                "CLICK [$nid]"
-                            } else {
-                                val center = service.getNodeCenter(nid)
-                                    ?: error("click [$nid] failed: $detail")
-                                val (cx, cy) = center
-                                if (!ptActive &&
-                                    prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH &&
-                                    server.rectOverlapsOverlay(cx, cy, cx, cy)
-                                ) {
-                                    val tempPt = service.setOverlayPassthrough(true, false)
-                                    try {
-                                        server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
-                                    } finally {
-                                        if (tempPt) service.setOverlayPassthrough(false, false)
-                                    }
-                                } else {
-                                    val blocked = server.checkOverlayWarnCloseMsg()
-                                    if (blocked != null) error(blocked)
-                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
-                                }
-                                "CLICK [$nid] -> TAP $cx,$cy"
-                            }
-                        }
-                        "scroll-node" -> {
-                            val parts = arg.split(Regex("\\s+"))
-                            val forward = parts.getOrNull(0)?.lowercase() != "up"
-                            val nid = parts.getOrNull(1)?.toIntOrNull() ?: -1
-                            val service = acc ?: error("Accessibility disabled")
-                            val (okScr, detail) = service.scrollNode(nid, forward)
-                            if (!okScr) error("scroll-node failed: $detail")
-                            "SCROLL_NODE ${if (forward) "down" else "up"}"
-                        }
-                        "swipe" -> {
-                            val p = arg.split(Regex("\\s+"))
-                            val x1 = p.getOrNull(0)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
-                            val y1 = p.getOrNull(1)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
-                            val x2 = p.getOrNull(2)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
-                            val y2 = p.getOrNull(3)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
-                            val ms = p.getOrNull(4)?.toLongOrNull() ?: 320L
-                            server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms)
-                            "SWIPE ${x1.toInt()},${y1.toInt()}->${x2.toInt()},${y2.toInt()}"
-                        }
-                        "scroll" -> {
-                            val dir = arg.lowercase().ifBlank { "down" }
-                            val cx = sw / 2f; val cy = sh / 2f
-                            val (x1, y1, x2, y2, ms) = when (dir) {
-                                "down" -> listOf(cx, sh * 0.72f, cx, sh * 0.28f, 320f)
-                                "up" -> listOf(cx, sh * 0.28f, cx, sh * 0.72f, 320f)
-                                "left" -> listOf(sw * 0.82f, cy, sw * 0.18f, cy, 300f)
-                                "right" -> listOf(sw * 0.18f, cy, sw * 0.82f, cy, 300f)
-                                else -> error("unknown scroll dir: $dir")
-                            }
-                            server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms.toLong())
-                            "SCROLL $dir"
-                        }
-                        "type" -> {
-                            server.execTypeForMcp(isRoot, arg)
-                            "TYPED ${arg.take(30)}"
-                        }
-                        "key" -> {
-                            server.execKeyForMcp(isRoot, arg.lowercase())
-                            "KEY $arg"
-                        }
-                        "open" -> {
-                            val (okOpen, info) = server.execOpenForMcp(arg)
-                            if (!okOpen) error("open failed: $info")
-                            "OPENED $info"
-                        }
-                        "wait" -> {
-                            val w = (arg.toLongOrNull() ?: 250L).coerceIn(0L, 5000L)
-                            if (w > 0L) Thread.sleep(w)
-                            "WAIT ${w}ms"
-                        }
-                        else -> error("Unknown step: $rawStep")
-                    }
-                    logLines.add(resLine)
-                }
-            } finally {
-                if (ptActive && acc != null) {
-                    acc.setOverlayPassthrough(false, false)
-                }
-            }
-
-            val lastStepWasWait = stepList.lastOrNull()?.lowercase()?.let {
-                it == "wait" || it.startsWith("wait ")
-            } == true
-            if (waitMs > 0 && stepList.isNotEmpty() && returnMode != "none" && !lastStepWasWait) {
+            val execRes = executeStepsForExecutor(
+                stepList = stepList,
+                waitForSettle = (!hasExplicitWait && returnMode != "none"),
+                maxSettleMs = if (returnMode == "tree") 700L else 900L
+            )
+            if (hasExplicitWait && waitMs > 0 && stepList.isNotEmpty() && returnMode != "none" && !execRes.lastStepWasWait) {
                 Thread.sleep(waitMs.toLong())
             }
-            val summary = logLines.joinToString("\n").ifBlank { "NO_STEPS" }
+            val summary = execRes.logLines.joinToString("\n").ifBlank { "NO_STEPS" }
             when (returnMode) {
                 "none" -> textResult(summary)
                 "tree" -> textResult("$summary\n=== TREE ===\n${server.dumpTreeForMcp(false)}")
@@ -469,6 +388,288 @@ class PhoneMcpHandler(
         }
         else -> textResult("Unknown tool: $name", isError = true)
         }
+    }
+
+    internal data class ActionExecResult(
+        val logLines: List<String>,
+        val lastUiSeq: Long,
+        val lastStepWasWait: Boolean
+    )
+
+    internal fun runAutoForHttp(goal: String, maxSteps: Int = 8, mode: String = "auto"): String {
+        return FastPhoneExecutor.run(
+            context = context,
+            server = server,
+            mcpHandler = this,
+            goal = goal,
+            maxSteps = maxSteps,
+            mode = mode
+        )
+    }
+
+    internal fun executeStepsForExecutor(
+        stepList: List<String>,
+        waitForSettle: Boolean = true,
+        maxSettleMs: Long = 700L
+    ): ActionExecResult {
+        val logLines = mutableListOf<String>()
+        val prefs = AppPrefs(context)
+        val isRoot = prefs.executionMode == ExecutionMode.ROOT
+        val (sw, sh) = server.getMainDisplaySizeForMcp()
+        val acc = AgyAccessibilityService.instance
+
+        val needsTouchPt = stepList.any { step -> stepOverlapsOverlay(step, sw, sh) }
+        val ptActive = if (needsTouchPt && acc != null && prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH) {
+            acc.setOverlayPassthrough(true, false)
+        } else false
+
+        var lastUiSeq = acc?.currentUiEventSeq() ?: 0L
+        var pendingLaunchPrevPkg: String? = null
+        var stepWasLaunch = false
+        var stepWasSearchShortcut = false
+        try {
+            for (rawStep in stepList) {
+                lastUiSeq = acc?.currentUiEventSeq() ?: lastUiSeq
+                val sp = rawStep.indexOf(' ')
+                val cmd = (if (sp < 0) rawStep else rawStep.substring(0, sp)).lowercase()
+                val arg = if (sp < 0) "" else rawStep.substring(sp + 1).trim()
+                if (cmd == "open" || cmd == "shortcut" || cmd == "url") {
+                    pendingLaunchPrevPkg = acc?.currentFocusPackage()
+                    stepWasLaunch = true
+                    stepWasSearchShortcut = (cmd == "shortcut" && arg.lowercase().contains("_search"))
+                }
+                val resLine = when (cmd) {
+                    "tap" -> {
+                        val parts = arg.split(Regex("\\s+"))
+                        val x = parts.getOrNull(0)?.toFloatOrNull() ?: error("invalid tap: $rawStep")
+                        val y = parts.getOrNull(1)?.toFloatOrNull() ?: error("invalid tap: $rawStep")
+                        ControlPointerOverlay.showTap(context, x, y)
+                        server.execTapForMcp(isRoot, x, y)
+                        "TAP ${x.toInt()} ${y.toInt()}"
+                    }
+                    "tap-norm" -> {
+                        val parts = arg.split(Regex("\\s+"))
+                        val nx = parts.getOrNull(0)?.toFloatOrNull() ?: error("invalid tap-norm: $rawStep")
+                        val ny = parts.getOrNull(1)?.toFloatOrNull() ?: error("invalid tap-norm: $rawStep")
+                        val px = nx * sw / 1000f
+                        val py = ny * sh / 1000f
+                        ControlPointerOverlay.showTap(context, px, py)
+                        server.execTapForMcp(isRoot, px, py)
+                        "TAP_NORM (${nx.toInt()},${ny.toInt()}) -> ${px.toInt()},${py.toInt()}"
+                    }
+                    "click" -> {
+                        val nid = arg.toIntOrNull() ?: error("invalid click id: $rawStep")
+                        val service = acc ?: error("Accessibility disabled")
+                        val preCenter = service.getNodeCenter(nid)
+                        if (preCenter != null) {
+                            ControlPointerOverlay.showTap(context, preCenter.first.toFloat(), preCenter.second.toFloat())
+                        }
+                        val (okClick, detail) = service.clickNode(nid)
+                        if (okClick) {
+                            "CLICK [$nid]"
+                        } else {
+                            val center = preCenter ?: service.getNodeCenter(nid)
+                                ?: error("click [$nid] failed: $detail")
+                            val (cx, cy) = center
+                            if (preCenter == null) {
+                                ControlPointerOverlay.showTap(context, cx.toFloat(), cy.toFloat())
+                            }
+                            if (!ptActive &&
+                                prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH &&
+                                server.rectOverlapsOverlay(cx, cy, cx, cy)
+                            ) {
+                                val tempPt = service.setOverlayPassthrough(true, false)
+                                try {
+                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                                } finally {
+                                    if (tempPt) service.setOverlayPassthrough(false, false)
+                                }
+                            } else {
+                                val blocked = server.checkOverlayWarnCloseMsg()
+                                if (blocked != null) error(blocked)
+                                server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                            }
+                            "CLICK [$nid] -> TAP $cx,$cy"
+                        }
+                    }
+                    "scroll-node" -> {
+                        val parts = arg.split(Regex("\\s+"))
+                        val forward = parts.getOrNull(0)?.lowercase() != "up"
+                        val nid = parts.getOrNull(1)?.toIntOrNull() ?: -1
+                        val service = acc ?: error("Accessibility disabled")
+                        val (cx, cy) = (if (nid >= 0) service.getNodeCenter(nid) else null) ?: ((sw / 2) to (sh / 2))
+                        ControlPointerOverlay.showSwipe(
+                            context,
+                            cx.toFloat(),
+                            if (forward) cy + 180f else cy - 180f,
+                            cx.toFloat(),
+                            if (forward) cy - 180f else cy + 180f,
+                            280L
+                        )
+                        val (okScr, detail) = service.scrollNode(nid, forward)
+                        if (!okScr) error("scroll-node failed: $detail")
+                        "SCROLL_NODE ${if (forward) "down" else "up"}"
+                    }
+                    "swipe" -> {
+                        val p = arg.split(Regex("\\s+"))
+                        val x1 = p.getOrNull(0)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
+                        val y1 = p.getOrNull(1)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
+                        val x2 = p.getOrNull(2)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
+                        val y2 = p.getOrNull(3)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
+                        val ms = p.getOrNull(4)?.toLongOrNull() ?: 320L
+                        ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms)
+                        server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms)
+                        "SWIPE ${x1.toInt()},${y1.toInt()}->${x2.toInt()},${y2.toInt()}"
+                    }
+                    "scroll" -> {
+                        val dir = arg.lowercase().ifBlank { "down" }
+                        val cx = sw / 2f; val cy = sh / 2f
+                        val (x1, y1, x2, y2, ms) = when (dir) {
+                            "down" -> listOf(cx, sh * 0.72f, cx, sh * 0.28f, 320f)
+                            "up" -> listOf(cx, sh * 0.28f, cx, sh * 0.72f, 320f)
+                            "left" -> listOf(sw * 0.82f, cy, sw * 0.18f, cy, 300f)
+                            "right" -> listOf(sw * 0.18f, cy, sw * 0.82f, cy, 300f)
+                            else -> error("unknown scroll dir: $dir")
+                        }
+                        ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms.toLong())
+                        server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms.toLong())
+                        "SCROLL $dir"
+                    }
+                    "type" -> {
+                        server.execTypeForMcp(isRoot, arg)
+                        "TYPED ${arg.take(30)}"
+                    }
+                    "key" -> {
+                        server.execKeyForMcp(isRoot, arg.lowercase())
+                        "KEY $arg"
+                    }
+                    "click-text", "click-text-exact" -> {
+                        if (arg.isEmpty()) error("missing text for $cmd")
+                        val service = acc ?: error("Accessibility disabled")
+                        val exact = cmd == "click-text-exact"
+                        val (okClick, labelOrErr, center) = service.clickByText(arg, exact = exact)
+                        if (center == null) error("$cmd not found: $arg")
+                        ControlPointerOverlay.showTap(context, center.first.toFloat(), center.second.toFloat())
+                        if (okClick) {
+                            "CLICK_TEXT \"$labelOrErr\""
+                        } else {
+                            val (cx, cy) = center
+                            if (!ptActive &&
+                                prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH &&
+                                server.rectOverlapsOverlay(cx, cy, cx, cy)
+                            ) {
+                                val tempPt = service.setOverlayPassthrough(true, false)
+                                try {
+                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                                } finally {
+                                    if (tempPt) service.setOverlayPassthrough(false, false)
+                                }
+                            } else {
+                                val blocked = server.checkOverlayWarnCloseMsg()
+                                if (blocked != null) error(blocked)
+                                server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                            }
+                            "CLICK_TEXT \"$labelOrErr\" -> TAP $cx,$cy"
+                        }
+                    }
+                    "wait-text" -> {
+                        if (arg.isEmpty()) error("missing text for wait-text")
+                        val service = acc ?: error("Accessibility disabled")
+                        val lastSp = arg.lastIndexOf(' ')
+                        val trailingNum = if (lastSp > 0) arg.substring(lastSp + 1).toLongOrNull() else null
+                        val (queryText, timeoutMs) = if (trailingNum != null && trailingNum in 200L..15_000L) {
+                            arg.substring(0, lastSp).trim() to trailingNum
+                        } else {
+                            arg to 3500L
+                        }
+                        val (found, waited) = service.waitForText(queryText, timeoutMs = timeoutMs)
+                        if (!found) error("wait-text timed out (${waited}ms): $queryText")
+                        "WAIT_TEXT \"$queryText\" (${waited}ms)"
+                    }
+                    "wait-idle" -> {
+                        val service = acc
+                        val waited = if (service != null && stepWasLaunch) {
+                            val defaultMax = if (stepWasSearchShortcut) 3200L else 2600L
+                            val minNodes = if (stepWasSearchShortcut) 6 else 5
+                            val launchMax = (arg.toLongOrNull() ?: defaultMax).coerceIn(400L, 4500L)
+                            stepWasLaunch = false
+                            stepWasSearchShortcut = false
+                            service.waitForAppLaunchSettle(
+                                sinceSeq = lastUiSeq,
+                                prevPackage = pendingLaunchPrevPkg,
+                                quietMs = 220L,
+                                maxWaitMs = launchMax,
+                                initialChangeWaitMs = 1600L,
+                                minLabeledNodes = minNodes
+                            )
+                        } else if (service != null) {
+                            val maxMs = (arg.toLongOrNull() ?: 900L).coerceIn(150L, 4000L)
+                            service.waitForUiSettle(sinceSeq = lastUiSeq, quietMs = 130L, maxWaitMs = maxMs, initialChangeWaitMs = 200L)
+                        } else {
+                            val maxMs = (arg.toLongOrNull() ?: 900L).coerceIn(150L, 4000L)
+                            Thread.sleep(maxMs.coerceAtMost(250L))
+                            maxMs.coerceAtMost(250L)
+                        }
+                        "WAIT_IDLE ${waited}ms"
+                    }
+                    "url" -> {
+                        if (arg.isEmpty()) error("missing uri for url")
+                        val (okUrl, info) = server.execOpenUrlForMcp(arg)
+                        if (!okUrl) error("url failed: $info")
+                        "URL $info"
+                    }
+                    "shortcut" -> {
+                        val sp2 = arg.indexOf(' ')
+                        val sName = if (sp2 < 0) arg else arg.substring(0, sp2)
+                        val sArg = if (sp2 < 0) "" else arg.substring(sp2 + 1).trim()
+                        val (okSc, info) = server.execShortcutForMcp(sName, sArg)
+                        if (!okSc) error("shortcut failed: $info")
+                        info
+                    }
+                    "open" -> {
+                        val (okOpen, info) = server.execOpenForMcp(arg)
+                        if (!okOpen) error("open failed: $info")
+                        "OPENED $info"
+                    }
+                    "wait" -> {
+                        val w = (arg.toLongOrNull() ?: 250L).coerceIn(0L, 5000L)
+                        if (w > 0L) Thread.sleep(w)
+                        "WAIT ${w}ms"
+                    }
+                    else -> error("Unknown step: $rawStep")
+                }
+                logLines.add(resLine)
+            }
+        } finally {
+            if (ptActive && acc != null) {
+                acc.setOverlayPassthrough(false, false)
+            }
+        }
+
+        val lastCmd = stepList.lastOrNull()?.lowercase()?.substringBefore(' ').orEmpty()
+        val lastStepWasWait = lastCmd == "wait" || lastCmd == "wait-idle" || lastCmd == "wait-text"
+        if (waitForSettle && stepList.isNotEmpty() && !lastStepWasWait) {
+            if (acc != null && stepWasLaunch) {
+                acc.waitForAppLaunchSettle(
+                    sinceSeq = lastUiSeq,
+                    prevPackage = pendingLaunchPrevPkg,
+                    quietMs = 220L,
+                    maxWaitMs = if (stepWasSearchShortcut) 3200L else 2600L,
+                    initialChangeWaitMs = 1600L,
+                    minLabeledNodes = if (stepWasSearchShortcut) 6 else 5
+                )
+            } else if (acc != null) {
+                acc.waitForUiSettle(
+                    sinceSeq = lastUiSeq,
+                    quietMs = 130L,
+                    maxWaitMs = maxSettleMs,
+                    initialChangeWaitMs = 200L
+                )
+            } else {
+                Thread.sleep(200L)
+            }
+        }
+        return ActionExecResult(logLines = logLines, lastUiSeq = lastUiSeq, lastStepWasWait = lastStepWasWait)
     }
 
     private fun stepOverlapsOverlay(rawStep: String, sw: Int, sh: Int): Boolean {

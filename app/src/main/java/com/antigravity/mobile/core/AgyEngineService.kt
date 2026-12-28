@@ -188,6 +188,11 @@ class AgyEngineService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        val recentlyActivated = (android.os.SystemClock.uptimeMillis() - lastMainActiveUptimeMs) in 0L..1_800L
+        if (isMainActivityForeground || recentlyActivated) {
+            Log.i(TAG, "Ignoring stale onTaskRemoved while MainActivity is active/reopening")
+            return
+        }
         taskDismissed = true
         isServiceAlive = false
         liveRunning = false
@@ -656,11 +661,15 @@ class AgyEngineService : Service() {
         @Volatile
         private var taskDismissed: Boolean = false
 
+        @Volatile
+        private var lastMainActiveUptimeMs: Long = 0L
+
         var onUserStopRequested: (() -> Unit)? = null
         var onTaskRemovedRequested: (() -> Unit)? = null
 
         fun clearTaskDismissed() {
             taskDismissed = false
+            lastMainActiveUptimeMs = android.os.SystemClock.uptimeMillis()
         }
         var onTaskCancelRequested: (() -> Unit)? = null
         var onFollowUpPromptRequested: ((String) -> Unit)? = null
@@ -684,6 +693,7 @@ class AgyEngineService : Service() {
             isMainActivityForeground = inForeground
             if (inForeground) {
                 taskDismissed = false
+                lastMainActiveUptimeMs = android.os.SystemClock.uptimeMillis()
             }
             if (!isServiceAlive || (!inForeground && taskDismissed)) return
             val intent = Intent(context, AgyEngineService::class.java).apply {

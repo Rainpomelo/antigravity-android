@@ -1142,7 +1142,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val defaultChatDp = if (landscape) {
             ((safeH * 0.78f) / density - 122f).coerceIn(100f, maxChatDp)
         } else {
-            109f.coerceAtMost(maxChatDp)
+            336f.coerceAtMost(maxChatDp)
         }
         val savedW = prefs.getOverlayWidthPx(landscape)
         val widthPx = if (savedW > 0) savedW.coerceIn(minW, maxSavedW) else defaultW

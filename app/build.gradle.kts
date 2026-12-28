@@ -14,8 +14,8 @@ android {
         applicationId = "com.antigravity.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.2.15"
+        versionCode = 19
+        versionName = "1.2.16"
 
         ndk {
             abiFilters += "arm64-v8a"

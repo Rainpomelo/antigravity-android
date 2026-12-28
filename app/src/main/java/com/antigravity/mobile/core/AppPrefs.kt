@@ -143,6 +143,22 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("api_key", "") ?: ""
         set(value) = prefs.edit().putString("api_key", value.trim()).apply()
 
+    var fastControlUseDirectApi: Boolean
+        get() = prefs.getBoolean("fast_control_use_direct_api", false)
+        set(value) = prefs.edit().putBoolean("fast_control_use_direct_api", value).apply()
+
+    var fastControlModel: String
+        get() = prefs.getString("fast_control_model", "") ?: ""
+        set(value) = prefs.edit().putString("fast_control_model", value.trim()).apply()
+
+    var fastControlDirectApiModel: String
+        get() = prefs.getString("fast_control_direct_api_model", "") ?: ""
+        set(value) = prefs.edit().putString("fast_control_direct_api_model", value.trim()).apply()
+
+    var showControlPointer: Boolean
+        get() = prefs.getBoolean("show_control_pointer", true)
+        set(value) = prefs.edit().putBoolean("show_control_pointer", value).apply()
+
     var themeMode: ThemeMode
         get() = runCatching {
             ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.DARK.name)!!)

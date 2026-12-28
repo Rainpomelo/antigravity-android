@@ -153,14 +153,20 @@ object BundledTools {
         val stampFile = shellEscape("/data/adb/agy-root/bin/.tools_stamp")
         val selfDocSnippet = "if [ -f $selfDocSrc ]; then mkdir -p /data/adb/agy-root/.gemini; if [ ! -f $rootAgentsDst ]; then cp -f $selfDocSrc $rootAgentsDst; elif ! grep -qF $selfDocMarkerEsc $rootAgentsDst 2>/dev/null; then sed -i '/<!-- agy-self-control/,\$d' $rootAgentsDst 2>/dev/null || true; printf '\\n\\n' >> $rootAgentsDst && cat $selfDocSrc >> $rootAgentsDst; fi; fi"
         val rootManifestSnippet = "if [ -f $rootAgentsDst ]; then " +
+            "AWK_BIN=''; if [ -x /data/adb/agy-root/bin/busybox ]; then AWK_BIN='/data/adb/agy-root/bin/busybox awk'; elif [ -x /data/adb/agy-root/bin/awk ]; then AWK_BIN='/data/adb/agy-root/bin/awk'; elif command -v awk >/dev/null 2>&1; then AWK_BIN='awk'; fi; " +
+            "if [ -n \"\$AWK_BIN\" ]; then " +
+            "\$AWK_BIN 'BEGIN{skip=0; bl=0; out=0} /<!-- agy-capability-manifest-v/{skip=1; next} /## Phone MCP Fast-Call Cheat Sheet/{skip=1; next} /<!-- agy-capability-manifest-end -->/{skip=0; next} skip{next} /^- \\*\\*Root Skills Available\\*\\*:/{next} /^[[:space:]]*$/{bl++; next} {if(bl>0 && out>0) print \"\"; bl=0; print; out++}' $rootAgentsDst > ${rootAgentsDst}.tmp && mv -f ${rootAgentsDst}.tmp $rootAgentsDst; " +
+            "else " +
             "sed -i '/<!-- agy-capability-manifest-v/,/<!-- agy-capability-manifest-end -->/d' $rootAgentsDst 2>/dev/null || true; " +
+            "sed -i '/## Phone MCP Fast-Call Cheat Sheet/,/<!-- agy-capability-manifest-end -->/d' $rootAgentsDst 2>/dev/null || true; " +
+            "fi; " +
             "R_SKILLS=''; if [ -d /data/adb/agy-root/.gemini/config/skills ]; then " +
             "for sd in /data/adb/agy-root/.gemini/config/skills/*; do [ -f \"\$sd/SKILL.md\" ] || continue; " +
             "if grep -qiE 'requires_root:[[:space:]]*true|su[[:space:]]+-(c|M)|/data/adb/|chroot|magisk|kernelsu|ksud|apatch|svc[[:space:]]+(wifi|bluetooth)|settings[[:space:]]+put|setprop' \"\$sd/SKILL.md\" 2>/dev/null; then " +
             "sn=\"\$(basename \"\$sd\")\"; R_SKILLS=\"\${R_SKILLS:+\$R_SKILLS, }\"'`'\"\$sn\"'`'; fi; done; fi; " +
-            "printf '\\n%s\\n## Runtime Capability Manifest (Auto-Generated on Startup)\\n- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.\\n- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `sys` full hardware/settings/status/alarm/clipboard control, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_sys` (full direct control; `airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm=true`), `phone_island`, `app_self` (including `root_env`).\\n' '${CapabilityIsolator.MANIFEST_MARKER}' >> $rootAgentsDst; " +
+            "printf '\\n%s\\n## Runtime Capability Manifest (Auto-Generated on Startup)\\n- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.\\n- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `shortcut`, `sys` full hardware/settings/status/alarm/clipboard control, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_sys` (full direct control; `airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm=true`), `phone_island`, `app_self` (including `root_env`).\\n' '${CapabilityIsolator.MANIFEST_MARKER}' >> $rootAgentsDst; " +
             "if [ -n \"\$R_SKILLS\" ]; then printf -- '- **Root Skills Available**: %s.\\n' \"\$R_SKILLS\" >> $rootAgentsDst; fi; " +
-            "printf '%s\\n' '<!-- agy-capability-manifest-end -->' >> $rootAgentsDst; fi"
+            "printf '\\n## Phone MCP Fast-Call Cheat Sheet (ServerName=\"phone\")\\n- **MANDATORY ROUTING (Supersedes older workflow notes above)**:\\n  - Multi-step GUI tasks (2+ actions: open app + search/sort/read/navigate/fill) -> **MUST call `phone_auto` in ONE call first** instead of looping `phone_act`/`phone_island`/`phone_shot`.\\n  - **No Main-Model Rework**: When `phone_auto` returns `STATUS: DONE` or `STATUS: NEED_CONFIRM`, trust its report and reply directly to the user — do **NOT** call follow-up `phone_tree`/`phone_shot`/`phone_act` unless `phone_auto` returned `PARTIAL`/`BLOCKED` or the user explicitly asked for visual details missing from its summary.\\n  - **Explicit Sticker/Safety Goal**: When the user asks for 表情包/贴纸/sticker/meme in comments/chat, tell `phone_auto` to open the custom/image sticker tab (`自定义表情`/`图片表情`) rather than classic yellow emojis, and stop at that panel before sending (`NEED_CONFIRM`).\\n  - Single-step controls -> `phone_sys` or 1 `phone_tree`/`phone_act` directly.\\n  - When calling `phone_act`, use `shortcut <name> <arg>` and `wait-idle` / `wait-text <q>`; **NEVER** hardcode `wait 2000`/`wait 2500`.\\n- Call `call_mcp_tool(ServerName=\"phone\", ToolName=..., Arguments=...)` directly — do **NOT** waste Turn 1 calling `read_file` on `mcp/phone/*.json`.\\n- `phone_auto` (**PREFERRED for multi-step UI tasks**): `{goal:string, max_steps?:1..12, mode?:\"auto\"|\"tree\"|\"vision\"}` — fast isolated low-effort executor with inline images (zero `media_0.jpg` double round-trip!).\\n- `phone_tree`: `{all?:bool}` (~37ms; includes `chk/radio/sw/et/tab`, `checked/sel/dis/foc`, `state=\"...\"`, `hint:...`).\\n- `phone_act`: `{steps:string[], return_mode?:\"tree\"|\"shot\"|\"none\", wait_ms?:int, maxW?:int, appOnly?:bool, fullScreen?:bool}` — steps: `click <id>`, `click-text <q>`, `click-text-exact <q>`, `wait-text <q> [ms]`, `wait-idle [ms]`, `tap <x> <y>`, `tap-norm <0..1000> <0..1000>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `scroll <up|down|left|right>`, `scroll-node <up|down> [id]`, `type <text>`, `key <back|home|enter|recents|del|wakeup>`, `open <app>`, `url <uri>`, `shortcut <name> [arg]` (`shortcut list`), `wait <ms>`.\\n- `phone_shot`: `{maxW?:int, appOnly?:bool, fullScreen?:bool}` — JPEG only when `phone_tree` lacks needed visuals.\\n- `phone_sys`: `{action, value?, sub?, stream?, percent?, auto?, confirm?, hour?, minute?, seconds?, label?, title?, start_ms?, duration_min?, text?, page?}`.\\n- `phone_island`: `{status, detail, progress?:int}`.\\n- `app_self`: `{action, sub?, key?, value?, id?, title?, pinned?, cats?, confirm?, dry_run?, sort?, limit?, tab?, tail?, msg?}`.\\n%s\\n' '<!-- agy-capability-manifest-end -->' >> $rootAgentsDst; fi"
         return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi; $rootManifestSnippet"
     }
 
@@ -442,7 +448,7 @@ sleep_ms() {
 try_root_app_layer_shot() {
   local out_path="${'$'}1"
   local max_w="${'$'}{2:-600}"
-  local resp vis is_true apk_path info
+  local resp vis is_true apk_path info e_out meta
   [ "${'$'}IS_ROOT" -eq 1 ] || return 1
   resp=${'$'}(api_get "/overlay/state" 2>/dev/null || true)
   split_resp "${'$'}resp"
@@ -450,6 +456,16 @@ try_root_app_layer_shot() {
   vis=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.visible // false' 2>/dev/null || echo "false")
   is_true=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.isTrueOverlay // false' 2>/dev/null || echo "false")
   [ "${'$'}vis" = "true" ] && [ "${'$'}is_true" = "true" ] || return 1
+  # Fast path: reuse persistent warm TaskLayerCapture daemon via PhoneControlServer
+  e_out=${'$'}(url_enc "${'$'}out_path")
+  resp=${'$'}(api_post "/app-shot?maxW=${'$'}max_w&out=${'$'}e_out" "" 2>/dev/null || true)
+  split_resp "${'$'}resp"
+  if [ "${'$'}RESP_CODE" = "200" ] && [ -s "${'$'}out_path" ]; then
+    meta=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.meta // "OK"' 2>/dev/null || echo "OK")
+    chmod 644 "${'$'}out_path" 2>/dev/null || true
+    echo "${'$'}meta (auto zero-flicker app layer; pass --full for system dialogs/IME)"
+    return 0
+  fi
   apk_path=${'$'}(/system/bin/pm path com.antigravity.mobile 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')
   [ -n "${'$'}apk_path" ] && [ -f "${'$'}apk_path" ] || return 1
   info=${'$'}(CLASSPATH="${'$'}apk_path" /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 "${'$'}out_path" "${'$'}max_w" 2>/dev/null) || return 1
@@ -587,6 +603,19 @@ case "${'$'}CMD" in
         die "App not found: ${'$'}target"
       fi
       echo "OPENED target=${'$'}{comp:-${'$'}target} display=0"
+    fi
+    ;;
+  shortcut)
+    sname="${'$'}{ARGS[1]:-list}"
+    sarg="${'$'}{ARGS[*]:2}"
+    e_n=${'$'}(url_enc "${'$'}sname")
+    e_a=${'$'}(url_enc "${'$'}sarg")
+    resp=${'$'}(api_post "/shortcut?name=${'$'}e_n&arg=${'$'}e_a" "") || die "shortcut request failed"
+    split_resp "${'$'}resp"
+    if [ "${'$'}RESP_CODE" = "200" ]; then
+      printf '%s\n' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.result // "OK"'
+    else
+      die_resp "shortcut failed"
     fi
     ;;
   url)
@@ -1273,6 +1302,7 @@ phone-ctl commands (ROOT mode):
   apps [query]
   open <app_name_or_pkg> [--vd]
   url <uri> [--vd]
+  shortcut <name|list> [arg]
   shot [--app | --vd] [out.jpg]
   tree [--all] [--vd]
   click <node_id>
@@ -1296,6 +1326,7 @@ phone-ctl commands (Standard / non-Root mode):
   apps [query]
   open <app_name_or_pkg>
   url <uri>
+  shortcut <name|list> [arg]
   shot [out.jpg]
   tree [--all]
   click <node_id>
@@ -1355,6 +1386,7 @@ In Normal User Mode, you do **NOT** have Root privileges (no `su`, no `/data/adb
 - `phone-ctl apps [query]` — fuzzy-search installed apps by Chinese/English display name or package name.
 - `phone-ctl open <app_name_or_pkg>` — launch an app on the main screen.
 - `phone-ctl url <uri>` — open a deep link or URL.
+- `phone-ctl shortcut <name|list> [arg]` — one-hop high-frequency intents (dial/sms/web/map_search/map_nav/installed CN app shortcuts).
 - `phone-ctl tree [--all]` — dump visible interactive UI nodes `[idx]` with `(cx,cy)` and flags; automatically filters out Antigravity's floating overlay & system notifications (pass `--all` to include overlays).
 - `phone-ctl click <node_id>` — directly trigger Accessibility `ACTION_CLICK` on node `[node_id]` from `tree`, penetrating any floating overlay or heads-up notification above it without coordinate mis-taps!
 - `phone-ctl scroll-node <up|down> [node_id]` — scroll the underlying scrollable container directly without touch coordinate interference.
@@ -1368,8 +1400,9 @@ In Normal User Mode, you do **NOT** have Root privileges (no `su`, no `/data/adb
 - `phone-ctl batch [--with-tree | --with-shot] [--wait <ms>] "<step1>" "<step2>" ...` — execute multiple actions (`click <id>`, `tap <x> <y>`, `tap-norm <nx> <ny>`, `type <text>`, `key <k>`, `scroll <dir>`, `swipe ...`, `wait <ms>`, `open <app>`) in a single call and optionally return the updated UI tree or screenshot right away (cuts LLM round trips in half!).
 
 ### Speed Best Practices
-- **Prefer `tree` over `shot`**: `phone-ctl tree` takes ~80ms with no screenshot rate limit or image tokens. Only call `shot` when the UI lacks readable nodes or visual verification is needed.
-- **Chain known steps with `batch`**: e.g. `phone-ctl batch --with-tree "click 5" "type keyword" "key enter"` instead of 4 separate tool calls.
+- **Delegate multi-step UI tasks to `phone_auto` first**: for any task needing 2+ GUI actions (open app + search/sort/read/navigate/fill), call MCP `phone_auto` in one call instead of looping `phone_act`/`phone_island`/`phone_shot`.
+- **Prefer `tree` over `shot`**: `phone-ctl tree` takes ~38ms with no screenshot rate limit or image tokens. Only call `shot` when the UI lacks readable nodes or visual verification is needed.
+- **Use `shortcut` & event waits**: prefer `shortcut <name> <arg>` and `wait-idle` / `wait-text` instead of hardcoded `wait 2000` / `wait 2500`. Chain known steps with `batch`.
 
 ### Strict Safety Red Lines
 - **NEVER** tap Final Payment / Pay Now / Submit Order / Confirm Transfer / Send Message / Delete / Uninstall / Grant Sensitive Permissions without stopping right before that final action and asking the user to confirm!

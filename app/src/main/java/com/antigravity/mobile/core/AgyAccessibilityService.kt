@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -17,6 +18,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,8 +45,155 @@ class AgyAccessibilityService : AccessibilityService() {
         _connectedFlow.value = true
     }
 
+    private val uiEventSeq = AtomicLong(0L)
+    private val lastUiEventUptimeMs = AtomicLong(0L)
+    private val uiEventMonitor = Object()
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand traversal is triggered via dumpTree/inputText; no continuous event work needed.
+        if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg == "com.antigravity.mobile" || pkg == "com.android.systemui") return
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            lastUiEventUptimeMs.set(SystemClock.uptimeMillis())
+            uiEventSeq.incrementAndGet()
+            synchronized(uiEventMonitor) {
+                uiEventMonitor.notifyAll()
+            }
+        }
+    }
+
+    fun currentUiEventSeq(): Long = uiEventSeq.get()
+
+    /**
+     * Event-driven settle wait: returns as soon as the UI has stopped emitting window/content
+     * events for [quietMs], or right after [initialChangeWaitMs] if nothing changed at all.
+     */
+    fun waitForUiSettle(
+        sinceSeq: Long,
+        quietMs: Long = 130L,
+        maxWaitMs: Long = 900L,
+        initialChangeWaitMs: Long = 220L
+    ): Long {
+        val start = SystemClock.uptimeMillis()
+        val deadline = start + maxWaitMs.coerceIn(80L, 4500L)
+        val initWait = initialChangeWaitMs.coerceIn(60L, maxWaitMs.coerceAtLeast(60L))
+        val quiet = quietMs.coerceIn(50L, 800L)
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) return (now - start).coerceAtLeast(0L)
+            val curSeq = uiEventSeq.get()
+            if (curSeq <= sinceSeq) {
+                val initLeft = (start + initWait) - now
+                if (initLeft <= 0L) return (now - start).coerceAtLeast(0L)
+                synchronized(uiEventMonitor) {
+                    if (uiEventSeq.get() <= sinceSeq) {
+                        runCatching { uiEventMonitor.wait(initLeft.coerceAtMost(80L)) }
+                    }
+                }
+            } else {
+                val idleFor = now - lastUiEventUptimeMs.get()
+                if (idleFor >= quiet) return (now - start).coerceAtLeast(0L)
+                val waitSlice = (quiet - idleFor).coerceAtMost(deadline - now).coerceAtLeast(15L)
+                synchronized(uiEventMonitor) {
+                    runCatching { uiEventMonitor.wait(waitSlice.coerceAtMost(60L)) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Lightweight short-circuit counter of visible labeled nodes (<3ms) so launch settle waits
+     * past blank splash/loading shells before returning control to the model.
+     */
+    private fun countLabeledVisibleNodes(limit: Int, displayId: Int = 0): Int {
+        if (limit <= 0) return 0
+        val roots = getRootsForDisplay(displayId, includeOverlay = false)
+        if (roots.isEmpty()) return 0
+        var count = 0
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 24 || count >= limit) return
+            if (!node.isVisibleToUser) return
+            val hasText = !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()
+            if (hasText) {
+                count++
+                if (count >= limit) return
+            }
+            val n = node.childCount
+            for (i in 0 until n) {
+                if (count >= limit) return
+                visit(node.getChild(i), depth + 1)
+            }
+        }
+        for (root in roots) {
+            if (count >= limit) break
+            visit(root, 0)
+        }
+        return count
+    }
+
+    /**
+     * Launch-aware settle wait after `open`/`shortcut`/`url`: waits up to [initialChangeWaitMs]
+     * for the foreground package to switch (or content events to advance), then waits for [quietMs]
+     * of quiet time AND at least [minLabeledNodes] visible labeled nodes up to [maxWaitMs].
+     */
+    fun waitForAppLaunchSettle(
+        sinceSeq: Long,
+        prevPackage: String?,
+        quietMs: Long = 220L,
+        maxWaitMs: Long = 2600L,
+        initialChangeWaitMs: Long = 1600L,
+        minLabeledNodes: Int = 5
+    ): Long {
+        val start = SystemClock.uptimeMillis()
+        val limit = maxWaitMs.coerceIn(400L, 4500L)
+        val deadline = start + limit
+        val initLimit = start + initialChangeWaitMs.coerceIn(400L, limit)
+        val quiet = quietMs.coerceIn(80L, 800L)
+        val prev = prevPackage?.trim().orEmpty()
+        var sawTransition = false
+
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) return (now - start).coerceAtLeast(0L)
+
+            if (!sawTransition) {
+                val seqAdvanced = uiEventSeq.get() > sinceSeq
+                val pkgChanged = prev.isNotEmpty() && runCatching {
+                    val curPkg = currentFocusPackage().orEmpty()
+                    curPkg.isNotEmpty() && curPkg != prev
+                }.getOrDefault(false)
+                if (pkgChanged || (seqAdvanced && (prev.isEmpty() || (now - start) >= 700L))) {
+                    sawTransition = true
+                    continue
+                }
+                if (now >= initLimit) {
+                    return (now - start).coerceAtLeast(0L)
+                }
+                synchronized(uiEventMonitor) {
+                    runCatching { uiEventMonitor.wait(80L) }
+                }
+            } else {
+                val idleFor = now - lastUiEventUptimeMs.get()
+                if (idleFor >= quiet && (now - start) >= 300L) {
+                    if (minLabeledNodes <= 0 || countLabeledVisibleNodes(minLabeledNodes) >= minLabeledNodes) {
+                        return (now - start).coerceAtLeast(0L)
+                    }
+                    // Still on a blank splash / loading spinner: wait briefly for real content
+                    val waitLeft = (deadline - now).coerceAtMost(120L).coerceAtLeast(20L)
+                    synchronized(uiEventMonitor) {
+                        runCatching { uiEventMonitor.wait(waitLeft) }
+                    }
+                    continue
+                }
+                val waitSlice = (quiet - idleFor).coerceAtMost(deadline - now).coerceAtLeast(20L)
+                synchronized(uiEventMonitor) {
+                    runCatching { uiEventMonitor.wait(waitSlice.coerceAtMost(60L)) }
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -57,6 +206,7 @@ class AgyAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        ControlPointerOverlay.detach()
         floatingOverlay?.hideImmediate()
         floatingOverlay = null
         if (instance === this) {
@@ -67,6 +217,7 @@ class AgyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        ControlPointerOverlay.detach()
         floatingOverlay?.hideImmediate()
         floatingOverlay = null
         if (instance === this) {
@@ -138,24 +289,48 @@ class AgyAccessibilityService : AccessibilityService() {
         val maxScreenW = dm.widthPixels.coerceAtLeast(1)
         val maxScreenH = dm.heightPixels.coerceAtLeast(1)
 
+        fun shortRoleTag(className: CharSequence?): String {
+            val cls = className?.toString().orEmpty()
+            return when {
+                cls.endsWith("CheckBox") -> "chk"
+                cls.endsWith("RadioButton") -> "radio"
+                cls.endsWith("Switch") || cls.endsWith("ToggleButton") -> "sw"
+                cls.endsWith("EditText") -> "et"
+                cls.endsWith("TabWidget") || cls.contains("ActionBar\$Tab") -> "tab"
+                else -> ""
+            }
+        }
+
         fun visit(node: AccessibilityNodeInfo?) {
             if (node == null || lines.size >= MAX_TREE_NODES) return
             if (!node.isVisibleToUser) return
 
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val label = when {
-                text.isNotEmpty() && desc.isNotEmpty() && text != desc -> "$text ($desc)"
-                text.isNotEmpty() -> text
-                else -> desc
-            }.replace('\n', ' ').replace('\r', ' ').take(100)
-
+            val hint = node.hintText?.toString()?.trim().orEmpty()
+            val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                node.stateDescription?.toString()?.trim().orEmpty()
+            } else ""
             val clickable = node.isClickable
             val editable = node.isEditable
             val checkable = node.isCheckable
             val scrollable = node.isScrollable
+            val selected = node.isSelected
+            val enabled = node.isEnabled
+            val focused = node.isFocused
+            val roleTag = shortRoleTag(node.className)
 
-            if (label.isNotEmpty() || clickable || editable || scrollable) {
+            val label = when {
+                text.isNotEmpty() && desc.isNotEmpty() && text != desc -> "$text ($desc)"
+                text.isNotEmpty() -> text
+                desc.isNotEmpty() -> desc
+                editable && hint.isNotEmpty() -> "hint:$hint"
+                else -> ""
+            }.replace('\n', ' ').replace('\r', ' ').take(100)
+
+            val cleanState = stateDesc.replace('\n', ' ').replace('\r', ' ').take(32)
+
+            if (label.isNotEmpty() || clickable || editable || scrollable || checkable || selected || cleanState.isNotEmpty()) {
                 node.getBoundsInScreen(rect)
                 if (rect.width() > 0 && rect.height() > 0 &&
                     rect.right > 0 && rect.bottom > 0 &&
@@ -164,14 +339,18 @@ class AgyAccessibilityService : AccessibilityService() {
                     val cx = rect.centerX()
                     val cy = rect.centerY()
                     val flags = buildList {
+                        if (roleTag.isNotEmpty()) add(roleTag)
                         if (clickable) add("click")
                         if (editable) add("edit")
                         if (scrollable) add("scroll")
                         if (checkable) add(if (node.isChecked) "checked" else "check")
+                        if (selected) add("sel")
+                        if (!enabled) add("dis")
+                        if (focused) add("foc")
                     }.joinToString(",")
                     val shortId = node.viewIdResourceName?.substringAfterLast('/')?.take(32).orEmpty()
                     // Deduplicate empty nested clickable wrappers sharing the same center and flags
-                    val isEmptyDup = label.isEmpty() && shortId.isEmpty() && !editable && !scrollable &&
+                    val isEmptyDup = label.isEmpty() && cleanState.isEmpty() && shortId.isEmpty() && !editable && !scrollable &&
                         !seenEmpty.add("$cx,$cy,$flags")
                     if (!isEmptyDup) {
                         val idx = lines.size
@@ -179,6 +358,9 @@ class AgyAccessibilityService : AccessibilityService() {
                             append('[').append(idx).append("] (").append(cx).append(',').append(cy).append(')')
                             if (label.isNotEmpty()) {
                                 append(" \"").append(label.replace("\"", "'")).append('"')
+                            }
+                            if (cleanState.isNotEmpty() && !label.contains(cleanState, ignoreCase = true)) {
+                                append(" state=\"").append(cleanState.replace("\"", "'")).append('"')
                             }
                             if (flags.isNotEmpty()) {
                                 append(" [").append(flags).append(']')
@@ -275,6 +457,127 @@ class AgyAccessibilityService : AccessibilityService() {
         node.getBoundsInScreen(r)
         if (r.width() <= 0 || r.height() <= 0) return null
         return r.centerX() to r.centerY()
+    }
+
+    /**
+     * Find the best visible node matching [query] by text / contentDescription / hintText.
+     * Scores exact matches above substring matches, and prefers interactive nodes on ties.
+     */
+    fun findNodeByText(
+        query: String,
+        exact: Boolean = false,
+        displayId: Int = 0
+    ): Pair<AccessibilityNodeInfo, Rect>? {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) return null
+        val roots = getRootsForDisplay(displayId, includeOverlay = false)
+        if (roots.isEmpty()) return null
+
+        val dm = resources.displayMetrics
+        val maxScreenW = dm.widthPixels.coerceAtLeast(1)
+        val maxScreenH = dm.heightPixels.coerceAtLeast(1)
+        val tmpRect = Rect()
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestRect: Rect? = null
+        var bestScore = Int.MIN_VALUE
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40) return
+            if (!node.isVisibleToUser) return
+
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val hint = node.hintText?.toString()?.trim().orEmpty()
+            val candidates = listOf(text, desc, hint)
+
+            var matchScore = 0
+            for (cand in candidates) {
+                if (cand.isEmpty()) continue
+                val low = cand.lowercase()
+                if (low == needle) {
+                    matchScore = maxOf(matchScore, 100)
+                } else if (!exact && low.contains(needle)) {
+                    matchScore = maxOf(matchScore, 50)
+                }
+            }
+
+            if (matchScore > 0) {
+                node.getBoundsInScreen(tmpRect)
+                if (tmpRect.width() > 0 && tmpRect.height() > 0 &&
+                    tmpRect.right > 0 && tmpRect.bottom > 0 &&
+                    tmpRect.left < maxScreenW && tmpRect.top < maxScreenH
+                ) {
+                    var score = matchScore
+                    if (node.isClickable) score += 20
+                    if (node.isEditable) score += 15
+                    if (node.isCheckable) score += 12
+                    if (node.isEnabled) score += 5
+                    // Prefer slightly tighter/specific elements over huge container labels
+                    if (text.length in 1..24 || desc.length in 1..24) score += 4
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestNode = node
+                        bestRect = Rect(tmpRect)
+                    }
+                }
+            }
+
+            val count = node.childCount
+            for (i in 0 until count) {
+                visit(node.getChild(i), depth + 1)
+            }
+        }
+
+        roots.forEach { visit(it, 0) }
+        val n = bestNode ?: return null
+        val r = bestRect ?: return null
+        return n to r
+    }
+
+    /**
+     * Locate a visible node by label and perform Accessibility click.
+     * Returns Triple(clickedByAccessibility, matchedLabelOrError, centerCoordsOrNull).
+     */
+    fun clickByText(
+        query: String,
+        exact: Boolean = false,
+        displayId: Int = 0
+    ): Triple<Boolean, String, Pair<Int, Int>?> {
+        val (node, rect) = findNodeByText(query, exact = exact, displayId = displayId)
+            ?: return Triple(false, "NOT_FOUND", null)
+        val matchedLabel = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: node.hintText?.toString()?.trim().orEmpty()
+            .take(60)
+        val target = findAncestor(node) { it.isClickable } ?: node
+        val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        return Triple(ok, matchedLabel.ifBlank { query }, rect.centerX() to rect.centerY())
+    }
+
+    /**
+     * Poll-free event-driven wait until a visible node containing [query] appears.
+     */
+    fun waitForText(
+        query: String,
+        timeoutMs: Long = 3500L,
+        displayId: Int = 0
+    ): Pair<Boolean, Long> {
+        val start = SystemClock.uptimeMillis()
+        val limit = timeoutMs.coerceIn(200L, 15_000L)
+        val deadline = start + limit
+        while (true) {
+            if (findNodeByText(query, exact = false, displayId = displayId) != null) {
+                return true to (SystemClock.uptimeMillis() - start).coerceAtLeast(0L)
+            }
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining <= 0L) {
+                return false to (SystemClock.uptimeMillis() - start).coerceAtLeast(0L)
+            }
+            synchronized(uiEventMonitor) {
+                runCatching { uiEventMonitor.wait(remaining.coerceAtMost(90L)) }
+            }
+        }
     }
 
     fun clickNode(index: Int): Pair<Boolean, String> {

@@ -108,6 +108,7 @@ class PhoneControlServer(
         workerPool?.shutdownNow()
         workerPool = null
         stopVirtualDisplay()
+        synchronized(tlcLock) { closeTlcLocked() }
         synchronized(suLock) { closeSuLocked() }
         runCatching { endpointFile().delete() }
     }
@@ -298,6 +299,10 @@ class PhoneControlServer(
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
+                val preCenter = acc.getNodeCenter(id)
+                if (preCenter != null) {
+                    ControlPointerOverlay.showTap(context, preCenter.first.toFloat(), preCenter.second.toFloat())
+                }
                 val (ok, detail) = acc.clickNode(id)
                 val json = JSONObject().apply {
                     put("ok", ok)
@@ -332,6 +337,68 @@ class PhoneControlServer(
                 }.toString()
                 writeResponse(out, code, "application/json", json)
             }
+            method == "POST" && path == "/auto" -> {
+                val goal = query["goal"]?.trim()?.ifEmpty { null }
+                    ?: body.toString(StandardCharsets.UTF_8).trim()
+                val maxSteps = (query["max_steps"]?.toIntOrNull() ?: 8).coerceIn(1, 12)
+                val mode = query["mode"]?.trim().orEmpty().ifBlank { "auto" }
+                val report = mcpHandler.runAutoForHttp(goal, maxSteps, mode)
+                writeResponse(out, 200, "text/plain; charset=utf-8", report)
+            }
+            method == "POST" && path == "/shortcut" -> {
+                val name = query["name"]?.trim().orEmpty()
+                val arg = query["arg"]?.trim()?.ifEmpty { null }
+                    ?: body.toString(StandardCharsets.UTF_8).trim()
+                val res = AppShortcutBridge.execute(context, name, arg, ::launchIntentSmart)
+                val json = JSONObject().apply {
+                    put("ok", res.ok)
+                    if (res.ok) put("result", res.message) else put("error", res.message)
+                }.toString()
+                writeResponse(out, res.code, "application/json; charset=utf-8", json)
+            }
+            method == "POST" && path == "/app-shot" -> {
+                val isRoot = AppPrefs(context).executionMode == ExecutionMode.ROOT
+                if (!isRoot) {
+                    writeResponse(out, 403, "application/json", """{"ok":false,"error":"app-shot is only available in ROOT mode"}""")
+                    return
+                }
+                val maxW = (query["maxW"]?.toIntOrNull() ?: 600).coerceIn(240, 1200)
+                val requestedOut = query["out"]?.trim().orEmpty()
+                val targetFile = if (requestedOut.isNotEmpty()) {
+                    val f = File(requestedOut)
+                    val canon = runCatching { f.canonicalPath }.getOrDefault("")
+                    val allowedCache = context.cacheDir.canonicalPath + File.separator
+                    val allowedFiles = context.filesDir.canonicalPath + File.separator
+                    val allowedRootTmp = "/data/adb/agy-root/tmp/"
+                    if (canon.startsWith(allowedCache) || canon.startsWith(allowedFiles) || canon.startsWith(allowedRootTmp)) {
+                        f
+                    } else {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":"invalid output path"}""")
+                        return
+                    }
+                } else {
+                    File(context.cacheDir, "mcp_app_shot.jpg")
+                }
+                val t0 = System.nanoTime()
+                val res = captureTaskLayerToFile(targetFile, maxW)
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                res.onSuccess { meta ->
+                    val json = JSONObject().apply {
+                        put("ok", true)
+                        put("path", targetFile.absolutePath)
+                        put("meta", meta)
+                        put("elapsedMs", elapsedMs)
+                    }.toString()
+                    writeResponse(out, 200, "application/json; charset=utf-8", json)
+                }.onFailure { e ->
+                    val json = JSONObject().apply {
+                        put("ok", false)
+                        put("error", e.message ?: "app-shot failed")
+                        put("elapsedMs", elapsedMs)
+                    }.toString()
+                    writeResponse(out, 500, "application/json; charset=utf-8", json)
+                }
+            }
             method == "POST" && path == "/url" -> {
                 val uriStr = query["uri"]?.trim().orEmpty()
                 if (uriStr.isEmpty()) {
@@ -344,7 +411,7 @@ class PhoneControlServer(
                     return
                 }
                 val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                val (ok, err) = startActivityOnMain(intent)
+                val (ok, err) = launchIntentSmart(intent)
                 val json = JSONObject().apply {
                     put("ok", ok)
                     if (ok) put("uri", uriStr) else put("error", err ?: "open url failed")
@@ -356,9 +423,11 @@ class PhoneControlServer(
                 val acc = requireAccessibility(out) ?: return
                 if (checkOverlayBlocked(AppI18n.tr("截屏", "screenshot"), out, isKey = false)) return
                 val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = true)
+                ControlPointerOverlay.setSuppressedForCapture(true)
                 val res = try {
                     acc.takeScreenshotJpeg(File(context.cacheDir, "main_shot.jpg"), maxW)
                 } finally {
+                    ControlPointerOverlay.setSuppressedForCapture(false)
                     if (usedPassthrough) acc.setOverlayPassthrough(false, false)
                 }
                 res.onSuccess { info ->
@@ -388,6 +457,7 @@ class PhoneControlServer(
                 }
                 val acc = requireAccessibility(out) ?: return
                 if (checkOverlayBlocked(AppI18n.tr("坐标点击", "tap"), out, isKey = false)) return
+                ControlPointerOverlay.showTap(context, x, y)
                 val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = false)
                 val ok = try {
                     acc.tap(x, y)
@@ -412,6 +482,7 @@ class PhoneControlServer(
                 }
                 val acc = requireAccessibility(out) ?: return
                 if (checkOverlayBlocked(AppI18n.tr("滑动", "swipe"), out, isKey = false)) return
+                ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms)
                 val usedPassthrough = enterPassthroughIfNeeded(acc, hideVisual = false)
                 val ok = try {
                     acc.swipe(x1, y1, x2, y2, ms)
@@ -653,6 +724,65 @@ class PhoneControlServer(
         return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
     }
 
+    private fun shellQuote(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+
+    /**
+     * Launch an Intent as root (`uid=0`) via `/system/bin/am start --display 0`.
+     * Completely bypasses HyperOS per-app chain-start authorization prompts (`MIUIOP(10033)`).
+     */
+    private fun startActivityAsRoot(intent: Intent): Pair<Boolean, String?> {
+        val sb = StringBuilder("/system/bin/am start --display 0 -f 0x10000000")
+        intent.action?.takeIf { it.isNotBlank() }?.let {
+            sb.append(" -a ").append(shellQuote(it))
+        }
+        intent.dataString?.takeIf { it.isNotBlank() }?.let {
+            sb.append(" -d ").append(shellQuote(it))
+        }
+        val comp = intent.component
+        if (comp != null) {
+            sb.append(" -n ").append(shellQuote(comp.flattenToShortString()))
+        } else {
+            intent.`package`?.takeIf { it.isNotBlank() }?.let {
+                sb.append(" -p ").append(shellQuote(it))
+            }
+        }
+        intent.categories?.forEach { cat ->
+            if (!cat.isNullOrBlank()) {
+                sb.append(" -c ").append(shellQuote(cat))
+            }
+        }
+        val extras = intent.extras
+        if (extras != null) {
+            @Suppress("DEPRECATION")
+            for (k in extras.keySet()) {
+                val v = extras.get(k) ?: continue
+                when (v) {
+                    is Boolean -> sb.append(" --ez ").append(shellQuote(k)).append(' ').append(if (v) "true" else "false")
+                    is Int -> sb.append(" --ei ").append(shellQuote(k)).append(' ').append(v)
+                    is String -> sb.append(" --es ").append(shellQuote(k)).append(' ').append(shellQuote(v))
+                }
+            }
+        }
+        val (rc, out) = runSuCmd(sb.toString())
+        val failed = rc != 0 ||
+            out.contains("Error:", ignoreCase = true) ||
+            out.contains("Exception", ignoreCase = true)
+        return if (!failed) {
+            true to null
+        } else {
+            false to out.ifBlank { "am start failed (rc=$rc)" }
+        }
+    }
+
+    private fun launchIntentSmart(intent: Intent): Pair<Boolean, String?> {
+        if (AppPrefs(context).executionMode == ExecutionMode.ROOT) {
+            val (ok, err) = startActivityAsRoot(intent)
+            if (ok) return true to null
+            Log.w(TAG, "Root am start failed ($err); falling back to startActivityOnMain")
+        }
+        return startActivityOnMain(intent)
+    }
+
     private fun startActivityOnMain(intent: Intent): Pair<Boolean, String?> {
         val latch = CountDownLatch(1)
         var ok = false
@@ -715,7 +845,7 @@ class PhoneControlServer(
             return Triple(false, "App not found: ${target.ifEmpty { explicitComp }}", 404)
         }
         resolvedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        val (ok, err) = startActivityOnMain(resolvedIntent)
+        val (ok, err) = launchIntentSmart(resolvedIntent)
         return if (ok) {
             Triple(true, displayTarget, 200)
         } else {
@@ -1066,14 +1196,105 @@ class PhoneControlServer(
         return ok to info
     }
 
+    internal fun execOpenUrlForMcp(uriStr: String): Pair<Boolean, String> {
+        val uri = runCatching { Uri.parse(uriStr.trim()) }.getOrNull()
+        if (uri == null || uri.scheme.isNullOrBlank()) {
+            return false to "invalid uri: $uriStr"
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val (ok, err) = launchIntentSmart(intent)
+        return if (ok) true to uriStr else false to (err ?: "open url failed")
+    }
+
+    internal fun execShortcutForMcp(name: String, arg: String): Pair<Boolean, String> {
+        val res = AppShortcutBridge.execute(context, name, arg, ::launchIntentSmart)
+        return res.ok to res.message
+    }
+
+    private val tlcLock = Any()
+    private var tlcProc: Process? = null
+    private var tlcWriter: java.io.BufferedWriter? = null
+    private var tlcReader: java.io.BufferedReader? = null
+
+    private fun closeTlcLocked() {
+        runCatching { tlcWriter?.write("QUIT\n"); tlcWriter?.flush() }
+        runCatching { tlcWriter?.close() }
+        runCatching { tlcReader?.close() }
+        runCatching { tlcProc?.destroyForcibly() }
+        tlcWriter = null
+        tlcReader = null
+        tlcProc = null
+    }
+
+    private fun ensureTlcDaemonLocked(): Boolean {
+        val existing = tlcProc
+        if (existing != null && existing.isAlive && tlcWriter != null && tlcReader != null) {
+            return true
+        }
+        closeTlcLocked()
+        val apkPath = context.applicationInfo.sourceDir
+        val cmd = "CLASSPATH='${apkPath.replace("'", "'\"'\"'")}' /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture --daemon"
+        return runCatching {
+            val p = ProcessBuilder("/system/bin/su", "-c", cmd).redirectErrorStream(true).start()
+            val w = java.io.BufferedWriter(java.io.OutputStreamWriter(p.outputStream, StandardCharsets.UTF_8))
+            val r = java.io.BufferedReader(java.io.InputStreamReader(p.inputStream, StandardCharsets.UTF_8))
+            val readyLine = r.readLine() ?: error("daemon exited before READY")
+            if (!readyLine.startsWith("READY")) {
+                error("unexpected daemon startup line: $readyLine")
+            }
+            tlcProc = p
+            tlcWriter = w
+            tlcReader = r
+            true
+        }.getOrElse { e ->
+            Log.w(TAG, "TaskLayerCapture daemon start failed: ${e.message}")
+            closeTlcLocked()
+            false
+        }
+    }
+
+    private fun captureTaskLayerToFile(outFile: File, maxW: Int): Result<String> = runCatching {
+        outFile.parentFile?.mkdirs()
+        val safeW = maxW.coerceIn(240, 1200)
+        // Try persistent warm daemon first (~50-100ms per shot vs ~400ms cold app_process)
+        for (attempt in 0..1) {
+            val daemonResp = synchronized(tlcLock) {
+                if (!ensureTlcDaemonLocked()) return@synchronized null
+                val w = tlcWriter ?: return@synchronized null
+                val r = tlcReader ?: return@synchronized null
+                runCatching {
+                    w.write("CAPTURE 0 $safeW ${outFile.absolutePath}\n")
+                    w.flush()
+                    r.readLine() ?: error("daemon EOF")
+                }.getOrElse { e ->
+                    Log.w(TAG, "TaskLayerCapture daemon I/O error (attempt $attempt): ${e.message}")
+                    closeTlcLocked()
+                    null
+                }
+            }
+            if (daemonResp != null) {
+                if (daemonResp.startsWith("OK ") && outFile.isFile && outFile.length() > 0L) {
+                    return@runCatching daemonResp
+                }
+                if (daemonResp.startsWith("ERR ")) {
+                    error(daemonResp.removePrefix("ERR ").trim())
+                }
+                synchronized(tlcLock) { closeTlcLocked() }
+            }
+        }
+        // Fallback: one-shot app_process invocation
+        val apkPath = context.applicationInfo.sourceDir
+        val (rc, out) = runSuCmd("CLASSPATH='$apkPath' /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 '${outFile.absolutePath}' $safeW")
+        require(rc == 0 && outFile.isFile && outFile.length() > 0L) { "app layer shot failed: $out" }
+        out.lineSequence().firstOrNull().orEmpty().ifBlank { "OK appOnly=true" }
+    }
+
     private fun captureTaskLayerJpeg(maxW: Int): Result<Pair<ByteArray, String>> = runCatching {
         val outFile = File(context.cacheDir, "mcp_app_shot.jpg")
-        val apkPath = context.applicationInfo.sourceDir
-        val (rc, out) = runSuCmd("CLASSPATH='$apkPath' /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 '${outFile.absolutePath}' $maxW")
-        require(rc == 0 && outFile.isFile && outFile.length() > 0L) { "app layer shot failed: $out" }
+        val meta = captureTaskLayerToFile(outFile, maxW).getOrThrow()
         val bytes = outFile.readBytes()
         outFile.delete()
-        bytes to (out.lineSequence().firstOrNull().orEmpty().ifBlank { "OK appOnly=true" })
+        bytes to meta
     }
 
     internal fun captureMainJpegBytesForMcp(
@@ -1102,6 +1323,7 @@ class PhoneControlServer(
         }
 
         val ptOn = if (usePt) acc!!.setOverlayPassthrough(true, true) else false
+        ControlPointerOverlay.setSuppressedForCapture(true)
         try {
             if (!isRoot) {
                 val service = acc ?: error("Accessibility disabled")
@@ -1132,6 +1354,7 @@ class PhoneControlServer(
             info.outFile.readBytes() to
                 "size=${info.origW}x${info.origH} image=${info.imgW}x${info.imgH} (use tap-norm 0..1000 or display pixels)"
         } finally {
+            ControlPointerOverlay.setSuppressedForCapture(false)
             if (ptOn && acc != null) acc.setOverlayPassthrough(false, false)
         }
     }
