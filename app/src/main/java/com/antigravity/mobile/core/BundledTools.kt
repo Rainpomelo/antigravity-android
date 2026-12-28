@@ -158,7 +158,7 @@ object BundledTools {
             "for sd in /data/adb/agy-root/.gemini/config/skills/*; do [ -f \"\$sd/SKILL.md\" ] || continue; " +
             "if grep -qiE 'requires_root:[[:space:]]*true|su[[:space:]]+-(c|M)|/data/adb/|chroot|magisk|kernelsu|ksud|apatch|svc[[:space:]]+(wifi|bluetooth)|settings[[:space:]]+put|setprop' \"\$sd/SKILL.md\" 2>/dev/null; then " +
             "sn=\"\$(basename \"\$sd\")\"; R_SKILLS=\"\${R_SKILLS:+\$R_SKILLS, }\"'`'\"\$sn\"'`'; fi; done; fi; " +
-            "printf '\\n%s\\n## Runtime Capability Manifest (Auto-Generated on Startup)\\n- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.\\n- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `brightness`/`wifi`/`bt`, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_island`, `app_self` (including `root_env`).\\n' '${CapabilityIsolator.MANIFEST_MARKER}' >> $rootAgentsDst; " +
+            "printf '\\n%s\\n## Runtime Capability Manifest (Auto-Generated on Startup)\\n- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.\\n- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `sys` full hardware/settings/status/alarm/clipboard control, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_sys` (full direct control; `airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm=true`), `phone_island`, `app_self` (including `root_env`).\\n' '${CapabilityIsolator.MANIFEST_MARKER}' >> $rootAgentsDst; " +
             "if [ -n \"\$R_SKILLS\" ]; then printf -- '- **Root Skills Available**: %s.\\n' \"\$R_SKILLS\" >> $rootAgentsDst; fi; " +
             "printf '%s\\n' '<!-- agy-capability-manifest-end -->' >> $rootAgentsDst; fi"
         return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi; $rootManifestSnippet"
@@ -397,6 +397,7 @@ overlay_root_finish() {
 
 USE_VD=0
 USE_APP=0
+USE_FULL=0
 USE_ALL=0
 WITH_TREE=0
 WITH_SHOT=0
@@ -411,6 +412,7 @@ while [ "${'$'}idx" -lt "${'$'}{#raw_args[@]}" ]; do
   case "${'$'}a" in
     --vd)        USE_VD=1 ;;
     --app)       USE_APP=1 ;;
+    --full)      USE_FULL=1 ;;
     --all)       USE_ALL=1 ;;
     --with-tree) WITH_TREE=1 ;;
     --with-shot) WITH_SHOT=1 ;;
@@ -435,6 +437,26 @@ sleep_ms() {
   local sec
   sec=${'$'}(awk -v m="${'$'}ms" 'BEGIN{printf "%.3f", m/1000}' 2>/dev/null || echo "0.15")
   sleep "${'$'}sec"
+}
+
+try_root_app_layer_shot() {
+  local out_path="${'$'}1"
+  local max_w="${'$'}{2:-600}"
+  local resp vis is_true apk_path info
+  [ "${'$'}IS_ROOT" -eq 1 ] || return 1
+  resp=${'$'}(api_get "/overlay/state" 2>/dev/null || true)
+  split_resp "${'$'}resp"
+  [ "${'$'}RESP_CODE" = "200" ] || return 1
+  vis=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.visible // false' 2>/dev/null || echo "false")
+  is_true=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.isTrueOverlay // false' 2>/dev/null || echo "false")
+  [ "${'$'}vis" = "true" ] && [ "${'$'}is_true" = "true" ] || return 1
+  apk_path=${'$'}(/system/bin/pm path com.antigravity.mobile 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')
+  [ -n "${'$'}apk_path" ] && [ -f "${'$'}apk_path" ] || return 1
+  info=${'$'}(CLASSPATH="${'$'}apk_path" /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 "${'$'}out_path" "${'$'}max_w" 2>/dev/null) || return 1
+  [ -s "${'$'}out_path" ] || return 1
+  chmod 644 "${'$'}out_path" 2>/dev/null || true
+  echo "${'$'}info (auto zero-flicker app layer; pass --full for system dialogs/IME)"
+  return 0
 }
 
 capture_root_main_shot() {
@@ -624,11 +646,15 @@ case "${'$'}CMD" in
       chmod 644 "${'$'}out" 2>/dev/null || true
       echo "OK path=${'$'}out display=0 size=${'$'}{origW}x${'$'}{origH} image=${'$'}{imgW}x${'$'}{imgH} (use tap-norm 0..1000 or display pixel coords)"
     else
-      overlay_root_prepare "截屏" 1 0
-      capture_root_main_shot "${'$'}out" 600
-      sc_rc=${'$'}?
-      overlay_root_finish
-      [ "${'$'}sc_rc" -eq 0 ] || die "shot failed"
+      if [ "${'$'}USE_FULL" -eq 0 ] && try_root_app_layer_shot "${'$'}out" 600; then
+        :
+      else
+        overlay_root_prepare "截屏" 1 0
+        capture_root_main_shot "${'$'}out" 600
+        sc_rc=${'$'}?
+        overlay_root_finish
+        [ "${'$'}sc_rc" -eq 0 ] || die "shot failed"
+      fi
     fi
     ;;
   tree)
@@ -870,45 +896,29 @@ case "${'$'}CMD" in
     ;;
   sys)
     sub="${'$'}{ARGS[1]:-}"
-    val="${'$'}{ARGS[2]:-}"
-    if [ "${'$'}IS_ROOT" -eq 0 ]; then
-      [ -n "${'$'}sub" ] || die "Usage: phone-ctl sys volume <0..max> (普通模式支持媒体音量调节，HyperOS 为 0..150，原生为 0..15)"
-      if [ "${'$'}sub" = "volume" ] && [ -z "${'$'}val" ]; then
-        die "Usage: phone-ctl sys volume <0..max>"
-      fi
-      e_s=${'$'}(url_enc "${'$'}sub")
-      e_v=${'$'}(url_enc "${'$'}val")
-      resp=${'$'}(api_post "/sys?sub=${'$'}e_s&val=${'$'}e_v" "") || die "sys request failed"
-      split_resp "${'$'}resp"
-      [ "${'$'}RESP_CODE" = "200" ] || die_resp "sys failed"
-      new_v=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.val // empty' 2>/dev/null || true)
-      max_v=${'$'}(printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.max // empty' 2>/dev/null || true)
-      echo "VOLUME=${'$'}{new_v:-${'$'}val}/${'$'}{max_v:-15}"
-    else
-      case "${'$'}sub" in
-        brightness)
-          [ -n "${'$'}val" ] || die "Usage: phone-ctl sys brightness <0..100>"
-          /system/bin/cmd display set-brightness "${'$'}val" --unit percentage 2>/dev/null || /system/bin/settings put system screen_brightness $(( val * 255 / 100 ))
-          echo "BRIGHTNESS=${'$'}val"
-          ;;
-        volume)
-          [ -n "${'$'}val" ] || die "Usage: phone-ctl sys volume <0..max>"
-          /system/bin/cmd media_session volume --stream 3 --set "${'$'}val"
-          echo "VOLUME=${'$'}val"
-          ;;
-        wifi)
-          [ "${'$'}val" = "on" ] && /system/bin/svc wifi enable || /system/bin/svc wifi disable
-          echo "WIFI=${'$'}val"
-          ;;
-        bt)
-          [ "${'$'}val" = "on" ] && /system/bin/svc bluetooth enable || /system/bin/svc bluetooth disable
-          echo "BT=${'$'}val"
-          ;;
-        *)
-          die "Usage: phone-ctl sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>"
-          ;;
+    val=""
+    stream=""
+    sys_confirm="false"
+    for ((i=2; i<${'$'}{#ARGS[@]}; i++)); do
+      arg="${'$'}{ARGS[${'$'}i]}"
+      case "${'$'}arg" in
+        --confirm) sys_confirm="true" ;;
+        --stream) i=$((i+1)); stream="${'$'}{ARGS[${'$'}i]:-}" ;;
+        *) [ -z "${'$'}val" ] && val="${'$'}arg" || val="${'$'}val ${'$'}arg" ;;
       esac
+    done
+    [ -n "${'$'}sub" ] || die "Usage: phone-ctl sys <status|flashlight|volume|ringer|dnd|brightness|auto_rotate|screen_timeout|wifi|bluetooth|mobile_data|airplane|nfc|location|battery_saver|dark_mode|lock|clipboard|open_settings> [val] [--stream <s>] [--confirm]"
+    e_s=${'$'}(url_enc "${'$'}sub")
+    e_v=${'$'}(url_enc "${'$'}val")
+    qs="sub=${'$'}e_s&val=${'$'}e_v&confirm=${'$'}sys_confirm"
+    if [ -n "${'$'}stream" ]; then
+      e_st=${'$'}(url_enc "${'$'}stream")
+      qs="${'$'}qs&stream=${'$'}e_st"
     fi
+    resp=${'$'}(api_post "/sys?${'$'}qs" "") || die "sys request failed"
+    split_resp "${'$'}resp"
+    printf '%s\n' "${'$'}RESP_BODY"
+    [ "${'$'}RESP_CODE" -lt 400 ] 2>/dev/null || exit 1
     ;;
   batch)
     [ "${'$'}{#ARGS[@]}" -ge 2 ] || die "Usage: phone-ctl batch [--with-tree | --with-shot] [--wait <ms>] [--vd] \"<step1>\" \"<step2>\" ..."
@@ -1079,11 +1089,15 @@ case "${'$'}CMD" in
             chmod 644 "${'$'}bout" 2>/dev/null || true
             echo "OK path=${'$'}bout display=0"
           else
-            [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=1&hide=1" "" >/dev/null 2>&1 || true
-            capture_root_main_shot "${'$'}bout" 600
-            brc=${'$'}?
-            [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
-            [ "${'$'}brc" -eq 0 ] || die "batch shot failed"
+            if [ "${'$'}USE_FULL" -eq 0 ] && try_root_app_layer_shot "${'$'}bout" 600; then
+              :
+            else
+              [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=1&hide=1" "" >/dev/null 2>&1 || true
+              capture_root_main_shot "${'$'}bout" 600
+              brc=${'$'}?
+              [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
+              [ "${'$'}brc" -eq 0 ] || die "batch shot failed"
+            fi
           fi
           ;;
         *) die "Unknown batch step: ${'$'}raw_step" ;;
@@ -1121,11 +1135,15 @@ case "${'$'}CMD" in
         chmod 644 "${'$'}default_shot_out" 2>/dev/null || true
         echo "OK path=${'$'}default_shot_out display=0"
       else
-        [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=1&hide=1" "" >/dev/null 2>&1 || true
-        capture_root_main_shot "${'$'}default_shot_out" 600
-        brc=${'$'}?
-        [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
-        [ "${'$'}brc" -eq 0 ] || die "shot failed"
+        if [ "${'$'}USE_FULL" -eq 0 ] && try_root_app_layer_shot "${'$'}default_shot_out" 600; then
+          :
+        else
+          [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=1&hide=1" "" >/dev/null 2>&1 || true
+          capture_root_main_shot "${'$'}default_shot_out" 600
+          brc=${'$'}?
+          [ "${'$'}OVERLAY_PT_ACTIVE" -eq 1 ] && api_post "/overlay/passthrough?enable=0&hide=0" "" >/dev/null 2>&1 || true
+          [ "${'$'}brc" -eq 0 ] || die "shot failed"
+        fi
       fi
     fi
     if [ "${'$'}IS_ROOT" -eq 1 ] && [ "${'$'}USE_VD" -ne 1 ]; then
@@ -1266,7 +1284,7 @@ phone-ctl commands (ROOT mode):
   type <utf8_text> [--id <node_id>] [--vd]
   key <back|home|enter|recents|del|wakeup> [--vd]
   vd <start|stop|to-front|status>
-  sys <brightness 0..100 | volume 0..max | wifi on|off | bt on|off>
+  sys <status|flashlight|volume|ringer|dnd|brightness|auto_rotate|screen_timeout|wifi|bluetooth|mobile_data|airplane|nfc|location|battery_saver|dark_mode|lock|clipboard|open_settings> [val] [--stream <s>] [--confirm]
   batch [--with-tree | --with-shot] [--wait <ms>] [--vd] "<step1>" "<step2>" ...
   island <short_status> <detail> [progress]
   self <status|doctor|set|reset|undo|storage|sessions-disk|clean|accounts|account|sessions|session|logs|engine|ui> [--dry-run] [--confirm]
@@ -1288,7 +1306,7 @@ phone-ctl commands (Standard / non-Root mode):
   scroll <up|down|left|right>
   type <utf8_text> [--id <node_id>]
   key <back|home|enter|recents|del|wakeup>
-  sys volume <0..max>
+  sys <status|flashlight|volume|ringer|dnd|brightness|auto_rotate|screen_timeout|open_settings|clipboard|lock> [val] [--stream <s>] [--confirm]
   batch [--with-tree | --with-shot] [--wait <ms>] "<step1>" "<step2>" ...
   island <short_status> <detail> [progress]
   self <status|doctor|set|reset|undo|storage|sessions-disk|clean|accounts|account|sessions|session|logs|engine|ui> [--dry-run] [--confirm]
@@ -1316,7 +1334,7 @@ You have direct live control over Antigravity Android itself (never echoes raw O
 - `phone-ctl self sessions` / `phone-ctl self session <pin|rename|delete> <id> [value] [--confirm]` — manage conversations (`delete` requires `--confirm`).
 - `phone-ctl self logs [tail]` — read redacted runtime logs + last crash report.
 - `phone-ctl self engine <restart|stop|connect|mode> [normal|root]` — scheduled ~1s later so the current tool call finishes cleanly.
-- `phone-ctl self ui <open-settings [0..5] | toast "<msg>">` — open Settings tab or show a brief toast.
+- `phone-ctl self ui <open-settings [0..6] | toast "<msg>">` — open Settings tab or show a brief toast.
 - MCP equivalent: `app_self` with matching JSON parameters (`action`, `sub`, `key`, `value`, `id`, `title`, `pinned`, `cats`, `confirm`, `tab`, `tail`, `msg`).
 """.trimStart()
 
@@ -1345,7 +1363,7 @@ In Normal User Mode, you do **NOT** have Root privileges (no `su`, no `/data/adb
 - `phone-ctl swipe <x1> <y1> <x2> <y2> [ms]` & `phone-ctl scroll <up|down|left|right>` — perform touch swipes/scrolls.
 - `phone-ctl type "<text>" [--id <node_id>]` — enter UTF-8 / Chinese text directly into focused input fields of the underlying app (or specific `node_id`) via Accessibility (falls back to clipboard if unavailable).
 - `phone-ctl key <back|home|enter|recents|del|wakeup>` — global navigation (`back`, `home`, `recents`), IME enter / backspace edit.
-- `phone-ctl sys volume <0..max>` — adjust media volume (`0..150` on HyperOS, `0..15` on AOSP; brightness / WiFi / Bluetooth / background `--vd` / `--app` layer capture require ROOT mode).
+- `phone-ctl sys <action> [val]` / MCP `phone_sys` — cross-OEM system control: `status` (battery/temp/memory/storage/volumes/connectivity/torch/permissions), `flashlight on|off|toggle`, `volume <0..max|50%|up|down|mute|unmute> [--stream music|ring|alarm|call|notification]`, `ringer normal|vibrate|silent*`, `dnd on|off*`, `brightness <0..100|auto|manual>*`, `auto_rotate on|off*`, `screen_timeout <15..1800>*`, `alarm`/`timer`/`calendar`/`clipboard`, `open_settings <page>`, `lock` (`*` requires Write Settings or DND Access in Settings -> Permissions). System-locked toggles (`wifi`, `bluetooth`, `mobile_data`, `airplane`, `nfc`, `location`, `battery_saver`, `dark_mode`) open the matching Settings panel in Standard mode so Accessibility can finish the toggle. `airplane on`, `wifi off`, `mobile_data off`, and `lock` ALWAYS require explicit user confirmation + `--confirm` / `confirm=true`.
 - `phone-ctl island "<short>" "<detail>" [progress]` — update the live HyperOS Super Island capsule text/progress during multi-step tasks.
 - `phone-ctl batch [--with-tree | --with-shot] [--wait <ms>] "<step1>" "<step2>" ...` — execute multiple actions (`click <id>`, `tap <x> <y>`, `tap-norm <nx> <ny>`, `type <text>`, `key <k>`, `scroll <dir>`, `swipe ...`, `wait <ms>`, `open <app>`) in a single call and optionally return the updated UI tree or screenshot right away (cuts LLM round trips in half!).
 

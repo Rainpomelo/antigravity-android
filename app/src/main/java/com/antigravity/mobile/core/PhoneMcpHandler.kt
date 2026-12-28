@@ -88,7 +88,7 @@ class PhoneMcpHandler(
         return JSONArray().apply {
         put(JSONObject().apply {
             put("name", "phone_shot")
-            put("description", "Capture the current Android main screen as a compressed JPEG. $modeNote Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
+            put("description", "Capture the current Android main screen as a compressed JPEG. $modeNote In ROOT mode with floating overlay open, automatically tries zero-flicker app-layer capture first (TaskLayerCapture) and falls back to full-screen capture if unavailable; pass fullScreen=true only when you need system dialogs/IME/notifications. Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
             put("inputSchema", JSONObject().apply {
                 put("type", "object")
                 put("properties", JSONObject().apply {
@@ -99,7 +99,11 @@ class PhoneMcpHandler(
                     if (isRoot) {
                         put("appOnly", JSONObject().apply {
                             put("type", "boolean")
-                            put("description", "Root only: capture underlying app layer omitting floating overlays (uses TaskLayerCapture).")
+                            put("description", "Root only: strictly capture underlying app layer omitting floating overlays (uses TaskLayerCapture).")
+                        })
+                        put("fullScreen", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: force full-screen capture (includes system dialogs/IME/notifications; temporarily hides overlay).")
                         })
                     }
                 })
@@ -145,7 +149,11 @@ class PhoneMcpHandler(
                     if (isRoot) {
                         put("appOnly", JSONObject().apply {
                             put("type", "boolean")
-                            put("description", "Root only: capture underlying app layer without overlays when return_mode=\"shot\".")
+                            put("description", "Root only: strictly capture underlying app layer without overlays when return_mode=\"shot\".")
+                        })
+                        put("fullScreen", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: force full-screen capture (for system dialogs/IME/notifications) when return_mode=\"shot\".")
                         })
                     }
                 })
@@ -223,7 +231,7 @@ class PhoneMcpHandler(
                     })
                     put("tab", JSONObject().apply {
                         put("type", "integer")
-                        put("description", "Settings tab index 0..5 for ui sub=open-settings.")
+                        put("description", "Settings tab index 0..6 for ui sub=open-settings.")
                     })
                     put("tail", JSONObject().apply {
                         put("type", "integer")
@@ -237,6 +245,46 @@ class PhoneMcpHandler(
                 put("required", JSONArray().put("action"))
             })
         })
+        put(JSONObject().apply {
+            put("name", "phone_sys")
+            put(
+                "description",
+                if (isRoot) {
+                    "Cross-OEM Android system control & status (ROOT mode: full direct control without touching screen). Actions: status, flashlight (on|off|toggle), volume (stream=music|ring|alarm|call|notification, percent=0..100 or value=up|down|mute|unmute|<int>), ringer (normal|vibrate|silent), dnd (on|off|priority|alarms|none), brightness (percent=0..100 or value=auto|manual), auto_rotate (on|off), screen_timeout (seconds=15..1800), wifi (on|off), bluetooth (on|off), mobile_data (on|off), airplane (on|off), nfc (on|off), location (on|off), battery_saver (on|off), dark_mode (on|off|auto), lock, alarm (hour,minute,label), timer (seconds,label), calendar (title,start_ms,duration_min), clipboard (sub=get|set,text), open_settings (page=...). SAFETY GATE: airplane on, wifi off, mobile_data off, and lock require confirm=true AFTER asking the user to confirm explicitly."
+                } else {
+                    "Cross-OEM Android system control & status (Standard mode). Direct actions: status, flashlight (on|off|toggle), volume (stream=music|ring|alarm|call|notification, percent=0..100 or value=up|down|mute|unmute|<int>), ringer (normal|vibrate|silent*), dnd*, brightness*, auto_rotate*, screen_timeout*, alarm, timer, calendar, clipboard (sub=get|set,text), open_settings, lock (Accessibility). (*requires Write Settings or DND Access in Settings -> Permissions). System-locked toggles (wifi/bluetooth/mobile_data/airplane/nfc/location/battery_saver/dark_mode) automatically open the matching system Settings panel instead of calling Root commands. SAFETY GATE: airplane on, wifi off, mobile_data off, and lock require confirm=true AFTER asking the user to confirm explicitly."
+                }
+            )
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("action", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "status|flashlight|volume|ringer|dnd|brightness|auto_rotate|screen_timeout|wifi|bluetooth|mobile_data|airplane|nfc|location|battery_saver|dark_mode|lock|alarm|timer|calendar|clipboard|open_settings")
+                    })
+                    put("value", JSONObject().apply { put("type", "string"); put("description", "Action value such as on|off|toggle|auto|manual|up|down|mute|silent|vibrate|normal.") })
+                    put("sub", JSONObject().apply { put("type", "string"); put("description", "Subcommand for clipboard (get|set).") })
+                    put("stream", JSONObject().apply { put("type", "string"); put("description", "Audio stream for volume: music|ring|alarm|call|notification.") })
+                    put("percent", JSONObject().apply { put("type", "integer"); put("description", "Percentage 0..100 for volume or brightness.") })
+                    put("auto", JSONObject().apply { put("type", "boolean"); put("description", "Toggle auto-brightness.") })
+                    put("confirm", JSONObject().apply { put("type", "boolean"); put("description", "Required true ONLY after explicit user confirmation for airplane on, wifi off, mobile_data off, or lock.") })
+                    put("hour", JSONObject().apply { put("type", "integer"); put("description", "Alarm hour 0..23.") })
+                    put("minute", JSONObject().apply { put("type", "integer"); put("description", "Alarm minute 0..59.") })
+                    put("seconds", JSONObject().apply { put("type", "integer"); put("description", "Duration in seconds for timer (1..86400) or screen_timeout (15..1800).") })
+                    put("label", JSONObject().apply { put("type", "string"); put("description", "Optional label for alarm or timer.") })
+                    put("title", JSONObject().apply { put("type", "string"); put("description", "Event title for calendar.") })
+                    put("start_ms", JSONObject().apply { put("type", "integer"); put("description", "Event start epoch ms for calendar.") })
+                    put("duration_min", JSONObject().apply { put("type", "integer"); put("description", "Event duration in minutes (default 60).") })
+                    put("location", JSONObject().apply { put("type", "string"); put("description", "Optional event location.") })
+                    put("description", JSONObject().apply { put("type", "string"); put("description", "Optional event description.") })
+                    put("all_day", JSONObject().apply { put("type", "boolean"); put("description", "All-day calendar event.") })
+                    put("skip_ui", JSONObject().apply { put("type", "boolean"); put("description", "Skip clock UI for alarm/timer (default true).") })
+                    put("text", JSONObject().apply { put("type", "string"); put("description", "Text payload for clipboard set.") })
+                    put("page", JSONObject().apply { put("type", "string"); put("description", "Settings page key for open_settings.") })
+                })
+                put("required", JSONArray().put("action"))
+            })
+        })
     }
     }
 
@@ -245,10 +293,11 @@ class PhoneMcpHandler(
         "phone_shot" -> {
             val maxW = args.optInt("maxW", 600).coerceIn(320, 900)
             val appOnly = args.optBoolean("appOnly", false)
+            val fullScreen = args.optBoolean("fullScreen", false)
             if (appOnly && AppPrefs(context).executionMode != ExecutionMode.ROOT) {
                 return textResult("ERROR: appOnly capture is only available in ROOT mode.", isError = true)
             }
-            captureInlineShot(maxW = maxW, appOnly = appOnly, prefix = "")
+            captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = "")
         }
         "phone_tree" -> {
             val all = args.optBoolean("all", false)
@@ -263,12 +312,14 @@ class PhoneMcpHandler(
             textResult("OK island status=$st progress=$pg")
         }
         "app_self" -> AppSelfBridge.handleMcp(context, args)
+        "phone_sys" -> SystemControlBridge.handleMcp(context, args)
         "phone_act" -> {
             val stepsArr = args.optJSONArray("steps") ?: JSONArray()
             val returnMode = args.optString("return_mode", "tree").lowercase()
             val waitMs = args.optInt("wait_ms", if (returnMode == "tree") 250 else 400).coerceIn(0, 5000)
             val maxW = args.optInt("maxW", 600).coerceIn(320, 900)
             val appOnly = args.optBoolean("appOnly", false)
+            val fullScreen = args.optBoolean("fullScreen", false)
 
             val logLines = mutableListOf<String>()
             val blockedMsg = server.checkOverlayWarnCloseMsg()
@@ -413,7 +464,7 @@ class PhoneMcpHandler(
             when (returnMode) {
                 "none" -> textResult(summary)
                 "tree" -> textResult("$summary\n=== TREE ===\n${server.dumpTreeForMcp(false)}")
-                else -> captureInlineShot(maxW = maxW, appOnly = appOnly, prefix = summary + "\n")
+                else -> captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = summary + "\n")
             }
         }
         else -> textResult("Unknown tool: $name", isError = true)
@@ -450,8 +501,13 @@ class PhoneMcpHandler(
         }
     }
 
-    private fun captureInlineShot(maxW: Int, appOnly: Boolean, prefix: String): JSONObject {
-        val res = server.captureMainJpegBytesForMcp(maxW = maxW, appOnly = appOnly)
+    private fun captureInlineShot(
+        maxW: Int,
+        appOnly: Boolean,
+        forceFullScreen: Boolean = false,
+        prefix: String
+    ): JSONObject {
+        val res = server.captureMainJpegBytesForMcp(maxW = maxW, appOnly = appOnly, forceFullScreen = forceFullScreen)
         return res.fold(
             onSuccess = { (jpegBytes, meta) ->
                 val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)

@@ -76,9 +76,9 @@ class AgyAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun showFloatingOverlay(): Boolean {
+    fun showFloatingOverlay(startCollapsed: Boolean = false): Boolean {
         val mgr = floatingOverlay ?: return false
-        mgr.show()
+        mgr.show(startCollapsed = startCollapsed)
         return true
     }
 

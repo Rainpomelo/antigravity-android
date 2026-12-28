@@ -639,7 +639,7 @@ object AppSelfBridge {
             "ui" -> {
                 when (sub.trim().lowercase()) {
                     "open-settings" -> {
-                        val t = (tab ?: 0).coerceIn(0, 5)
+                        val t = (tab ?: 0).coerceIn(0, 6)
                         _pendingOpenSettingsTab.value = t
                         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -656,7 +656,7 @@ object AppSelfBridge {
                         showFeedback(context, text)
                         jsonOk { put("msg", text) }
                     }
-                    else -> jsonErr(400, "Usage: ui sub=<open-settings|toast> [tab=0..5] [msg=...]")
+                    else -> jsonErr(400, "Usage: ui sub=<open-settings|toast> [tab=0..6] [msg=...]")
                 }
             }
             else -> jsonErr(400, "Unknown self action: $action")
@@ -782,6 +782,7 @@ object AppSelfBridge {
         put("gcpLocation", prefs.gcpLocation)
         put("dynamicColor", prefs.useDynamicColor)
         put("superIsland", prefs.alwaysShowSuperIsland)
+        put("floatingCapsule", prefs.alwaysShowFloatingCapsule)
         put("contextIndicator", prefs.showContextIndicator)
         put("autoExpandThinking", prefs.autoExpandThinking)
         put("autoKeepAccessibility", prefs.autoKeepAccessibility)

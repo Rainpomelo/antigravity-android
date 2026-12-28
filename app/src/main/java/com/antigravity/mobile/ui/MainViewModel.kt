@@ -77,6 +77,8 @@ data class MainUiState(
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val useDynamicColor: Boolean = false,
     val alwaysShowSuperIsland: Boolean = false,
+    val alwaysShowFloatingCapsule: Boolean = false,
+    val capsuleAnchorVersion: Int = 0,
     val showContextIndicator: Boolean = true,
     val autoExpandThinking: Boolean = false,
     val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.PASSTHROUGH,
@@ -143,6 +145,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appLanguage = initialLanguage,
             useDynamicColor = prefs.useDynamicColor,
             alwaysShowSuperIsland = prefs.alwaysShowSuperIsland,
+            alwaysShowFloatingCapsule = prefs.alwaysShowFloatingCapsule,
             showContextIndicator = prefs.showContextIndicator,
             autoExpandThinking = prefs.autoExpandThinking,
             overlayConflictMode = prefs.getOverlayConflictMode(initialMode),
@@ -765,7 +768,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attachedFiles = st.attachedFiles,
                     sessions = st.sessions,
                     currentSessionId = st.currentSessionId,
-                    isLoadingSession = st.isLoadingSession
+                    isLoadingSession = st.isLoadingSession,
+                    hasAnyRunningTask = st.isStreaming || st.runningSessionIds.isNotEmpty()
                 )
             }
         }
@@ -4401,6 +4405,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.setAlwaysShowSuperIsland(getApplication(), enabled)
     }
 
+    fun setAlwaysShowFloatingCapsule(enabled: Boolean) {
+        prefs.alwaysShowFloatingCapsule = enabled
+        _uiState.update { it.copy(alwaysShowFloatingCapsule = enabled) }
+        AgyEngineService.setAlwaysShowFloatingCapsule(getApplication(), enabled)
+    }
+
+    fun notifyCapsuleAnchorChanged() {
+        _uiState.update { it.copy(capsuleAnchorVersion = it.capsuleAnchorVersion + 1) }
+    }
+
     fun setShowContextIndicator(enabled: Boolean) {
         prefs.showContextIndicator = enabled
         _uiState.update { it.copy(showContextIndicator = enabled) }
@@ -5496,6 +5510,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "gcp_location" -> prefs.gcpLocation
                     "dynamic_color" -> prefs.useDynamicColor.toString()
                     "super_island" -> prefs.alwaysShowSuperIsland.toString()
+                    "floating_capsule" -> prefs.alwaysShowFloatingCapsule.toString()
                     "context_indicator" -> prefs.showContextIndicator.toString()
                     "auto_expand_thinking" -> prefs.autoExpandThinking.toString()
                     "auto_keep_accessibility" -> prefs.autoKeepAccessibility.toString()
@@ -5588,6 +5603,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "super_island" -> {
                         val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
                         mainHandler.post { setAlwaysShowSuperIsland(b) }
+                        okJson { put("key", key); put("value", b) }
+                    }
+                    "floating_capsule" -> {
+                        val b = parseBoolLocal(value) ?: return errJson(400, "Expected true|false")
+                        mainHandler.post { setAlwaysShowFloatingCapsule(b) }
                         okJson { put("key", key); put("value", b) }
                     }
                     "context_indicator" -> {

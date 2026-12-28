@@ -35,6 +35,8 @@ data class DevicePermissionItem(
 object DevicePermissionHelper {
 
     const val ID_ACCESSIBILITY = "accessibility"
+    const val ID_WRITE_SETTINGS = "write_settings"
+    const val ID_DND_POLICY = "dnd_policy"
     const val ID_MICROPHONE = "microphone"
     const val ID_INSTALL_PACKAGES = "install_packages"
     const val ADB_GRANT_SECURE_SETTINGS_CMD =
@@ -133,6 +135,28 @@ object DevicePermissionHelper {
             granted = accEnabled,
             grantedLabel = accModeLabel,
             deniedLabel = AppI18n.tr("未开启", "Off")
+        )
+
+        val canWriteSettings = runCatching { Settings.System.canWrite(context) }.getOrDefault(false)
+        items += DevicePermissionItem(
+            id = ID_WRITE_SETTINGS,
+            title = AppI18n.tr("修改系统设置", "Modify System Settings"),
+            purpose = AppI18n.tr(
+                "用于普通模式下直接调节屏幕亮度、自动旋转与熄屏时间（手电筒与音量无需此权限）",
+                "Allows adjusting brightness, auto-rotate, and screen timeout directly in Normal mode"
+            ),
+            granted = canWriteSettings
+        )
+
+        val dndGranted = runCatching { nm?.isNotificationPolicyAccessGranted == true }.getOrDefault(false)
+        items += DevicePermissionItem(
+            id = ID_DND_POLICY,
+            title = AppI18n.tr("勿扰权限", "Do Not Disturb Access"),
+            purpose = AppI18n.tr(
+                "用于普通模式下直接开启/关闭勿扰模式与切换完全静音",
+                "Allows toggling Do Not Disturb and silent ringer mode directly in Normal mode"
+            ),
+            granted = dndGranted
         )
 
         val batteryIgnored = runCatching { pm?.isIgnoringBatteryOptimizations(pkg) == true }.getOrDefault(false)
@@ -330,6 +354,27 @@ object DevicePermissionHelper {
                     listOf(
                         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
                         Intent(Settings.ACTION_SETTINGS)
+                    )
+                )
+            }
+
+            ID_WRITE_SETTINGS -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$pkg")),
+                        appDetailsIntent(pkg)
+                    )
+                )
+            }
+
+            ID_DND_POLICY -> {
+                startFirstResolvableIntent(
+                    context,
+                    listOf(
+                        Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS),
+                        Intent(Settings.ACTION_SOUND_SETTINGS),
+                        appDetailsIntent(pkg)
                     )
                 )
             }

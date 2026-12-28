@@ -41,11 +41,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -82,6 +84,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -141,6 +144,7 @@ private val WELCOME_GREETINGS = listOf(
     "今天有什么计划？" to "What's the plan for today?"
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(vm: MainViewModel) {
     val c = agyColors()
@@ -149,6 +153,14 @@ fun MainScreen(vm: MainViewModel) {
     val logs by vm.logs.collectAsStateWithLifecycle()
 
     val drawerState = rememberAppleDrawerState(initialOpen = false)
+    val drawerListState = rememberLazyListState()
+    var recentlyPinnedSessionId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(recentlyPinnedSessionId) {
+        if (recentlyPinnedSessionId != null) {
+            kotlinx.coroutines.delay(900L)
+            recentlyPinnedSessionId = null
+        }
+    }
     val scope = rememberCoroutineScope()
     val listState = key(state.currentSessionId, state.sessionLoadedVersion) {
         rememberLazyListState(initialFirstVisibleItemIndex = state.messages.size)
@@ -172,13 +184,14 @@ fun MainScreen(vm: MainViewModel) {
     }
     var showModelSheet by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
+    var showCapsuleCalibrator by remember { mutableStateOf(false) }
     var settingsInitialTab by remember { mutableIntStateOf(0) }
     var settingsAutoOpenAction by remember { mutableStateOf<String?>(null) }
     val pendingOpenTab by AppSelfBridge.pendingOpenSettingsTab.collectAsState()
     LaunchedEffect(pendingOpenTab) {
         val tab = pendingOpenTab ?: return@LaunchedEffect
         vm.loadSettingsCenter()
-        settingsInitialTab = tab.coerceIn(0, 5)
+        settingsInitialTab = tab.coerceIn(0, 6)
         showSettingsScreen = true
         AppSelfBridge.consumePendingOpenSettingsTab()
     }
@@ -623,6 +636,7 @@ fun MainScreen(vm: MainViewModel) {
 
                     val defaultWsLabel = trUi("默认工作区", "Default workspace")
                     LazyColumn(
+                        state = drawerListState,
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(1.dp)
                     ) {
@@ -644,23 +658,46 @@ fun MainScreen(vm: MainViewModel) {
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = c.accent,
-                                        modifier = Modifier.padding(start = 8.dp, top = 2.dp, bottom = 1.dp)
+                                        modifier = Modifier
+                                            .animateItem(
+                                                fadeInSpec = tween(220),
+                                                fadeOutSpec = tween(160),
+                                                placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
+                                            )
+                                            .padding(start = 8.dp, top = 2.dp, bottom = 1.dp)
                                     )
                                 }
                                 items(pinnedList, key = { "pin_${it.sessionId}" }) { s ->
-                                    DrawerSessionRow(
-                                        session = s,
-                                        selected = s.sessionId == state.currentSessionId,
-                                        showCwdSubtitle = true,
-                                        isRunning = s.sessionId in state.runningSessionIds,
-                                        isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
-                                        onClick = {
-                                            vm.openSession(s)
-                                            scope.launch { drawerState.close() }
-                                        },
-                                        onLongClick = { actionSheetSession = s },
-                                        onMoreClick = { actionSheetSession = s }
+                                    val highlightBg by animateColorAsState(
+                                        targetValue = if (s.sessionId == recentlyPinnedSessionId) c.accent.copy(alpha = 0.18f) else Color.Transparent,
+                                        animationSpec = tween(durationMillis = if (s.sessionId == recentlyPinnedSessionId) 180 else 520),
+                                        label = "pinRowHighlight"
                                     )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .animateItem(
+                                                fadeInSpec = tween(220),
+                                                fadeOutSpec = tween(160),
+                                                placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
+                                            )
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(highlightBg)
+                                    ) {
+                                        DrawerSessionRow(
+                                            session = s,
+                                            selected = s.sessionId == state.currentSessionId,
+                                            showCwdSubtitle = true,
+                                            isRunning = s.sessionId in state.runningSessionIds,
+                                            isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
+                                            onClick = {
+                                                vm.openSession(s)
+                                                scope.launch { drawerState.close() }
+                                            },
+                                            onLongClick = { actionSheetSession = s },
+                                            onMoreClick = { actionSheetSession = s }
+                                        )
+                                    }
                                 }
                             }
 
@@ -781,19 +818,36 @@ fun MainScreen(vm: MainViewModel) {
                             }
                         } else {
                             items(state.sessions, key = { "flat_${it.sessionId}" }) { s ->
-                                DrawerSessionRow(
-                                    session = s,
-                                    selected = s.sessionId == state.currentSessionId,
-                                    showCwdSubtitle = true,
-                                    isRunning = s.sessionId in state.runningSessionIds,
-                                    isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
-                                    onClick = {
-                                        vm.openSession(s)
-                                        scope.launch { drawerState.close() }
-                                    },
-                                    onLongClick = { actionSheetSession = s },
-                                    onMoreClick = { actionSheetSession = s }
+                                val highlightBg by animateColorAsState(
+                                    targetValue = if (s.sessionId == recentlyPinnedSessionId) c.accent.copy(alpha = 0.18f) else Color.Transparent,
+                                    animationSpec = tween(durationMillis = if (s.sessionId == recentlyPinnedSessionId) 180 else 520),
+                                    label = "flatPinRowHighlight"
                                 )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .animateItem(
+                                            fadeInSpec = tween(220),
+                                            fadeOutSpec = tween(160),
+                                            placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
+                                        )
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(highlightBg)
+                                ) {
+                                    DrawerSessionRow(
+                                        session = s,
+                                        selected = s.sessionId == state.currentSessionId,
+                                        showCwdSubtitle = true,
+                                        isRunning = s.sessionId in state.runningSessionIds,
+                                        isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
+                                        onClick = {
+                                            vm.openSession(s)
+                                            scope.launch { drawerState.close() }
+                                        },
+                                        onLongClick = { actionSheetSession = s },
+                                        onMoreClick = { actionSheetSession = s }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1051,7 +1105,13 @@ fun MainScreen(vm: MainViewModel) {
                 )
             }
             Box(modifier = Modifier.fillMaxSize()) {
-                val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                val orientation = LocalConfiguration.current.orientation
+                val rawStatusTopDp = WindowInsets.statusBarsIgnoringVisibility.asPaddingValues().calculateTopPadding()
+                var stableStatusTopDp by remember(orientation) { mutableStateOf(rawStatusTopDp) }
+                if (rawStatusTopDp > 0.dp) {
+                    stableStatusTopDp = rawStatusTopDp
+                }
+                val statusTopDp = if (rawStatusTopDp > 0.dp) rawStatusTopDp else stableStatusTopDp
                 val topBarClearanceDp = statusTopDp + 64.dp
 
                 // Main content area + persistent Gemini-Web centered-to-docked composer (backdrop source)
@@ -1062,7 +1122,12 @@ fun MainScreen(vm: MainViewModel) {
                 ) {
                     val density = LocalDensity.current
                     val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
-                    val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+                    val rawNavBottomDp = with(density) { WindowInsets.navigationBarsIgnoringVisibility.getBottom(this).toDp() }
+                    var stableNavBottomDp by remember(orientation) { mutableStateOf(rawNavBottomDp) }
+                    if (rawNavBottomDp > 0.dp) {
+                        stableNavBottomDp = rawNavBottomDp
+                    }
+                    val navBottomDp = if (rawNavBottomDp > 0.dp) rawNavBottomDp else stableNavBottomDp
                     val emptyRestingSpace by animateDpAsState(
                         targetValue = if (isEmptyChat) (maxHeight * 0.34f).coerceAtLeast(0.dp) else 0.dp,
                         animationSpec = tween(durationMillis = 420, easing = AgyMotion.EmphasizedDecelerate),
@@ -1866,16 +1931,7 @@ fun MainScreen(vm: MainViewModel) {
                                 .weight(1f)
                                 .padding(horizontal = 4.dp, vertical = 6.dp)
                         ) {
-                            if (inputText.isEmpty()) {
-                                Text(
-                                    text = if (state.isStreaming) trUi("引导或提问", "Steer or ask") else trUi("问问 Antigravity", "Ask Antigravity"),
-                                    fontSize = 15.5.sp,
-                                    color = c.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            BasicTextField(
+                            AnimatedCaretTextField(
                                 value = inputFieldValue,
                                 onValueChange = { inputFieldValue = it },
                                 textStyle = TextStyle(
@@ -1883,11 +1939,20 @@ fun MainScreen(vm: MainViewModel) {
                                     lineHeight = 22.sp,
                                     color = c.textPrimary
                                 ),
-                                cursorBrush = SolidColor(c.accent),
+                                cursorColor = c.accent,
                                 maxLines = 4,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .focusRequester(composerFocusRequester)
+                                    .focusRequester(composerFocusRequester),
+                                placeholder = {
+                                    Text(
+                                        text = if (state.isStreaming) trUi("引导或提问", "Steer or ask") else trUi("问问 Antigravity", "Ask Antigravity"),
+                                        fontSize = 15.5.sp,
+                                        color = c.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             )
                         }
                         AnimatedVisibility(
@@ -1908,14 +1973,7 @@ fun MainScreen(vm: MainViewModel) {
                             .fillMaxWidth()
                             .padding(horizontal = 18.dp, vertical = 14.dp)
                     ) {
-                        if (inputText.isEmpty()) {
-                            Text(
-                                text = if (state.isStreaming) trUi("运行中，可输入插话引导...", "Running — type to steer...") else trUi("问问 Antigravity，或输入 / 命令", "Ask Antigravity, or type / commands"),
-                                fontSize = 15.5.sp,
-                                color = c.textMuted
-                            )
-                        }
-                        BasicTextField(
+                        AnimatedCaretTextField(
                             value = inputFieldValue,
                             onValueChange = { inputFieldValue = it },
                             textStyle = TextStyle(
@@ -1923,11 +1981,18 @@ fun MainScreen(vm: MainViewModel) {
                                 lineHeight = 23.sp,
                                 color = c.textPrimary
                             ),
-                            cursorBrush = SolidColor(c.accent),
+                            cursorColor = c.accent,
                             maxLines = 5,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .focusRequester(composerFocusRequester)
+                                .focusRequester(composerFocusRequester),
+                            placeholder = {
+                                Text(
+                                    text = if (state.isStreaming) trUi("运行中，可输入插话引导...", "Running — type to steer...") else trUi("问问 Antigravity，或输入 / 命令", "Ask Antigravity, or type / commands"),
+                                    fontSize = 15.5.sp,
+                                    color = c.textMuted
+                                )
+                            }
                         )
                     }
 
@@ -1989,7 +2054,7 @@ fun MainScreen(vm: MainViewModel) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .statusBarsPadding()
+                    .padding(top = statusTopDp)
             ) {
                 Row(
                     modifier = Modifier
@@ -2182,12 +2247,11 @@ fun MainScreen(vm: MainViewModel) {
                         val pillPath = remember { androidx.compose.ui.graphics.Path() }
                         val pillSegmentPath = remember { androidx.compose.ui.graphics.Path() }
                         val pillMeasure = remember { androidx.compose.ui.graphics.PathMeasure() }
-                        val trackBaseColor = if (c.isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.10f)
 
                         Box(
                             modifier = Modifier.drawWithContent {
                                 drawContent()
-                                if (ctxTrackAlpha > 0.01f) {
+                                if (ctxTrackAlpha > 0.01f && animCtxFraction > 0.001f) {
                                     val strokePx = 2.dp.toPx()
                                     val inset = strokePx * 0.5f
                                     val w = size.width
@@ -2217,27 +2281,20 @@ fun MainScreen(vm: MainViewModel) {
                                         )
                                         pillPath.close()
 
-                                        drawPath(
-                                            path = pillPath,
-                                            color = trackBaseColor.copy(alpha = trackBaseColor.alpha * ctxTrackAlpha),
-                                            style = Stroke(width = strokePx)
+                                        pillMeasure.setPath(pillPath, forceClosed = true)
+                                        val totalLen = pillMeasure.length
+                                        pillSegmentPath.reset()
+                                        pillMeasure.getSegment(
+                                            startDistance = 0f,
+                                            stopDistance = (totalLen * animCtxFraction.coerceIn(0f, 1f)).coerceAtLeast(1f),
+                                            destination = pillSegmentPath,
+                                            startWithMoveTo = true
                                         )
-                                        if (animCtxFraction > 0.001f) {
-                                            pillMeasure.setPath(pillPath, forceClosed = true)
-                                            val totalLen = pillMeasure.length
-                                            pillSegmentPath.reset()
-                                            pillMeasure.getSegment(
-                                                startDistance = 0f,
-                                                stopDistance = (totalLen * animCtxFraction.coerceIn(0f, 1f)).coerceAtLeast(1f),
-                                                destination = pillSegmentPath,
-                                                startWithMoveTo = true
-                                            )
-                                            drawPath(
-                                                path = pillSegmentPath,
-                                                color = ctxRingColor.copy(alpha = ctxTrackAlpha),
-                                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                                            )
-                                        }
+                                        drawPath(
+                                            path = pillSegmentPath,
+                                            color = ctxRingColor.copy(alpha = ctxTrackAlpha),
+                                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                        )
                                     }
                                 }
                             }
@@ -2553,8 +2610,29 @@ fun MainScreen(vm: MainViewModel) {
         SessionActionSheet(
             session = sess,
             onTogglePin = {
+                val pinning = !sess.isPinned
                 actionSheetSession = null
                 vm.togglePinSession(sess.sessionId)
+                if (pinning) {
+                    recentlyPinnedSessionId = sess.sessionId
+                    scope.launch {
+                        kotlinx.coroutines.delay(90L)
+                        var guard = 0
+                        while (drawerListState.canScrollBackward && guard < 4) {
+                            guard++
+                            val approxPx = drawerListState.firstVisibleItemScrollOffset.toFloat() +
+                                (drawerListState.firstVisibleItemIndex.coerceAtLeast(0) * 180f).coerceAtLeast(240f)
+                            val durationMs = (360 + (approxPx / 12f).toInt()).coerceIn(360, 560)
+                            drawerListState.animateScrollBy(
+                                value = -approxPx,
+                                animationSpec = tween(
+                                    durationMillis = durationMs,
+                                    easing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+                                )
+                            )
+                        }
+                    }
+                }
             },
             onRename = {
                 actionSheetSession = null
@@ -2629,6 +2707,8 @@ fun MainScreen(vm: MainViewModel) {
                     onAppLanguageChange = { vm.setAppLanguage(it) },
                     onToggleDynamicColor = { vm.setUseDynamicColor(it) },
                     onToggleAlwaysShowSuperIsland = { vm.setAlwaysShowSuperIsland(it) },
+                    onToggleAlwaysShowFloatingCapsule = { vm.setAlwaysShowFloatingCapsule(it) },
+                    onOpenCapsulePositionCalibrator = { showCapsuleCalibrator = true },
                     onToggleShowContextIndicator = { vm.setShowContextIndicator(it) },
                     onToggleAutoExpandThinking = { vm.setAutoExpandThinking(it) },
                     onOverlayConflictModeChange = { vm.setOverlayConflictMode(it) },
@@ -2692,6 +2772,22 @@ fun MainScreen(vm: MainViewModel) {
                     onClearToast = { vm.clearSettingsToast() }
                 )
             }
+        }
+
+        AnimatedVisibility(
+            visible = showCapsuleCalibrator,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150))
+        ) {
+            val calibratorPrefs = remember(context) { com.antigravity.mobile.core.AppPrefs(context) }
+            com.antigravity.mobile.ui.components.CapsuleAnchorCalibratorOverlay(
+                prefs = calibratorPrefs,
+                onSaved = {
+                    vm.notifyCapsuleAnchorChanged()
+                    showCapsuleCalibrator = false
+                },
+                onDismiss = { showCapsuleCalibrator = false }
+            )
         }
     }
 

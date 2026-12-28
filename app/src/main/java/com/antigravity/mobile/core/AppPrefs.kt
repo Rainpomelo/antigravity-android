@@ -5,6 +5,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+data class CapsuleAnchor(
+    val isCustom: Boolean = false,
+    val centerAligned: Boolean = true,
+    val xFraction: Float = 0.5f,
+    val yPx: Int = -1
+)
+
 enum class ExecutionMode(val label: String) {
     NORMAL("普通"),
     ROOT("ROOT");
@@ -170,6 +177,42 @@ class AppPrefs(context: Context) {
     var alwaysShowSuperIsland: Boolean
         get() = prefs.getBoolean("always_show_super_island", false)
         set(value) = prefs.edit().putBoolean("always_show_super_island", value).apply()
+
+    var alwaysShowFloatingCapsule: Boolean
+        get() = prefs.getBoolean("always_show_floating_capsule", false)
+        set(value) = prefs.edit().putBoolean("always_show_floating_capsule", value).apply()
+
+    fun getCapsuleAnchor(landscape: Boolean): CapsuleAnchor {
+        val sfx = if (landscape) "land" else "port"
+        val isCustom = prefs.getBoolean("capsule_anchor_custom_$sfx", false)
+        if (!isCustom) return CapsuleAnchor()
+        return CapsuleAnchor(
+            isCustom = true,
+            centerAligned = prefs.getBoolean("capsule_anchor_center_$sfx", true),
+            xFraction = prefs.getFloat("capsule_anchor_x_frac_$sfx", 0.5f).coerceIn(0f, 1f),
+            yPx = prefs.getInt("capsule_anchor_y_px_$sfx", -1)
+        )
+    }
+
+    fun setCapsuleAnchor(landscape: Boolean, anchor: CapsuleAnchor) {
+        val sfx = if (landscape) "land" else "port"
+        prefs.edit()
+            .putBoolean("capsule_anchor_custom_$sfx", anchor.isCustom)
+            .putBoolean("capsule_anchor_center_$sfx", anchor.centerAligned)
+            .putFloat("capsule_anchor_x_frac_$sfx", anchor.xFraction.coerceIn(0f, 1f))
+            .putInt("capsule_anchor_y_px_$sfx", anchor.yPx)
+            .apply()
+    }
+
+    fun clearCapsuleAnchor(landscape: Boolean) {
+        val sfx = if (landscape) "land" else "port"
+        prefs.edit()
+            .putBoolean("capsule_anchor_custom_$sfx", false)
+            .putBoolean("capsule_anchor_center_$sfx", true)
+            .putFloat("capsule_anchor_x_frac_$sfx", 0.5f)
+            .putInt("capsule_anchor_y_px_$sfx", -1)
+            .apply()
+    }
 
     var showContextIndicator: Boolean
         get() = prefs.getBoolean("show_context_indicator", true)

@@ -15,6 +15,7 @@ data class LiveToolStep(
 
 data class LiveTaskSnapshot(
     val isRunning: Boolean = false,
+    val hasAnyRunningTask: Boolean = false,
     val shortStatus: String = AppI18n.tr("就绪", "Ready"),
     val startedAtMs: Long = 0L,
     val thoughtText: String = "",
@@ -213,11 +214,13 @@ object LiveTaskStateHolder {
         attachedFiles: List<AttachedFile> = _state.value.attachedFiles,
         sessions: List<SessionSummary> = _state.value.sessions,
         currentSessionId: String? = _state.value.currentSessionId,
-        isLoadingSession: Boolean = _state.value.isLoadingSession
+        isLoadingSession: Boolean = _state.value.isLoadingSession,
+        hasAnyRunningTask: Boolean = isStreaming
     ) {
         _state.update { cur ->
             if (cur.messages === messages &&
                 cur.isRunning == isStreaming &&
+                cur.hasAnyRunningTask == hasAnyRunningTask &&
                 cur.attachedImages === attachedImages &&
                 cur.attachedFiles === attachedFiles &&
                 cur.sessions === sessions &&
@@ -229,6 +232,7 @@ object LiveTaskStateHolder {
                 cur.copy(
                     messages = messages,
                     isRunning = isStreaming,
+                    hasAnyRunningTask = hasAnyRunningTask,
                     attachedImages = attachedImages,
                     attachedFiles = attachedFiles,
                     sessions = sessions,

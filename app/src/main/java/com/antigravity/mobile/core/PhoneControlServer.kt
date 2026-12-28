@@ -455,38 +455,8 @@ class PhoneControlServer(
                 writeResponse(out, if (ok) 200 else 400, "application/json", json)
             }
             method == "POST" && path == "/sys" -> {
-                val sub = query["sub"]?.trim()?.lowercase().orEmpty()
-                val valStr = query["val"]?.trim().orEmpty()
-                if (sub == "volume") {
-                    val v = valStr.toIntOrNull()
-                    if (v == null) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":"Usage: phone-ctl sys volume <0..15>"}""")
-                        return
-                    }
-                    val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                    val clamped = v.coerceIn(0, maxVol)
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
-                    val json = JSONObject().apply {
-                        put("ok", true)
-                        put("sub", "volume")
-                        put("val", clamped)
-                        put("max", maxVol)
-                    }.toString()
-                    writeResponse(out, 200, "application/json", json)
-                } else {
-                    val json = JSONObject().apply {
-                        put("ok", false)
-                        put(
-                            "error",
-                            AppI18n.tr(
-                                "普通模式下系统不允许直接修改亮度/WiFi/蓝牙开关，请切换到 ROOT 模式，或用 phone-ctl open 打开系统设置调整",
-                                "Normal mode cannot toggle brightness/Wi-Fi/Bluetooth directly. Switch to Root mode or use phone-ctl open to adjust system Settings."
-                            )
-                        )
-                    }.toString()
-                    writeResponse(out, 403, "application/json", json)
-                }
+                val (code, json) = SystemControlBridge.handleHttp(context, query, body)
+                writeResponse(out, code, "application/json", json)
             }
             method == "POST" && path == "/type" -> {
                 val displayId = query["display"]?.toIntOrNull() ?: 0
@@ -1096,22 +1066,39 @@ class PhoneControlServer(
         return ok to info
     }
 
-    internal fun captureMainJpegBytesForMcp(maxW: Int, appOnly: Boolean): Result<Pair<ByteArray, String>> = runCatching {
+    private fun captureTaskLayerJpeg(maxW: Int): Result<Pair<ByteArray, String>> = runCatching {
+        val outFile = File(context.cacheDir, "mcp_app_shot.jpg")
+        val apkPath = context.applicationInfo.sourceDir
+        val (rc, out) = runSuCmd("CLASSPATH='$apkPath' /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 '${outFile.absolutePath}' $maxW")
+        require(rc == 0 && outFile.isFile && outFile.length() > 0L) { "app layer shot failed: $out" }
+        val bytes = outFile.readBytes()
+        outFile.delete()
+        bytes to (out.lineSequence().firstOrNull().orEmpty().ifBlank { "OK appOnly=true" })
+    }
+
+    internal fun captureMainJpegBytesForMcp(
+        maxW: Int,
+        appOnly: Boolean,
+        forceFullScreen: Boolean = false
+    ): Result<Pair<ByteArray, String>> = runCatching {
         val prefs = AppPrefs(context)
         val isRoot = prefs.executionMode == ExecutionMode.ROOT
         val acc = AgyAccessibilityService.instance
-        val usePt = !appOnly && acc != null &&
-            LiveTaskStateHolder.overlayVisibility.value.let { it.visible && it.isTrueOverlay } &&
+        val overlayVisible = LiveTaskStateHolder.overlayVisibility.value.let { it.visible && it.isTrueOverlay }
+        val usePt = !appOnly && acc != null && overlayVisible &&
             prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH
 
         if (isRoot && appOnly) {
-            val outFile = File(context.cacheDir, "mcp_app_shot.jpg")
-            val apkPath = context.applicationInfo.sourceDir
-            val (rc, out) = runSuCmd("CLASSPATH='$apkPath' /system/bin/app_process /system/bin com.antigravity.mobile.core.TaskLayerCapture 0 '${outFile.absolutePath}' $maxW")
-            require(rc == 0 && outFile.isFile && outFile.length() > 0L) { "app layer shot failed: $out" }
-            val bytes = outFile.readBytes()
-            outFile.delete()
-            return@runCatching bytes to (out.lineSequence().firstOrNull().orEmpty().ifBlank { "OK appOnly=true" })
+            return@runCatching captureTaskLayerJpeg(maxW).getOrThrow()
+        }
+
+        // In ROOT mode with floating overlay open, prefer zero-flicker TaskLayerCapture first unless caller asks for fullScreen.
+        if (isRoot && !forceFullScreen && overlayVisible) {
+            val layerRes = captureTaskLayerJpeg(maxW)
+            if (layerRes.isSuccess) {
+                val (bytes, meta) = layerRes.getOrThrow()
+                return@runCatching bytes to "$meta (auto zero-flicker app layer; pass fullScreen=true for system dialogs/IME)"
+            }
         }
 
         val ptOn = if (usePt) acc!!.setOverlayPassthrough(true, true) else false

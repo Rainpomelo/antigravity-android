@@ -40,6 +40,7 @@ class AgyEngineService : Service() {
     private var isInForegroundMode: Boolean = false
     private var foregroundNotifId: Int = 0
     private var isOverlayOpen: Boolean = false
+    private var capsuleDismissedThisBg: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,6 +122,22 @@ class AgyEngineService : Service() {
                 syncIdleIslandState()
                 return START_NOT_STICKY
             }
+            ACTION_ALWAYS_CAPSULE_CHANGED -> {
+                if (!isMainActivityForeground && !taskDismissed) {
+                    if (isAlwaysShowCapsuleEnabled() && !isOverlayOpen && !capsuleDismissedThisBg) {
+                        val shown = AgyAccessibilityService.instance?.showFloatingOverlay(startCollapsed = true) == true
+                        if (shown) {
+                            isOverlayOpen = true
+                            cancelAllForegroundNotifications()
+                        } else {
+                            syncIdleIslandState()
+                        }
+                    } else if (!isOverlayOpen) {
+                        syncIdleIslandState()
+                    }
+                }
+                return START_NOT_STICKY
+            }
             ACTION_FOLLOW_UP_PROMPT -> {
                 val prompt = intent.getStringExtra(EXTRA_PROMPT)?.trim().orEmpty()
                 onFollowUpPromptRequested?.invoke(prompt)
@@ -176,6 +193,7 @@ class AgyEngineService : Service() {
         liveRunning = false
         hasUnviewedCompletedReply = false
         isOverlayOpen = false
+        capsuleDismissedThisBg = false
         cancelAllForegroundNotifications()
         runCatching { AgyAccessibilityService.instance?.hideFloatingOverlay() }
         runCatching { LiveTaskStateHolder.clear() }
@@ -197,6 +215,7 @@ class AgyEngineService : Service() {
         isServiceAlive = false
         liveRunning = false
         hasUnviewedCompletedReply = false
+        capsuleDismissedThisBg = false
         cancelAllForegroundNotifications()
         phoneControlServer?.stop()
         phoneControlServer = null
@@ -235,6 +254,8 @@ class AgyEngineService : Service() {
 
     private fun isAlwaysShowIslandEnabled(): Boolean = AppPrefs(this).alwaysShowSuperIsland
 
+    private fun isAlwaysShowCapsuleEnabled(): Boolean = AppPrefs(this).alwaysShowFloatingCapsule
+
     private fun isStandbyIslandMode(): Boolean =
         !liveRunning && !hasUnviewedCompletedReply && isAlwaysShowIslandEnabled()
 
@@ -254,6 +275,9 @@ class AgyEngineService : Service() {
             cancelAllForegroundNotifications()
         } else {
             isOverlayOpen = false
+            if (!isMainActivityForeground) {
+                capsuleDismissedThisBg = true
+            }
             if (!isMainActivityForeground && !taskDismissed) {
                 if (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled()) {
                     postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
@@ -268,23 +292,33 @@ class AgyEngineService : Service() {
         if (inForeground) {
             hasUnviewedCompletedReply = false
             isOverlayOpen = false
+            capsuleDismissedThisBg = false
             AgyAccessibilityService.instance?.hideFloatingOverlay()
             cancelAllForegroundNotifications()
         } else if (!isOverlayOpen && !taskDismissed) {
-            val snap = LiveTaskStateHolder.state.value
-            val runningNow = liveRunning || snap.isRunning
-            if (runningNow) {
-                liveRunning = true
-                hasUnviewedCompletedReply = false
-                if (snap.isRunning && liveShortStatus.isBlank()) {
-                    liveShortStatus = snap.shortStatus
+            if (isAlwaysShowCapsuleEnabled() && !capsuleDismissedThisBg) {
+                val shown = AgyAccessibilityService.instance?.showFloatingOverlay(startCollapsed = true) == true
+                if (shown) {
+                    isOverlayOpen = true
+                    cancelAllForegroundNotifications()
+                    return
                 }
-                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
-            } else if (hasUnviewedCompletedReply) {
-                postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
-            } else if (isAlwaysShowIslandEnabled()) {
+            }
+            val snap = LiveTaskStateHolder.state.value
+            val runningNow = liveRunning || snap.isRunning || snap.hasAnyRunningTask
+            val needsLiveIsland = runningNow || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled()
+            if (needsLiveIsland) {
+                if (runningNow) {
+                    liveRunning = true
+                    hasUnviewedCompletedReply = false
+                    if (liveShortStatus.isBlank()) {
+                        liveShortStatus = snap.shortStatus.ifBlank { AppI18n.tr("执行中", "Running") }
+                    }
+                }
+                if (isInForegroundMode && foregroundNotifId == LIVE_NOTIF_ID) return
                 postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
             } else {
+                if (isInForegroundMode && foregroundNotifId == KEEPALIVE_NOTIF_ID) return
                 postKeepAliveNotification()
             }
         }
@@ -369,6 +403,11 @@ class AgyEngineService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppIntent)
             .addAction(Notification.Action.Builder(null, AppI18n.tr("退出", "Exit"), exitIntent).build())
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                }
+            }
             .build()
         if (!isInForegroundMode || foregroundNotifId != KEEPALIVE_NOTIF_ID) {
             val promoted = runCatching {
@@ -473,6 +512,10 @@ class AgyEngineService : Service() {
             else -> {
                 builder.addAction(Notification.Action.Builder(null, AppI18n.tr("查看回复", "View Reply"), overlayIntent).build())
             }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
 
         if (Build.VERSION.SDK_INT >= 36) {
@@ -588,6 +631,7 @@ class AgyEngineService : Service() {
         const val ACTION_DISMISS_COMPLETED = "com.antigravity.mobile.ACTION_DISMISS_COMPLETED"
         const val ACTION_FOLLOW_UP_PROMPT = "com.antigravity.mobile.ACTION_FOLLOW_UP_PROMPT"
         const val ACTION_ALWAYS_ISLAND_CHANGED = "com.antigravity.mobile.ACTION_ALWAYS_ISLAND_CHANGED"
+        const val ACTION_ALWAYS_CAPSULE_CHANGED = "com.antigravity.mobile.ACTION_ALWAYS_CAPSULE_CHANGED"
         const val ACTION_SHOW_OVERLAY = "com.antigravity.mobile.ACTION_SHOW_OVERLAY"
         const val ACTION_HIDE_OVERLAY = "com.antigravity.mobile.ACTION_HIDE_OVERLAY"
         const val ACTION_OVERLAY_VISIBILITY_CHANGED = "com.antigravity.mobile.ACTION_OVERLAY_VISIBILITY_CHANGED"
@@ -646,13 +690,28 @@ class AgyEngineService : Service() {
                 action = ACTION_FOREGROUND_CHANGED
                 putExtra(EXTRA_IN_FOREGROUND, inForeground)
             }
-            runCatching { context.startService(intent) }
+            runCatching { context.startService(intent) }.onFailure { e ->
+                if (!inForeground) {
+                    runCatching { context.startForegroundService(intent) }
+                        .onFailure { fe -> Log.w(TAG, "setMainForeground($inForeground) failed: ${fe.message}") }
+                } else {
+                    Log.w(TAG, "setMainForeground($inForeground) failed: ${e.message}")
+                }
+            }
         }
 
         fun setAlwaysShowSuperIsland(context: Context, enabled: Boolean) {
             if (!isServiceAlive) return
             val intent = Intent(context, AgyEngineService::class.java).apply {
                 action = ACTION_ALWAYS_ISLAND_CHANGED
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun setAlwaysShowFloatingCapsule(context: Context, enabled: Boolean) {
+            if (!isServiceAlive) return
+            val intent = Intent(context, AgyEngineService::class.java).apply {
+                action = ACTION_ALWAYS_CAPSULE_CHANGED
             }
             runCatching { context.startService(intent) }
         }

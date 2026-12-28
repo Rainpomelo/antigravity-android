@@ -172,6 +172,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (isTopResumedActivity) {
+            com.antigravity.mobile.core.AgyEngineService.clearTaskDismissed()
+            com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, true)
+        } else {
+            com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, false)
+        }
+    }
+
     override fun onPause() {
         com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -187,6 +197,7 @@ class MainActivity : ComponentActivity() {
             imm?.hideSoftInputFromWindow(focused.windowToken, 0)
             focused.clearFocus()
         }
+        com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, false)
         super.onStop()
     }
 

@@ -99,7 +99,7 @@ object CapabilityIsolator {
             appendLine("## Runtime Capability Manifest (Auto-Generated on Startup)")
             if (isRoot) {
                 appendLine("- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.")
-                appendLine("- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `brightness`/`wifi`/`bt`, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_island`, `app_self` (including `root_env`).")
+                appendLine("- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `sys` full hardware/settings/status/alarm/clipboard control, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_sys` (full direct control; `airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm=true`), `phone_island`, `app_self` (including `root_env`).")
                 if (scan.rootOnlySkills.isNotEmpty()) {
                     appendLine("- **Root Skills Available**: ${scan.rootOnlySkills.joinToString(", ") { "`$it`" }}.")
                 }
@@ -108,7 +108,7 @@ object CapabilityIsolator {
                 }
             } else {
                 appendLine("- **Active Session Privilege**: `Standard / Non-Root (app UID)` — do **NOT** attempt `su`, `/data/adb/`, `chroot`, `magisk`, `kernelsu`, `svc wifi/bt`, `settings put`, `setprop`, `--vd`, or `--app`. Never probe Root commands expecting them to fail first.")
-                appendLine("- **Available Built-in Tools**: `phone-ctl` (`status`, `apps`, `open`, `url`, `tree`, `click`, `scroll-node`, `shot`, `tap`, `tap-norm`, `swipe`, `scroll`, `type`, `key`, `sys volume`, `batch`, `island`, `self`), MCP `phone_shot`, `phone_tree`, `phone_act`, `phone_island`, `app_self` (no `root_env`).")
+                appendLine("- **Available Built-in Tools**: `phone-ctl` (`status`, `apps`, `open`, `url`, `tree`, `click`, `scroll-node`, `shot`, `tap`, `tap-norm`, `swipe`, `scroll`, `type`, `key`, `sys`, `batch`, `island`, `self`), MCP `phone_shot`, `phone_tree`, `phone_act`, `phone_sys` (direct: `status`/`flashlight`/`volume`/`ringer`/`dnd`/`brightness`/`auto_rotate`/`screen_timeout`/`alarm`/`timer`/`calendar`/`clipboard`/`open_settings`/`lock`; settings-panel fallback for locked toggles; `airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm=true`), `phone_island`, `app_self` (no `root_env`).")
                 if (scan.rootOnlySkills.isNotEmpty()) {
                     appendLine("- **[ROOT-ONLY · UNAVAILABLE, DO NOT CALL] Skills**: ${scan.rootOnlySkills.joinToString(", ") { "`$it`" }}.")
                 }
@@ -174,6 +174,18 @@ object CapabilityIsolator {
                 put("brightness", isRoot)
                 put("wifi", isRoot)
                 put("bluetooth", isRoot)
+            })
+            put("phoneSys", JSONObject().apply {
+                put("status", true)
+                put("flashlight", true)
+                put("volume", true)
+                put("ringer", true)
+                put("dnd", isRoot || (context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager)?.isNotificationPolicyAccessGranted == true)
+                put("brightness", isRoot || android.provider.Settings.System.canWrite(context))
+                put("alarmTimerCalendar", true)
+                put("clipboard", true)
+                put("directHardwareToggles", isRoot)
+                put("confirmRequiredForDisruptive", true)
             })
             put("filesystem", JSONObject().apply {
                 put("workspaceAndSdcard", true)

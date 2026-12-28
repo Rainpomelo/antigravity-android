@@ -130,6 +130,8 @@ fun SettingsScreen(
     onAppLanguageChange: (AppLanguage) -> Unit = { AppI18n.apply(it) },
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
+    onToggleAlwaysShowFloatingCapsule: (Boolean) -> Unit = {},
+    onOpenCapsulePositionCalibrator: () -> Unit = {},
     onToggleShowContextIndicator: (Boolean) -> Unit,
     onToggleAutoExpandThinking: (Boolean) -> Unit = {},
     onOverlayConflictModeChange: (OverlayConflictMode) -> Unit,
@@ -187,7 +189,8 @@ fun SettingsScreen(
         trUi("插件", "Plugins"),
         "MCP",
         trUi("技能与规则", "Skills & Rules"),
-        trUi("账号与日志", "Account & Logs")
+        trUi("账号与日志", "Account & Logs"),
+        trUi("使用教程", "Guide")
     )
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, tabs.lastIndex)) }
     var pendingOpenApiKey by remember { mutableStateOf(false) }
@@ -474,6 +477,10 @@ fun SettingsScreen(
                         onToggleDynamicColor = onToggleDynamicColor,
                         alwaysShowSuperIsland = uiState.alwaysShowSuperIsland,
                         onToggleAlwaysShowSuperIsland = onToggleAlwaysShowSuperIsland,
+                        alwaysShowFloatingCapsule = uiState.alwaysShowFloatingCapsule,
+                        onToggleAlwaysShowFloatingCapsule = onToggleAlwaysShowFloatingCapsule,
+                        capsuleAnchorVersion = uiState.capsuleAnchorVersion,
+                        onOpenCapsulePositionCalibrator = onOpenCapsulePositionCalibrator,
                         showContextIndicator = uiState.showContextIndicator,
                         onToggleShowContextIndicator = onToggleShowContextIndicator,
                         autoExpandThinking = uiState.autoExpandThinking,
@@ -570,6 +577,7 @@ fun SettingsScreen(
                             onLoadRawJson(isConfig) { raw -> showRawJsonDialog = isConfig to raw }
                         }
                     )
+                    6 -> TutorialTab()
                 }
             }
         }
@@ -832,7 +840,7 @@ private fun OverlayFocusNoteRow() {
         )
         Text(
             text = trUi(
-                "会丢：点进输入框打字（发送、点外侧、返回或切回语音后恢复）；从 + 选图片、视频或文件；首次申请录音权限；点右上角回主界面。",
+                "会丢：点进输入框打字（发送、点外侧、返回或切回语音后恢复）；从 + 选图片、视频或文件；首次申请录音权限；双击顶部回主界面。",
                 "Takes focus: typing in the input box (restores after send, outside tap, back, or returning to voice); picking media/files via +; first mic permission prompt; returning to the main app."
             ),
             fontSize = 11.sp,
@@ -969,6 +977,10 @@ private fun GeneralTab(
     onToggleDynamicColor: (Boolean) -> Unit,
     alwaysShowSuperIsland: Boolean,
     onToggleAlwaysShowSuperIsland: (Boolean) -> Unit,
+    alwaysShowFloatingCapsule: Boolean,
+    onToggleAlwaysShowFloatingCapsule: (Boolean) -> Unit,
+    capsuleAnchorVersion: Int,
+    onOpenCapsulePositionCalibrator: () -> Unit,
     showContextIndicator: Boolean,
     onToggleShowContextIndicator: (Boolean) -> Unit,
     autoExpandThinking: Boolean,
@@ -1175,6 +1187,38 @@ private fun GeneralTab(
                     subtitle = trUi("切出本应用后始终显示超级岛，方便随时点击呼出浮窗", "Keep Super Island visible outside the app to reopen the overlay anytime"),
                     checked = alwaysShowSuperIsland,
                     onCheckedChange = onToggleAlwaysShowSuperIsland
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = trUi("常驻悬浮小胶囊", "Always-On Floating Capsule"),
+                    subtitle = trUi("切出应用时自动以小胶囊常驻屏幕，适合无超级岛或非小米设备（需开启无障碍）", "Auto-show compact capsule outside the app; great for non-Super-Island devices (requires Accessibility)"),
+                    checked = alwaysShowFloatingCapsule,
+                    onCheckedChange = onToggleAlwaysShowFloatingCapsule
+                )
+                Hairline()
+                val anchorCtx = LocalContext.current
+                val anchorCfg = androidx.compose.ui.platform.LocalConfiguration.current
+                val anchorIsLand = anchorCfg.screenWidthDp > anchorCfg.screenHeightDp
+                val anchorDensity = anchorCtx.resources.displayMetrics.density
+                val anchorSummary = remember(capsuleAnchorVersion, anchorIsLand, isEn) {
+                    val anchor = AppPrefs(anchorCtx).getCapsuleAnchor(anchorIsLand)
+                    if (!anchor.isCustom) {
+                        if (isEn) "Default Centered" else "默认居中"
+                    } else {
+                        val topDp = (anchor.yPx / anchorDensity).roundToInt().coerceAtLeast(0)
+                        if (anchor.centerAligned) {
+                            if (isEn) "Centered · ${topDp}dp" else "居中 · 距顶 ${topDp}dp"
+                        } else {
+                            val pct = (anchor.xFraction * 100f).roundToInt().coerceIn(0, 100)
+                            if (isEn) "$pct% · ${topDp}dp" else "$pct% · 距顶 ${topDp}dp"
+                        }
+                    }
+                }
+                SettingValueRow(
+                    title = trUi("自定义小胶囊位置", "Capsule Start Position"),
+                    subtitle = trUi("在真实屏幕上拖动校准，横竖屏独立保存并支持中轴磁吸", "Calibrate on the live screen with center-axis snap; saved per orientation"),
+                    valueText = anchorSummary,
+                    onClick = onOpenCapsulePositionCalibrator
                 )
                 Hairline()
                 SettingToggleRow(
@@ -4887,6 +4931,8 @@ private fun localizedPermissionTitle(item: DevicePermissionItem, isEn: Boolean):
         "promoted_notifications" -> "Super Island / Live Notifications"
         DevicePermissionHelper.ID_MICROPHONE -> "Microphone"
         DevicePermissionHelper.ID_ACCESSIBILITY -> "Accessibility Service"
+        DevicePermissionHelper.ID_WRITE_SETTINGS -> "Modify System Settings"
+        DevicePermissionHelper.ID_DND_POLICY -> "Do Not Disturb Access"
         "battery" -> "Unrestricted Battery (Keep-Alive)"
         "storage" -> "All Files Access"
         DevicePermissionHelper.ID_INSTALL_PACKAGES -> "Install Unknown Apps"
@@ -4904,6 +4950,8 @@ private fun localizedPermissionPurpose(item: DevicePermissionItem, isEn: Boolean
         "promoted_notifications" -> "Live Super Island capsule progress on status bar and lock screen"
         DevicePermissionHelper.ID_MICROPHONE -> "Overlay direct voice input (16 kHz raw audio) without stealing focus"
         DevicePermissionHelper.ID_ACCESSIBILITY -> "Standard-mode screenshots, taps, swipes, text input, and overlay pass-through"
+        DevicePermissionHelper.ID_WRITE_SETTINGS -> "Adjust brightness, auto-rotate, and screen timeout directly in standard mode"
+        DevicePermissionHelper.ID_DND_POLICY -> "Toggle Do Not Disturb and silent ringer mode directly in standard mode"
         "battery" -> "Prevents the system from killing the local engine during long background tasks"
         "storage" -> "Read and write workspace projects and files under /sdcard in standard mode"
         DevicePermissionHelper.ID_INSTALL_PACKAGES -> "Launch the system installer after downloading APK updates in-app"
@@ -4934,5 +4982,266 @@ private fun localizedPermissionStatus(item: DevicePermissionItem, isEn: Boolean)
         }
         false -> if (item.id == DevicePermissionHelper.ID_ACCESSIBILITY) "Off" else "Not Granted"
         null -> if (item.id == "root") "Checking..." else "Settings"
+    }
+}
+
+@Composable
+private fun TutorialTab() {
+    val c = agyColors()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column {
+            GroupHeader(trUi("浮窗与手势", "Floating Overlay & Gestures"))
+            GroupedCard {
+                TutorialItemRow(
+                    icon = Icons.Rounded.TouchApp,
+                    title = trUi("单击顶部收放", "Single-tap Header"),
+                    badge = trUi("收起 / 展开", "Toggle"),
+                    desc = trUi(
+                        "在展开浮窗或小胶囊状态下，单击顶部栏空白处立即零延迟切换形态。收起后小胶囊右侧会实时同步执行状态（思考中 / 执行中 / 回复中 / 回答完毕 / 就绪）。",
+                        "Tap the header bar in either expanded or capsule mode to toggle immediately with zero delay. The collapsed capsule displays live task status on the right."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.OpenInFull,
+                    title = trUi("双击顶部打开应用", "Double-tap Header"),
+                    badge = trUi("打开主界面", "Full App"),
+                    desc = trUi(
+                        "已取消右上角展开图标。无论浮窗处于展开态还是小胶囊态，双击顶部栏任意空白位置即可回到完整主界面，动画会从双击点圆点展开。",
+                        "The old expand button is gone. Double-tap the header bar in either expanded or capsule mode to jump into the full app with a dot reveal from your tap."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.OpenWith,
+                    title = trUi("拖动、缩放与关闭", "Move, Resize & Close"),
+                    desc = trUi(
+                        "按住顶部栏拖动可自由挪动位置，靠近屏幕中轴会自动轻微磁吸。展开态拖动左/右/下边缘或左下/右下角可调大小。已去掉关闭图标 ×，无论小胶囊还是展开浮窗，长按顶部栏 0.75 秒（外圈出现进度环）即可关闭。",
+                        "Drag the header to reposition (snaps gently near center). In expanded mode, drag edges or bottom corners to resize. The × button is removed; long-press the top header for 0.75s (perimeter progress ring) to close in either mode."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.PictureInPictureAlt,
+                    title = trUi("常驻悬浮小胶囊与位置校准", "Always-On Capsule & Calibration"),
+                    badge = trUi("无岛可用", "Universal"),
+                    desc = trUi(
+                        "在「常规」里开启「常驻悬浮小胶囊」后，切出应用会自动以小胶囊停留在屏幕（适合无超级岛或非小米设备，需开启无障碍）。点「自定义小胶囊位置」可在真实屏幕上拖动预设起点，横竖屏分开保存且带中轴磁吸。",
+                        "Enable Always-On Floating Capsule in General to keep the compact pill visible outside the app. Use Capsule Start Position to calibrate per orientation with center-axis snapping."
+                    )
+                )
+            }
+        }
+
+        Column {
+            GroupHeader(trUi("超级岛与后台保活", "Super Island & Background"))
+            GroupedCard {
+                TutorialItemRow(
+                    icon = Icons.Rounded.NotificationsActive,
+                    title = trUi("实时超级岛状态", "Live Super Island"),
+                    desc = trUi(
+                        "任务运行中切回桌面会立即在超级岛显示进度与状态；开启「常驻超级岛」后待命也会保留入口，点击即可呼出浮窗。",
+                        "Leaving the app during a task immediately surfaces progress on Super Island. Enable Always Show Super Island to keep a standby entry ready."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.PowerSettingsNew,
+                    title = trUi("后台退出方式", "Exiting Cleanly"),
+                    desc = trUi(
+                        "正常切桌面会保留引擎连接继续跑任务；在最近任务列表划掉 Antigravity 卡片，会自动停止引擎、清理通知并收起浮窗。",
+                        "Switching to Home keeps your task running. Swiping Antigravity away from Recents stops the engine, clears notifications, and hides the overlay."
+                    )
+                )
+            }
+        }
+
+        Column {
+            GroupHeader(trUi("语音与快捷输入", "Voice & Quick Input"))
+            GroupedCard {
+                TutorialItemRow(
+                    icon = Icons.Rounded.Mic,
+                    title = trUi("语音输入", "Voice Prompt"),
+                    desc = trUi(
+                        "支持在「常规」里切换「按住说话」（上滑取消）或「点击开始 / 结束录音」。浮窗和主界面均可直接发语音，不抢当前前台应用焦点。",
+                        "Switch between Hold-to-Talk (slide up to cancel) and Tap-to-Toggle in General. Works inside both the main app and floating overlay."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.AttachFile,
+                    title = trUi("附件与 / 斜杠指令", "Attachments & / Commands"),
+                    desc = trUi(
+                        "点击输入栏左侧 + 可添加图片、视频或文件；输入 / 可唤出快捷指令菜单（如 /context 查看上下文明细等）。",
+                        "Tap + in the composer to attach images, videos, or files. Type / to open slash commands such as /context."
+                    )
+                )
+            }
+        }
+
+        Column {
+            GroupHeader(trUi("ROOT 与普通模式", "ROOT vs Standard Mode"))
+            GroupedCard {
+                TutorialItemRow(
+                    icon = Icons.Rounded.Shield,
+                    title = trUi("开聊前切换，开聊后锁定", "Switch Before Chatting"),
+                    desc = trUi(
+                        "在空白新对话页面点击右上角胶囊可切换 ROOT / 普通模式；正式开始对话后权限自动锁定，该按钮转为查看上下文详情。",
+                        "Tap the top-right capsule on an empty chat to switch between ROOT and Standard. Once a chat starts, mode locks and tapping opens context details."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.VerifiedUser,
+                    title = trUi("能力边界隔离", "Isolated Toolsets"),
+                    desc = trUi(
+                        "两种模式各自暴露权限范围内能用的工具：普通模式基于无障碍操作设备；ROOT 模式额外支持无闪烁图层截图（TaskLayerCapture）与 --vd 虚拟屏后台操作。",
+                        "Each mode only exposes tools allowed by its privileges. Standard uses Accessibility; ROOT adds flicker-free layer capture and virtual display (--vd) control."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.Tune,
+                    title = trUi("系统开关与设备状态", "System Control & Status"),
+                    badge = trUi("全机型通用", "Cross-OEM"),
+                    desc = trUi(
+                        "直接喊它开手电筒、调亮度/四通道音量、开关勿扰、查电量温度、设闹钟倒计时或读写剪贴板。ROOT 模式还能直控 Wi-Fi/蓝牙/数据/飞行/NFC/定位/省电/深色；普通模式会自动打开对应系统设置面板。断网与锁屏类操作自带二次确认保护。",
+                        "Ask it to toggle flashlight, brightness, 4-stream volume, DND, check battery/temps, set alarms/timers, or read/write clipboard. ROOT directly toggles Wi-Fi/BT/data/airplane/NFC/location/saver/dark mode; Standard opens the exact Settings panel. Disruptive/lock actions always require confirmation."
+                    )
+                )
+            }
+        }
+
+        Column {
+            GroupHeader(trUi("上下文与会话管理", "Context & Sessions"))
+            GroupedCard {
+                TutorialItemRow(
+                    icon = Icons.Rounded.DonutLarge,
+                    title = trUi("上下文进度外圈", "Context Progress Arc"),
+                    desc = trUi(
+                        "对话进行中，右上角胶囊边缘会沿 12 点钟顺时针画出已用上下文弧线（超过 75% 变琥珀色，超过 90% 变红色），未用部分不再画白底轨；点击胶囊查看详细占用。",
+                        "During a chat, only the used context arc traces clockwise from 12 o'clock around the top-right capsule (amber >=75%, red >=90%). Tap for breakdown."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.PushPin,
+                    title = trUi("会话置顶与工作区", "Pinning & Workspaces"),
+                    desc = trUi(
+                        "左侧抽屉支持按工作区分组和会话置顶；置顶后列表会平滑自动滚到最上方并短暂高亮，方便一眼找到。长按或点右侧菜单可重命名/删除。",
+                        "Group chats by workspace and pin important sessions in the drawer. Pinning smoothly scrolls to the top with a brief highlight."
+                    )
+                )
+            }
+        }
+
+        Column {
+            GroupHeader(trUi("模型、扩展与存储", "Models, Extensions & Storage"))
+            GroupedCard {
+                TutorialItemRow(
+                    icon = Icons.Rounded.Tune,
+                    title = trUi("模型扫描与双模型编排", "Model Scan & Orchestrator"),
+                    desc = trUi(
+                        "添加自定义模型时支持一键扫描可用模型列表与 Token 上限；「常规」中也可搭配强编排模型 + 快执行模型进行双模型协同。",
+                        "Scan available models and token limits when adding custom models. You can also pair a planner and executor model in General."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.Extension,
+                    title = trUi("插件、MCP 与技能", "Plugins, MCP & Skills"),
+                    desc = trUi(
+                        "顶部标签页可管理插件、MCP 服务、全局规则、Hooks 与自定义技能；涉及引擎参数的改动点击右上角「保存并重启」生效。",
+                        "Manage plugins, MCP servers, rules, hooks, and skills from the top tabs. Engine-level edits apply after tapping Save & Restart."
+                    )
+                )
+                Hairline()
+                TutorialItemRow(
+                    icon = Icons.Rounded.DeleteSweep,
+                    title = trUi("多账号与存储重置", "Accounts & Storage Reset"),
+                    desc = trUi(
+                        "在「账号与日志」中可管理多 Google 账号切换，并按类别清理缓存、会话日志、账号设置、Root 环境或已下载 CLI 内核。",
+                        "Switch between multiple Google accounts and clear cache, chats, prefs, Root env, or downloaded CLI kernel by category under Account & Logs."
+                    )
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+    }
+}
+
+@Composable
+private fun TutorialItemRow(
+    icon: ImageVector,
+    title: String,
+    desc: String,
+    badge: String? = null
+) {
+    val c = agyColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.5.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .size(28.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(c.accentContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = c.onAccentContainer,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.textPrimary
+                )
+                if (!badge.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(c.accent.copy(alpha = 0.14f))
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                    ) {
+                        Text(
+                            text = badge,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.accent
+                        )
+                    }
+                }
+            }
+            Text(
+                text = desc,
+                fontSize = 11.5.sp,
+                lineHeight = 16.5.sp,
+                color = c.textSecondary
+            )
+        }
     }
 }

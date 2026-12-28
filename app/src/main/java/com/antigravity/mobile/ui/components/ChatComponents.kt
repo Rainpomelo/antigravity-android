@@ -1334,27 +1334,19 @@ fun AssistantMessageCard(
             }
         }
 
-        if (showActionRow && !msg.isStreaming && msg.blocks.isNotEmpty()) {
+        if (showActionRow && !msg.isStreaming && fullText.isNotEmpty()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (fullText.isNotEmpty()) {
-                    MessageMiniAction(
-                        icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        label = if (copied) trUi("已复制", "Copied") else trUi("复制", "Copy"),
-                        tint = if (copied) c.green else c.textMuted,
-                        onClick = {
-                            copyTextToClipboard(context, fullText)
-                            copied = true
-                        }
-                    )
-                }
                 MessageMiniAction(
-                    icon = Icons.Rounded.Refresh,
-                    label = trUi("重试", "Retry"),
-                    enabled = canRetry,
-                    onClick = onRetry
+                    icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    label = if (copied) trUi("已复制", "Copied") else trUi("复制", "Copy"),
+                    tint = if (copied) c.green else c.textMuted,
+                    onClick = {
+                        copyTextToClipboard(context, fullText)
+                        copied = true
+                    }
                 )
             }
         }
@@ -1657,8 +1649,7 @@ private fun ActivityTimelineGroup(
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        modifier = Modifier.fillMaxWidth()
     ) {
         // Header pill (translucent surface protects readability over particles)
         Row(
@@ -1745,6 +1736,7 @@ private fun ActivityTimelineGroup(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(top = 6.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(c.surface.copy(alpha = if (c.isDark) 0.86f else 0.94f))
                     .border(0.6.dp, c.border.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
