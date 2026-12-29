@@ -4064,6 +4064,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("正在发起登录，即将跳转浏览器...", "Starting sign-in, opening browser...")) }
+            if (!AgyEngineService.isServiceAlive) {
+                AgyEngineService.startOrUpdate(
+                    getApplication(),
+                    AppI18n.tr("正在登录...", "Signing in...")
+                )
+            }
             val res = client.authenticate(methodId)
             authWatcherJob?.cancel()
             authWatcherJob = null
@@ -4173,6 +4179,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val authRes = if (startRes.isSuccess) {
+                if (!AgyEngineService.isServiceAlive) {
+                    AgyEngineService.startOrUpdate(
+                        getApplication(),
+                        AppI18n.tr("正在登录...", "Signing in...")
+                    )
+                }
                 client.authenticate("oauth-personal")
             } else {
                 Result.failure(startRes.exceptionOrNull() ?: IllegalStateException("Engine start failed"))

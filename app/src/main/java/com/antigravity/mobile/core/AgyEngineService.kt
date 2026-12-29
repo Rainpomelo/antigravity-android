@@ -652,7 +652,8 @@ class AgyEngineService : Service() {
             private set
 
         @Volatile
-        private var isServiceAlive: Boolean = false
+        var isServiceAlive: Boolean = false
+            private set
 
         @Volatile
         private var taskDismissed: Boolean = false

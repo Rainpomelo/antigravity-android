@@ -68,7 +68,7 @@ class AcpClient(private val context: Context) {
     var authMethods: List<Pair<String, String>> = emptyList()
         private set
 
-    private val urlRegex = Regex("""https://accounts\.google\.com/[^\s"'<>]+""")
+    private val urlRegex = Regex("""(?:https://accounts\.google\.com/|http://(?:127\.0\.0\.1|localhost):\d+/(?:onboarding|auth|oauth))[^\s"'<>]*""")
 
     private fun appendLog(line: String) {
         val current = _logs.value
@@ -216,6 +216,7 @@ class AcpClient(private val context: Context) {
                     env["AGY_PHONE_CTL_EP"] = File(context.cacheDir, "phone_ctl_endpoint.json").absolutePath
                     env["AGY_BASH"] = File(binDir, "bash").absolutePath
                     env["AGY_JQ"] = File(binDir, "jq").absolutePath
+                    env["AGY_BUSYBOX"] = File(context.applicationInfo.nativeLibraryDir, "libbusybox.so").absolutePath
                     env["AGY_PHONE_CTL_SCRIPT"] = File(binDir, "phone-ctl.sh").absolutePath
                     if (proxyUrl.isNotBlank()) {
                         env["HTTP_PROXY"] = proxyUrl

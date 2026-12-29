@@ -52,8 +52,16 @@ object BundledTools {
         }
         ensureSymlink(phoneCtlBin, File(libDir, "libphonectl.so"))
 
-        val xdgOpenFile = File(binDir, "xdg-open")
-        writeIfChanged(xdgOpenFile, buildXdgOpenScript(), executable = true)
+        val staleXdgOpenScript = File(binDir, "xdg-open.sh")
+        if (staleXdgOpenScript.exists()) {
+            runCatching { staleXdgOpenScript.delete() }
+        }
+
+        val xdgOpenBin = File(binDir, "xdg-open")
+        if (xdgOpenBin.exists() && !Files.isSymbolicLink(xdgOpenBin.toPath())) {
+            runCatching { xdgOpenBin.delete() }
+        }
+        ensureSymlink(xdgOpenBin, File(libDir, "libphonectl.so"))
 
         val staleBashEnv = File(binDir, ".bash_env")
         if (staleBashEnv.exists()) {
@@ -193,15 +201,28 @@ else
   CURL="/system/bin/curl"
 fi
 
-if [ -f "${'$'}EP_FILE" ] && [ -n "${'$'}JQ" ] && [ -x "${'$'}CURL" ]; then
+if [ -f "${'$'}EP_FILE" ] && [ -n "${'$'}JQ" ]; then
   PORT="${'$'}("${'$'}JQ" -r '.port // empty' "${'$'}EP_FILE" 2>/dev/null || true)"
   TOKEN="${'$'}("${'$'}JQ" -r '.token // empty' "${'$'}EP_FILE" 2>/dev/null || true)"
   if [ -n "${'$'}PORT" ] && [ -n "${'$'}TOKEN" ]; then
     ENC="${'$'}("${'$'}JQ" -rn --arg v "${'$'}URL" '${'$'}v|@uri' 2>/dev/null || true)"
     if [ -n "${'$'}ENC" ]; then
-      CODE="${'$'}("${'$'}CURL" -sS --noproxy '127.0.0.1,localhost' -m 3 -o /dev/null -w "%{http_code}" -X POST -H "X-Agy-Token: ${'$'}TOKEN" "http://127.0.0.1:${'$'}PORT/url?uri=${'$'}ENC" 2>/dev/null || echo 000)"
-      if [ "${'$'}CODE" = "200" ]; then
-        exit 0
+      if [ -x "${'$'}CURL" ]; then
+        CODE="${'$'}("${'$'}CURL" -sS --noproxy '127.0.0.1,localhost' -m 3 -o /dev/null -w "%{http_code}" -X POST -H "X-Agy-Token: ${'$'}TOKEN" "http://127.0.0.1:${'$'}PORT/url?uri=${'$'}ENC" 2>/dev/null || echo 000)"
+        if [ "${'$'}CODE" = "200" ]; then
+          exit 0
+        fi
+      fi
+      if [ -n "${'$'}SCRIPT_DIR" ] && [ -x "${'$'}SCRIPT_DIR/wget" ]; then
+        WGET_OUT="${'$'}(HTTP_PROXY="" HTTPS_PROXY="" ALL_PROXY="" http_proxy="" https_proxy="" all_proxy="" "${'$'}SCRIPT_DIR/wget" --header="X-Agy-Token: ${'$'}TOKEN" --post-data="" -qO- "http://127.0.0.1:${'$'}PORT/url?uri=${'$'}ENC" 2>/dev/null || true)"
+        case "${'$'}WGET_OUT" in
+          *'"ok":true'*) exit 0 ;;
+        esac
+      elif [ -n "${'$'}{AGY_BUSYBOX:-}" ] && [ -x "${'$'}AGY_BUSYBOX" ]; then
+        WGET_OUT="${'$'}(HTTP_PROXY="" HTTPS_PROXY="" ALL_PROXY="" http_proxy="" https_proxy="" all_proxy="" "${'$'}AGY_BUSYBOX" wget --header="X-Agy-Token: ${'$'}TOKEN" --post-data="" -qO- "http://127.0.0.1:${'$'}PORT/url?uri=${'$'}ENC" 2>/dev/null || true)"
+        case "${'$'}WGET_OUT" in
+          *'"ok":true'*) exit 0 ;;
+        esac
       fi
     fi
   fi

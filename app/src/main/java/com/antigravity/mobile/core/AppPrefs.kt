@@ -121,7 +121,9 @@ class AppPrefs(context: Context) {
         get() = runCatching {
             ExecutionMode.valueOf(prefs.getString("execution_mode", ExecutionMode.NORMAL.name)!!)
         }.getOrDefault(ExecutionMode.NORMAL)
-        set(value) = prefs.edit().putString("execution_mode", value.name).apply()
+        set(value) {
+            prefs.edit().putString("execution_mode", value.name).commit()
+        }
 
     var workspaceCwd: String
         get() = prefs.getString("workspace_cwd", "/sdcard") ?: "/sdcard"
