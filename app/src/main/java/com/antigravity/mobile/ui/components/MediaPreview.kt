@@ -77,24 +77,28 @@ import java.util.Locale
 sealed class MediaPreviewItem {
     abstract val title: String
     abstract val mimeType: String
+    abstract val alreadyInGallery: Boolean
 
     data class ImageBytes(
         val bytes: ByteArray,
         override val title: String = "",
-        override val mimeType: String = "image/jpeg"
+        override val mimeType: String = "image/jpeg",
+        override val alreadyInGallery: Boolean = false
     ) : MediaPreviewItem()
 
     data class ImagePath(
         val path: String,
         override val title: String = "",
-        override val mimeType: String = "image/*"
+        override val mimeType: String = "image/*",
+        override val alreadyInGallery: Boolean = false
     ) : MediaPreviewItem()
 
     data class VideoSource(
         val pathOrUri: String,
         override val title: String = "",
         override val mimeType: String = "video/mp4",
-        val requiresRootCopy: Boolean = false
+        val requiresRootCopy: Boolean = false,
+        override val alreadyInGallery: Boolean = false
     ) : MediaPreviewItem()
 }
 
@@ -113,6 +117,51 @@ val LocalMediaPreviewState = staticCompositionLocalOf<MediaPreviewController?> {
 
 private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
 private val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp", "avi")
+
+private val GALLERY_DIR_PATH_REGEX = Regex(
+    """^/(?:sdcard|storage/emulated/0|storage/[^/]+)/(?:dcim|pictures|movies)(?:/|$)""",
+    RegexOption.IGNORE_CASE
+)
+private val GALLERY_EXTERNAL_DOC_REGEX = Regex(
+    """^[^:]+:(?:dcim|pictures|movies)(?:/|$)""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun isLocalPathInGallery(rawPath: String): Boolean {
+    val clean = rawPath.removePrefix("file://").trim()
+    if (clean.isEmpty()) return false
+    val lower = clean.lowercase(Locale.ROOT)
+    if (lower.startsWith("http://") || lower.startsWith("https://")) return false
+    if (lower.startsWith("content://media/") || lower.startsWith("content://com.android.providers.media")) {
+        return true
+    }
+    return GALLERY_DIR_PATH_REGEX.containsMatchIn(clean)
+}
+
+internal fun isUriFromGallery(context: Context, uri: Uri): Boolean {
+    val authority = uri.authority.orEmpty()
+    if (authority.equals("${context.packageName}.fileprovider", ignoreCase = true)) {
+        return false
+    }
+    val lowerAuth = authority.lowercase(Locale.ROOT)
+    if (uri.scheme.equals("content", ignoreCase = true)) {
+        if (lowerAuth == "media" ||
+            lowerAuth == "com.android.providers.media" ||
+            lowerAuth == "com.android.providers.media.documents" ||
+            lowerAuth.contains("photopicker") ||
+            lowerAuth.contains("gallery")
+        ) {
+            return true
+        }
+        if (lowerAuth == "com.android.externalstorage.documents") {
+            val docId = runCatching {
+                android.provider.DocumentsContract.getDocumentId(uri)
+            }.getOrNull().orEmpty()
+            if (GALLERY_EXTERNAL_DOC_REGEX.containsMatchIn(docId)) return true
+        }
+    }
+    return isLocalPathInGallery(uri.toString()) || isLocalPathInGallery(uri.path.orEmpty())
+}
 
 internal fun classifyMediaPath(rawPath: String): Pair<Boolean, Boolean> {
     val clean = rawPath.substringBefore('#').substringBefore('?').trim()
@@ -301,8 +350,15 @@ fun MediaPreviewDialog(
         }
 
         val currentItem = items.getOrNull(pagerState.currentPage) ?: items.first()
-        val canSave = currentItem !is MediaPreviewItem.VideoSource ||
-            (!currentItem.pathOrUri.startsWith("http://", true) && !currentItem.pathOrUri.startsWith("https://", true))
+        val isInGallery = currentItem.alreadyInGallery || when (currentItem) {
+            is MediaPreviewItem.ImagePath -> isLocalPathInGallery(currentItem.path)
+            is MediaPreviewItem.VideoSource -> isLocalPathInGallery(currentItem.pathOrUri)
+            is MediaPreviewItem.ImageBytes -> false
+        }
+        val canSave = !isInGallery && (
+            currentItem !is MediaPreviewItem.VideoSource ||
+                (!currentItem.pathOrUri.startsWith("http://", true) && !currentItem.pathOrUri.startsWith("https://", true))
+            )
 
         Box(
             modifier = Modifier

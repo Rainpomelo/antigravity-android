@@ -77,6 +77,7 @@ data class MainUiState(
     val fastControlModel: String = "",
     val fastControlDirectApiModel: String = "",
     val showControlPointer: Boolean = true,
+    val preferBackgroundVd: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val useDynamicColor: Boolean = false,
@@ -149,6 +150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fastControlModel = prefs.fastControlModel,
             fastControlDirectApiModel = prefs.fastControlDirectApiModel,
             showControlPointer = prefs.showControlPointer,
+            preferBackgroundVd = prefs.preferBackgroundVd,
             themeMode = prefs.themeMode,
             appLanguage = initialLanguage,
             useDynamicColor = prefs.useDynamicColor,
@@ -756,6 +758,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onRemoveAttachedFileRequested = { idx -> removeAttachedFile(idx) }
         AgyEngineService.onSelectSessionRequested = { session -> openSession(session) }
         AgyEngineService.onExitSessionRequested = { newConversation() }
+        AgyEngineService.onTogglePinSessionRequested = { id -> togglePinSession(id) }
+        AgyEngineService.onRenameSessionRequested = { id, title -> renameSession(id, title) }
+        AgyEngineService.onDeleteSessionRequested = { id -> deleteSession(id) }
         registerSelfBridge()
         viewModelScope.launch {
             _uiState.collect { st ->
@@ -768,7 +773,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     executionMode = st.mode,
                     conflictMode = st.overlayConflictMode,
                     voiceTriggerMode = st.voiceTriggerMode,
-                    activeModelName = activeModelLabel
+                    activeModelName = activeModelLabel,
+                    autoExpandThinking = st.autoExpandThinking
                 )
                 LiveTaskStateHolder.syncConversation(
                     messages = st.messages,
@@ -2283,7 +2289,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     mimeType = f.mimeType,
                     displayName = f.name,
                     requiresRootCopy = false,
-                    thumbnailBytes = f.thumbnailBytes
+                    thumbnailBytes = f.thumbnailBytes,
+                    fromGallery = f.fromGallery
                 )
             }
             val audioPreviews = audios.map { a ->
@@ -2299,6 +2306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     id = UUID.randomUUID().toString(),
                     text = text,
                     imagePreviews = imgs.map { it.previewBytes },
+                    imageFromGallery = imgs.map { it.fromGallery },
                     videoPreviews = attachedVideosFromFiles,
                     audioPreviews = audioPreviews,
                     attachedFileNames = nonVideoFileNames
@@ -2583,7 +2591,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mimeType = f.mimeType,
                 displayName = f.name,
                 requiresRootCopy = false,
-                thumbnailBytes = f.thumbnailBytes
+                thumbnailBytes = f.thumbnailBytes,
+                fromGallery = f.fromGallery
             )
         }
         val steerAudios = audios.map { a ->
@@ -2598,6 +2607,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             id = UUID.randomUUID().toString(),
             text = clean,
             imagePreviews = imgs.map { it.previewBytes },
+            imageFromGallery = imgs.map { it.fromGallery },
             videoPreviews = steerVideos,
             audioPreviews = steerAudios,
             attachedFileNames = steerFileNames
@@ -3027,14 +3037,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun attachImageUri(uri: Uri) {
+    fun attachImageUri(uri: Uri, fromGallery: Boolean? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val cr = getApplication<Application>().contentResolver
+                val app = getApplication<Application>()
+                val inGallery = fromGallery ?: com.antigravity.mobile.ui.components.isUriFromGallery(app, uri)
+                val cr = app.contentResolver
                 val mime = cr.getType(uri) ?: "image/jpeg"
                 val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                val att = AttachedImage(base64 = b64, mimeType = mime, previewBytes = bytes)
+                val att = AttachedImage(base64 = b64, mimeType = mime, previewBytes = bytes, fromGallery = inGallery)
                 _uiState.update { it.copy(attachedImages = it.attachedImages + att) }
             }
         }
@@ -3052,20 +3064,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else -> "$bytes B"
     }
 
-    fun attachMediaUri(uri: Uri) {
+    fun attachMediaUri(uri: Uri, fromGallery: Boolean? = null) {
         val cr = getApplication<Application>().contentResolver
         val mime = cr.getType(uri)?.lowercase().orEmpty()
         if (mime.startsWith("video/")) {
-            attachFileUri(uri)
+            attachFileUri(uri, fromGallery = fromGallery)
         } else {
-            attachImageUri(uri)
+            attachImageUri(uri, fromGallery = fromGallery)
         }
     }
 
-    fun attachFileUri(uri: Uri) {
+    fun attachFileUri(uri: Uri, fromGallery: Boolean? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val app = getApplication<Application>()
+                val inGallery = fromGallery ?: com.antigravity.mobile.ui.components.isUriFromGallery(app, uri)
                 val cr = app.contentResolver
                 var displayName = "attachment"
                 var queriedSize = -1L
@@ -3085,7 +3098,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val isVideo = mime.startsWith("video/") || ext in videoExts
 
                 if (isImage) {
-                    attachImageUri(uri)
+                    attachImageUri(uri, fromGallery = inGallery)
                     return@runCatching
                 }
 
@@ -3247,7 +3260,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sizeBytes = copiedBytes,
                     isVideo = isVideo,
                     thumbnailBytes = thumbBytes,
-                    inlineBlob = inlineVideoEligible
+                    inlineBlob = inlineVideoEligible,
+                    fromGallery = inGallery
                 )
                 _uiState.update { it.copy(attachedFiles = it.attachedFiles + att) }
             }.onFailure { e ->
@@ -4447,6 +4461,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showControlPointer = enabled) }
     }
 
+    fun setPreferBackgroundVd(enabled: Boolean) {
+        prefs.preferBackgroundVd = enabled
+        _uiState.update { it.copy(preferBackgroundVd = enabled) }
+    }
+
     fun setFastControlModel(modelId: String) {
         val clean = modelId.trim()
         prefs.fastControlModel = clean
@@ -5192,13 +5211,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateActiveMessages { msgs ->
             val last = msgs.lastOrNull()
             if (last is ChatMessage.UserMessage) {
-                msgs.dropLast(1) + last.copy(imagePreviews = last.imagePreviews + bytes)
+                val baseFlags = if (last.imageFromGallery.size == last.imagePreviews.size) {
+                    last.imageFromGallery
+                } else {
+                    List(last.imagePreviews.size) { true }
+                }
+                msgs.dropLast(1) + last.copy(
+                    imagePreviews = last.imagePreviews + bytes,
+                    imageFromGallery = baseFlags + true
+                )
             } else {
                 activeAssistantId = null
                 msgs + ChatMessage.UserMessage(
                     id = UUID.randomUUID().toString(),
                     text = "",
-                    imagePreviews = listOf(bytes)
+                    imagePreviews = listOf(bytes),
+                    imageFromGallery = listOf(true)
                 )
             }
         }
@@ -5211,7 +5239,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             uri = clean,
             mimeType = mimeType.ifBlank { "video/mp4" },
             displayName = clean.substringAfterLast('/').ifBlank { "video.mp4" },
-            requiresRootCopy = _uiState.value.mode == ExecutionMode.ROOT && !java.io.File(clean).canRead()
+            requiresRootCopy = _uiState.value.mode == ExecutionMode.ROOT && !java.io.File(clean).canRead(),
+            fromGallery = true
         )
         updateActiveMessages { msgs ->
             val last = msgs.lastOrNull()

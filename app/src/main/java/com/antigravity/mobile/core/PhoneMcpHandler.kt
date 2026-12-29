@@ -105,13 +105,27 @@ class PhoneMcpHandler(
                         put("enum", JSONArray().put("auto").put("tree").put("vision"))
                         put("description", "Perception mode: \"auto\" (default adaptive hybrid: fast tree, attaches inline image only when needed), \"tree\" (UI tree only), or \"vision\" (attach image every step).")
                     })
+                    if (isRoot) {
+                        put("background", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: run inside a background virtual display without disturbing the main screen (defaults to Settings -> Prefer Background Virtual Display).")
+                        })
+                        put("mute", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: mute app audio & block audio focus stealing while running on background virtual display (default true).")
+                        })
+                        put("keep_vd_on_done", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: keep the background virtual display alive after DONE instead of auto-closing and unmuting (default false).")
+                        })
+                    }
                 })
                 put("required", JSONArray().put("goal"))
             })
         })
         put(JSONObject().apply {
             put("name", "phone_shot")
-            put("description", "Capture the current Android main screen as a compressed JPEG. $modeNote In ROOT mode with floating overlay open, automatically tries zero-flicker app-layer capture first (TaskLayerCapture) and falls back to full-screen capture if unavailable; pass fullScreen=true only when you need system dialogs/IME/notifications. Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
+            put("description", "Capture the current Android main screen (or background virtual display when background=true in ROOT mode) as a compressed JPEG. $modeNote In ROOT mode with floating overlay open, automatically tries zero-flicker app-layer capture first (TaskLayerCapture) and falls back to full-screen capture if unavailable; pass fullScreen=true only when you need system dialogs/IME/notifications. Use ONLY when phone_tree lacks needed visual details (product photos, icons, canvas/game UI) — prefer phone_tree (~80ms, 1 round trip) for text/prices/lists.")
             put("inputSchema", JSONObject().apply {
                 put("type", "object")
                 put("properties", JSONObject().apply {
@@ -128,6 +142,10 @@ class PhoneMcpHandler(
                             put("type", "boolean")
                             put("description", "Root only: force full-screen capture (includes system dialogs/IME/notifications; temporarily hides overlay).")
                         })
+                        put("background", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: capture the active background virtual display instead of the main screen.")
+                        })
                     }
                 })
             })
@@ -142,6 +160,12 @@ class PhoneMcpHandler(
                         put("type", "boolean")
                         put("description", "Include overlays if true (default false).")
                     })
+                    if (isRoot) {
+                        put("background", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: read the UI tree from the background virtual display instead of the main screen.")
+                        })
+                    }
                 })
             })
         })
@@ -178,11 +202,44 @@ class PhoneMcpHandler(
                             put("type", "boolean")
                             put("description", "Root only: force full-screen capture (for system dialogs/IME/notifications) when return_mode=\"shot\".")
                         })
+                        put("background", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: execute steps on a background virtual display without disturbing the main screen.")
+                        })
+                        put("mute", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Root only: mute app audio & block audio focus stealing on the background virtual display (default true).")
+                        })
                     }
                 })
                 put("required", JSONArray().put("steps"))
             })
         })
+        if (isRoot) {
+            put(JSONObject().apply {
+                put("name", "phone_vd")
+                put("description", "Manage the ROOT background virtual display (muted by default with automatic audio restore on stop/to_front/main-screen return).")
+                put("inputSchema", JSONObject().apply {
+                    put("type", "object")
+                    put("properties", JSONObject().apply {
+                        put("action", JSONObject().apply {
+                            put("type", "string")
+                            put("enum", JSONArray().put("status").put("start").put("stop").put("to_front"))
+                            put("description", "status | start | stop | to_front")
+                        })
+                        put("mute", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "Mute launched apps & block audio focus stealing when starting (default true).")
+                        })
+                        put("stop_after", JSONObject().apply {
+                            put("type", "boolean")
+                            put("description", "For action=to_front: stop the virtual display after handing over the app to the main screen (default true).")
+                        })
+                    })
+                    put("required", JSONArray().put("action"))
+                })
+            })
+        }
         put(JSONObject().apply {
             put("name", "phone_island")
             put("description", "Update the HyperOS Super Island live capsule status/progress text instantly.")
@@ -313,18 +370,65 @@ class PhoneMcpHandler(
 
     private fun dispatchTool(name: String, args: JSONObject): JSONObject {
         return when (name) {
+        "phone_vd" -> {
+            if (AppPrefs(context).executionMode != ExecutionMode.ROOT) {
+                return textResult("ERROR: phone_vd is only available in ROOT mode.", isError = true)
+            }
+            val action = args.optString("action", "status").trim().lowercase()
+            when (action) {
+                "status" -> {
+                    val did = server.activeVirtualDisplayId()
+                    textResult("VD displayId=$did trusted=${server.isVirtualDisplayTrusted()} muted=${server.isVdMuteEnabled()} mutedPackages=${server.mutedPackageCount()}")
+                }
+                "start" -> {
+                    val mute = args.optBoolean("mute", true)
+                    val (okStart, did, err) = server.startOrReuseVirtualDisplay(muteAudio = mute)
+                    if (okStart) {
+                        textResult("VD_STARTED displayId=$did trusted=${server.isVirtualDisplayTrusted()} muted=${server.isVdMuteEnabled()}")
+                    } else {
+                        textResult("ERROR: ${err ?: "virtual display start failed"}", isError = true)
+                    }
+                }
+                "stop" -> {
+                    server.stopVirtualDisplay()
+                    textResult("VD_STOPPED unmuted=true")
+                }
+                "to_front" -> {
+                    val stopAfter = args.optBoolean("stop_after", true)
+                    val (okMove, msg) = server.moveVdToFront(stopVd = stopAfter)
+                    textResult(if (okMove) msg else "ERROR: $msg", isError = !okMove)
+                }
+                else -> textResult("ERROR: Unknown phone_vd action: $action", isError = true)
+            }
+        }
         "phone_shot" -> {
             val maxW = args.optInt("maxW", 600).coerceIn(320, 900)
             val appOnly = args.optBoolean("appOnly", false)
             val fullScreen = args.optBoolean("fullScreen", false)
-            if (appOnly && AppPrefs(context).executionMode != ExecutionMode.ROOT) {
-                return textResult("ERROR: appOnly capture is only available in ROOT mode.", isError = true)
+            val background = args.optBoolean("background", false)
+            val isRoot = AppPrefs(context).executionMode == ExecutionMode.ROOT
+            if ((appOnly || background) && !isRoot) {
+                return textResult("ERROR: appOnly/background capture is only available in ROOT mode.", isError = true)
             }
-            captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = "")
+            val targetDisplayId = if (background) {
+                val did = server.activeVirtualDisplayId()
+                if (did <= 0) return textResult("ERROR: Virtual display is not started. Call phone_vd(action=\"start\") or phone_auto(background=true) first.", isError = true)
+                did
+            } else 0
+            captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = "", displayId = targetDisplayId)
         }
         "phone_tree" -> {
             val all = args.optBoolean("all", false)
-            val tree = server.dumpTreeForMcp(all)
+            val background = args.optBoolean("background", false)
+            if (background && AppPrefs(context).executionMode != ExecutionMode.ROOT) {
+                return textResult("ERROR: background tree is only available in ROOT mode.", isError = true)
+            }
+            val targetDisplayId = if (background) {
+                val did = server.activeVirtualDisplayId()
+                if (did <= 0) return textResult("ERROR: Virtual display is not started. Call phone_vd(action=\"start\") or phone_auto(background=true) first.", isError = true)
+                did
+            } else 0
+            val tree = server.dumpTreeForMcp(all, displayId = targetDisplayId)
             textResult(tree)
         }
         "phone_island" -> {
@@ -340,13 +444,23 @@ class PhoneMcpHandler(
             val goal = args.optString("goal", "").trim()
             val maxSteps = args.optInt("max_steps", 8).coerceIn(1, 12)
             val mode = args.optString("mode", "auto")
+            val prefs = AppPrefs(context)
+            val isRoot = prefs.executionMode == ExecutionMode.ROOT
+            val useBackground = if (isRoot) {
+                if (args.has("background")) args.optBoolean("background", false) else prefs.preferBackgroundVd
+            } else false
+            val muteVd = args.optBoolean("mute", true)
+            val keepVdOnDone = args.optBoolean("keep_vd_on_done", false)
             val report = FastPhoneExecutor.run(
                 context = context,
                 server = server,
                 mcpHandler = this,
                 goal = goal,
                 maxSteps = maxSteps,
-                mode = mode
+                mode = mode,
+                background = useBackground,
+                muteVd = muteVd,
+                keepVdOnDone = keepVdOnDone
             )
             val isErr = report.startsWith("STATUS: BLOCKED") && report.contains("无法启动")
             textResult(report, isError = isErr)
@@ -359,10 +473,26 @@ class PhoneMcpHandler(
             val maxW = args.optInt("maxW", 600).coerceIn(320, 900)
             val appOnly = args.optBoolean("appOnly", false)
             val fullScreen = args.optBoolean("fullScreen", false)
+            val background = args.optBoolean("background", false)
+            val muteVd = args.optBoolean("mute", true)
+            val isRoot = AppPrefs(context).executionMode == ExecutionMode.ROOT
 
-            val blockedMsg = server.checkOverlayWarnCloseMsg()
-            if (blockedMsg != null && returnMode != "tree") {
-                return textResult(blockedMsg, isError = true)
+            if (background && !isRoot) {
+                return textResult("ERROR: background execution is only available in ROOT mode.", isError = true)
+            }
+            val targetDisplayId = if (background) {
+                val (okStart, did, err) = server.startOrReuseVirtualDisplay(muteAudio = muteVd)
+                if (!okStart || did <= 0) {
+                    return textResult("ERROR: ${err ?: "virtual display start failed"}", isError = true)
+                }
+                did
+            } else 0
+
+            if (targetDisplayId == 0) {
+                val blockedMsg = server.checkOverlayWarnCloseMsg()
+                if (blockedMsg != null && returnMode != "tree") {
+                    return textResult(blockedMsg, isError = true)
+                }
             }
 
             val stepList = buildList {
@@ -374,7 +504,9 @@ class PhoneMcpHandler(
             val execRes = executeStepsForExecutor(
                 stepList = stepList,
                 waitForSettle = (!hasExplicitWait && returnMode != "none"),
-                maxSettleMs = if (returnMode == "tree") 700L else 900L
+                maxSettleMs = if (returnMode == "tree") 700L else 900L,
+                displayId = targetDisplayId,
+                muteVd = muteVd
             )
             if (hasExplicitWait && waitMs > 0 && stepList.isNotEmpty() && returnMode != "none" && !execRes.lastStepWasWait) {
                 Thread.sleep(waitMs.toLong())
@@ -382,8 +514,8 @@ class PhoneMcpHandler(
             val summary = execRes.logLines.joinToString("\n").ifBlank { "NO_STEPS" }
             when (returnMode) {
                 "none" -> textResult(summary)
-                "tree" -> textResult("$summary\n=== TREE ===\n${server.dumpTreeForMcp(false)}")
-                else -> captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = summary + "\n")
+                "tree" -> textResult("$summary\n=== TREE ===\n${server.dumpTreeForMcp(false, displayId = targetDisplayId)}")
+                else -> captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = summary + "\n", displayId = targetDisplayId)
             }
         }
         else -> textResult("Unknown tool: $name", isError = true)
@@ -410,15 +542,18 @@ class PhoneMcpHandler(
     internal fun executeStepsForExecutor(
         stepList: List<String>,
         waitForSettle: Boolean = true,
-        maxSettleMs: Long = 700L
+        maxSettleMs: Long = 700L,
+        displayId: Int = 0,
+        muteVd: Boolean = true
     ): ActionExecResult {
         val logLines = mutableListOf<String>()
         val prefs = AppPrefs(context)
         val isRoot = prefs.executionMode == ExecutionMode.ROOT
-        val (sw, sh) = server.getMainDisplaySizeForMcp()
+        val isVd = displayId > 0
+        val (sw, sh) = server.getDisplaySizeForMcp(displayId)
         val acc = AgyAccessibilityService.instance
 
-        val needsTouchPt = stepList.any { step -> stepOverlapsOverlay(step, sw, sh) }
+        val needsTouchPt = !isVd && stepList.any { step -> stepOverlapsOverlay(step, sw, sh) }
         val ptActive = if (needsTouchPt && acc != null && prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH) {
             acc.setOverlayPassthrough(true, false)
         } else false
@@ -427,6 +562,7 @@ class PhoneMcpHandler(
         var pendingLaunchPrevPkg: String? = null
         var stepWasLaunch = false
         var stepWasSearchShortcut = false
+        var needSyncVdMute = false
         try {
             for (rawStep in stepList) {
                 lastUiSeq = acc?.currentUiEventSeq() ?: lastUiSeq
@@ -434,17 +570,18 @@ class PhoneMcpHandler(
                 val cmd = (if (sp < 0) rawStep else rawStep.substring(0, sp)).lowercase()
                 val arg = if (sp < 0) "" else rawStep.substring(sp + 1).trim()
                 if (cmd == "open" || cmd == "shortcut" || cmd == "url") {
-                    pendingLaunchPrevPkg = acc?.currentFocusPackage()
+                    pendingLaunchPrevPkg = acc?.currentFocusPackage(displayId)
                     stepWasLaunch = true
                     stepWasSearchShortcut = (cmd == "shortcut" && arg.lowercase().contains("_search"))
+                    if (isVd && muteVd) needSyncVdMute = true
                 }
                 val resLine = when (cmd) {
                     "tap" -> {
                         val parts = arg.split(Regex("\\s+"))
                         val x = parts.getOrNull(0)?.toFloatOrNull() ?: error("invalid tap: $rawStep")
                         val y = parts.getOrNull(1)?.toFloatOrNull() ?: error("invalid tap: $rawStep")
-                        ControlPointerOverlay.showTap(context, x, y)
-                        server.execTapForMcp(isRoot, x, y)
+                        if (!isVd) ControlPointerOverlay.showTap(context, x, y)
+                        server.execTapForMcp(isRoot, x, y, displayId = displayId)
                         "TAP ${x.toInt()} ${y.toInt()}"
                     }
                     "tap-norm" -> {
@@ -453,42 +590,46 @@ class PhoneMcpHandler(
                         val ny = parts.getOrNull(1)?.toFloatOrNull() ?: error("invalid tap-norm: $rawStep")
                         val px = nx * sw / 1000f
                         val py = ny * sh / 1000f
-                        ControlPointerOverlay.showTap(context, px, py)
-                        server.execTapForMcp(isRoot, px, py)
+                        if (!isVd) ControlPointerOverlay.showTap(context, px, py)
+                        server.execTapForMcp(isRoot, px, py, displayId = displayId)
                         "TAP_NORM (${nx.toInt()},${ny.toInt()}) -> ${px.toInt()},${py.toInt()}"
                     }
                     "click" -> {
                         val nid = arg.toIntOrNull() ?: error("invalid click id: $rawStep")
                         val service = acc ?: error("Accessibility disabled")
-                        val preCenter = service.getNodeCenter(nid)
-                        if (preCenter != null) {
+                        val preCenter = service.getNodeCenter(nid, displayId)
+                        if (!isVd && preCenter != null) {
                             ControlPointerOverlay.showTap(context, preCenter.first.toFloat(), preCenter.second.toFloat())
                         }
-                        val (okClick, detail) = service.clickNode(nid)
+                        val (okClick, detail) = service.clickNode(nid, displayId)
                         if (okClick) {
+                            if (isVd && muteVd) needSyncVdMute = true
                             "CLICK [$nid]"
                         } else {
-                            val center = preCenter ?: service.getNodeCenter(nid)
+                            val center = preCenter ?: service.getNodeCenter(nid, displayId)
                                 ?: error("click [$nid] failed: $detail")
                             val (cx, cy) = center
-                            if (preCenter == null) {
+                            if (!isVd && preCenter == null) {
                                 ControlPointerOverlay.showTap(context, cx.toFloat(), cy.toFloat())
                             }
-                            if (!ptActive &&
+                            if (!isVd && !ptActive &&
                                 prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH &&
                                 server.rectOverlapsOverlay(cx, cy, cx, cy)
                             ) {
                                 val tempPt = service.setOverlayPassthrough(true, false)
                                 try {
-                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat(), displayId = displayId)
                                 } finally {
                                     if (tempPt) service.setOverlayPassthrough(false, false)
                                 }
                             } else {
-                                val blocked = server.checkOverlayWarnCloseMsg()
-                                if (blocked != null) error(blocked)
-                                server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                                if (!isVd) {
+                                    val blocked = server.checkOverlayWarnCloseMsg()
+                                    if (blocked != null) error(blocked)
+                                }
+                                server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat(), displayId = displayId)
                             }
+                            if (isVd && muteVd) needSyncVdMute = true
                             "CLICK [$nid] -> TAP $cx,$cy"
                         }
                     }
@@ -497,16 +638,18 @@ class PhoneMcpHandler(
                         val forward = parts.getOrNull(0)?.lowercase() != "up"
                         val nid = parts.getOrNull(1)?.toIntOrNull() ?: -1
                         val service = acc ?: error("Accessibility disabled")
-                        val (cx, cy) = (if (nid >= 0) service.getNodeCenter(nid) else null) ?: ((sw / 2) to (sh / 2))
-                        ControlPointerOverlay.showSwipe(
-                            context,
-                            cx.toFloat(),
-                            if (forward) cy + 180f else cy - 180f,
-                            cx.toFloat(),
-                            if (forward) cy - 180f else cy + 180f,
-                            280L
-                        )
-                        val (okScr, detail) = service.scrollNode(nid, forward)
+                        if (!isVd) {
+                            val (cx, cy) = (if (nid >= 0) service.getNodeCenter(nid, displayId) else null) ?: ((sw / 2) to (sh / 2))
+                            ControlPointerOverlay.showSwipe(
+                                context,
+                                cx.toFloat(),
+                                if (forward) cy + 180f else cy - 180f,
+                                cx.toFloat(),
+                                if (forward) cy - 180f else cy + 180f,
+                                280L
+                            )
+                        }
+                        val (okScr, detail) = service.scrollNode(nid, forward, displayId)
                         if (!okScr) error("scroll-node failed: $detail")
                         "SCROLL_NODE ${if (forward) "down" else "up"}"
                     }
@@ -517,8 +660,8 @@ class PhoneMcpHandler(
                         val x2 = p.getOrNull(2)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
                         val y2 = p.getOrNull(3)?.toFloatOrNull() ?: error("invalid swipe: $rawStep")
                         val ms = p.getOrNull(4)?.toLongOrNull() ?: 320L
-                        ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms)
-                        server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms)
+                        if (!isVd) ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms)
+                        server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms, displayId = displayId)
                         "SWIPE ${x1.toInt()},${y1.toInt()}->${x2.toInt()},${y2.toInt()}"
                     }
                     "scroll" -> {
@@ -531,44 +674,48 @@ class PhoneMcpHandler(
                             "right" -> listOf(sw * 0.18f, cy, sw * 0.82f, cy, 300f)
                             else -> error("unknown scroll dir: $dir")
                         }
-                        ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms.toLong())
-                        server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms.toLong())
+                        if (!isVd) ControlPointerOverlay.showSwipe(context, x1, y1, x2, y2, ms.toLong())
+                        server.execSwipeForMcp(isRoot, x1, y1, x2, y2, ms.toLong(), displayId = displayId)
                         "SCROLL $dir"
                     }
                     "type" -> {
-                        server.execTypeForMcp(isRoot, arg)
+                        server.execTypeForMcp(isRoot, arg, displayId = displayId)
                         "TYPED ${arg.take(30)}"
                     }
                     "key" -> {
-                        server.execKeyForMcp(isRoot, arg.lowercase())
+                        server.execKeyForMcp(isRoot, arg.lowercase(), displayId = displayId)
                         "KEY $arg"
                     }
                     "click-text", "click-text-exact" -> {
                         if (arg.isEmpty()) error("missing text for $cmd")
                         val service = acc ?: error("Accessibility disabled")
                         val exact = cmd == "click-text-exact"
-                        val (okClick, labelOrErr, center) = service.clickByText(arg, exact = exact)
+                        val (okClick, labelOrErr, center) = service.clickByText(arg, exact = exact, displayId = displayId)
                         if (center == null) error("$cmd not found: $arg")
-                        ControlPointerOverlay.showTap(context, center.first.toFloat(), center.second.toFloat())
+                        if (!isVd) ControlPointerOverlay.showTap(context, center.first.toFloat(), center.second.toFloat())
                         if (okClick) {
+                            if (isVd && muteVd) needSyncVdMute = true
                             "CLICK_TEXT \"$labelOrErr\""
                         } else {
                             val (cx, cy) = center
-                            if (!ptActive &&
+                            if (!isVd && !ptActive &&
                                 prefs.getOverlayConflictMode(prefs.executionMode) == OverlayConflictMode.PASSTHROUGH &&
                                 server.rectOverlapsOverlay(cx, cy, cx, cy)
                             ) {
                                 val tempPt = service.setOverlayPassthrough(true, false)
                                 try {
-                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                                    server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat(), displayId = displayId)
                                 } finally {
                                     if (tempPt) service.setOverlayPassthrough(false, false)
                                 }
                             } else {
-                                val blocked = server.checkOverlayWarnCloseMsg()
-                                if (blocked != null) error(blocked)
-                                server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat())
+                                if (!isVd) {
+                                    val blocked = server.checkOverlayWarnCloseMsg()
+                                    if (blocked != null) error(blocked)
+                                }
+                                server.execTapForMcp(isRoot, cx.toFloat(), cy.toFloat(), displayId = displayId)
                             }
+                            if (isVd && muteVd) needSyncVdMute = true
                             "CLICK_TEXT \"$labelOrErr\" -> TAP $cx,$cy"
                         }
                     }
@@ -582,7 +729,7 @@ class PhoneMcpHandler(
                         } else {
                             arg to 3500L
                         }
-                        val (found, waited) = service.waitForText(queryText, timeoutMs = timeoutMs)
+                        val (found, waited) = service.waitForText(queryText, timeoutMs = timeoutMs, displayId = displayId)
                         if (!found) error("wait-text timed out (${waited}ms): $queryText")
                         "WAIT_TEXT \"$queryText\" (${waited}ms)"
                     }
@@ -600,7 +747,8 @@ class PhoneMcpHandler(
                                 quietMs = 220L,
                                 maxWaitMs = launchMax,
                                 initialChangeWaitMs = 1600L,
-                                minLabeledNodes = minNodes
+                                minLabeledNodes = minNodes,
+                                displayId = displayId
                             )
                         } else if (service != null) {
                             val maxMs = (arg.toLongOrNull() ?: 900L).coerceIn(150L, 4000L)
@@ -614,7 +762,7 @@ class PhoneMcpHandler(
                     }
                     "url" -> {
                         if (arg.isEmpty()) error("missing uri for url")
-                        val (okUrl, info) = server.execOpenUrlForMcp(arg)
+                        val (okUrl, info) = server.execOpenUrlForMcp(arg, displayId = displayId, muteVd = muteVd)
                         if (!okUrl) error("url failed: $info")
                         "URL $info"
                     }
@@ -622,12 +770,12 @@ class PhoneMcpHandler(
                         val sp2 = arg.indexOf(' ')
                         val sName = if (sp2 < 0) arg else arg.substring(0, sp2)
                         val sArg = if (sp2 < 0) "" else arg.substring(sp2 + 1).trim()
-                        val (okSc, info) = server.execShortcutForMcp(sName, sArg)
+                        val (okSc, info) = server.execShortcutForMcp(sName, sArg, displayId = displayId, muteVd = muteVd)
                         if (!okSc) error("shortcut failed: $info")
                         info
                     }
                     "open" -> {
-                        val (okOpen, info) = server.execOpenForMcp(arg)
+                        val (okOpen, info) = server.execOpenForMcp(arg, displayId = displayId, muteVd = muteVd)
                         if (!okOpen) error("open failed: $info")
                         "OPENED $info"
                     }
@@ -656,7 +804,8 @@ class PhoneMcpHandler(
                     quietMs = 220L,
                     maxWaitMs = if (stepWasSearchShortcut) 3200L else 2600L,
                     initialChangeWaitMs = 1600L,
-                    minLabeledNodes = if (stepWasSearchShortcut) 6 else 5
+                    minLabeledNodes = if (stepWasSearchShortcut) 6 else 5,
+                    displayId = displayId
                 )
             } else if (acc != null) {
                 acc.waitForUiSettle(
@@ -668,6 +817,9 @@ class PhoneMcpHandler(
             } else {
                 Thread.sleep(200L)
             }
+        }
+        if (isVd && muteVd && needSyncVdMute) {
+            server.syncActiveVdPackageMute()
         }
         return ActionExecResult(logLines = logLines, lastUiSeq = lastUiSeq, lastStepWasWait = lastStepWasWait)
     }
@@ -706,9 +858,15 @@ class PhoneMcpHandler(
         maxW: Int,
         appOnly: Boolean,
         forceFullScreen: Boolean = false,
-        prefix: String
+        prefix: String,
+        displayId: Int = 0
     ): JSONObject {
-        val res = server.captureMainJpegBytesForMcp(maxW = maxW, appOnly = appOnly, forceFullScreen = forceFullScreen)
+        val res = server.captureMainJpegBytesForMcp(
+            maxW = maxW,
+            appOnly = appOnly,
+            forceFullScreen = forceFullScreen,
+            displayId = displayId
+        )
         return res.fold(
             onSuccess = { (jpegBytes, meta) ->
                 val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)

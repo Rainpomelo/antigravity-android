@@ -53,6 +53,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -80,6 +82,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -88,6 +91,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
@@ -121,6 +125,7 @@ import com.antigravity.mobile.core.OrchestratorModelCatalog
 import com.antigravity.mobile.core.ParticleScope
 import com.antigravity.mobile.core.QuickPermissionPreset
 import com.antigravity.mobile.core.SessionSummary
+import com.antigravity.mobile.core.SlashCommand
 import com.antigravity.mobile.core.SubagentRef
 import com.antigravity.mobile.core.ThemeMode
 import com.antigravity.mobile.core.isAppEn
@@ -144,10 +149,37 @@ private val WELCOME_GREETINGS = listOf(
     "今天有什么计划？" to "What's the plan for today?"
 )
 
-@OptIn(ExperimentalLayoutApi::class)
+private data class ActiveSlashToken(
+    val startIndex: Int,
+    val endIndex: Int,
+    val query: String
+)
+
+private fun extractActiveSlashToken(value: TextFieldValue): ActiveSlashToken? {
+    if (!value.selection.collapsed) return null
+    val text = value.text
+    val cursor = value.selection.start.coerceIn(0, text.length)
+    if (cursor == 0) return null
+    var chunkStart = cursor
+    while (chunkStart > 0 && !text[chunkStart - 1].isWhitespace()) {
+        chunkStart--
+    }
+    val slashIdx = text.lastIndexOf('/', startIndex = cursor - 1)
+    if (slashIdx < chunkStart) return null
+    val chunk = text.substring(chunkStart, cursor)
+    if (chunk.contains("://") || (slashIdx > 0 && text[slashIdx - 1] == ':')) return null
+    // Skip consecutive // or multi-segment file paths inside the same whitespace-free chunk
+    if (text.indexOf('/', startIndex = chunkStart) != slashIdx) return null
+    val query = text.substring(slashIdx + 1, cursor)
+    if (query.length > 40) return null
+    return ActiveSlashToken(startIndex = slashIdx, endIndex = cursor, query = query)
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun MainScreen(vm: MainViewModel) {
     val c = agyColors()
+    val haptic = LocalHapticFeedback.current
     val state by vm.uiState.collectAsStateWithLifecycle()
     val settingsState by vm.settingsState.collectAsStateWithLifecycle()
     val logs by vm.logs.collectAsStateWithLifecycle()
@@ -205,6 +237,7 @@ fun MainScreen(vm: MainViewModel) {
     var showCliUpdateSheet by remember { mutableStateOf(false) }
     var showAccountQuotaSheet by remember { mutableStateOf(false) }
     var inspectedSubagent by remember { mutableStateOf<SubagentRef?>(null) }
+    var inspectedSlashCommand by remember { mutableStateOf<SlashCommand?>(null) }
     val expandedWorkspaces = remember { mutableStateMapOf<String, Boolean>() }
 
     var newChatNonce by remember { mutableIntStateOf(0) }
@@ -224,16 +257,14 @@ fun MainScreen(vm: MainViewModel) {
         lastGreetingKey = key
     }
 
-    val filteredSlashCommands = remember(inputText, state.slashCommands) {
-        if (!inputText.startsWith("/") || inputText.contains(" ") || inputText.contains("\n")) {
-            emptyList()
-        } else {
-            val q = inputText.removePrefix("/")
-            state.slashCommands.filter {
-                q.isEmpty() ||
-                    it.name.contains(q, ignoreCase = true) ||
-                    it.description.contains(q, ignoreCase = true)
-            }
+    val activeSlashToken = remember(inputFieldValue) { extractActiveSlashToken(inputFieldValue) }
+    val filteredSlashCommands = remember(activeSlashToken, state.slashCommands) {
+        val token = activeSlashToken ?: return@remember emptyList()
+        val q = token.query
+        state.slashCommands.filter {
+            q.isEmpty() ||
+                it.name.contains(q, ignoreCase = true) ||
+                it.description.contains(q, ignoreCase = true)
         }
     }
 
@@ -333,13 +364,13 @@ fun MainScreen(vm: MainViewModel) {
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) vm.attachImageUri(uri)
+        if (uri != null) vm.attachImageUri(uri, fromGallery = true)
     }
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) vm.attachFileUri(uri)
+        if (uri != null) vm.attachFileUri(uri, fromGallery = true)
     }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -355,7 +386,7 @@ fun MainScreen(vm: MainViewModel) {
         val uri = pendingCameraUri
         pendingCameraUri = null
         if (ok && uri != null) {
-            vm.attachImageUri(uri)
+            vm.attachImageUri(uri, fromGallery = false)
         }
     }
 
@@ -1281,10 +1312,33 @@ fun MainScreen(vm: MainViewModel) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
-                                            val next = "/${cmd.name} "
-                                            inputFieldValue = TextFieldValue(next, TextRange(next.length))
-                                        }
+                                        .combinedClickable(
+                                            onClick = {
+                                                val token = activeSlashToken
+                                                if (token != null) {
+                                                    val cur = inputFieldValue.text
+                                                    val safeStart = token.startIndex.coerceIn(0, cur.length)
+                                                    val safeEnd = token.endIndex.coerceIn(safeStart, cur.length)
+                                                    val prefix = cur.substring(0, safeStart)
+                                                    val suffix = cur.substring(safeEnd)
+                                                    val insertion = if (suffix.isNotEmpty() && suffix[0].isWhitespace()) {
+                                                        "/${cmd.name}"
+                                                    } else {
+                                                        "/${cmd.name} "
+                                                    }
+                                                    val next = prefix + insertion + suffix
+                                                    val nextCursor = prefix.length + insertion.length
+                                                    inputFieldValue = TextFieldValue(next, TextRange(nextCursor))
+                                                } else {
+                                                    val next = "/${cmd.name} "
+                                                    inputFieldValue = TextFieldValue(next, TextRange(next.length))
+                                                }
+                                            },
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                inspectedSlashCommand = cmd
+                                            }
+                                        )
                                         .padding(horizontal = 16.dp, vertical = 11.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -1326,7 +1380,8 @@ fun MainScreen(vm: MainViewModel) {
                                                     MediaPreviewItem.VideoSource(
                                                         pathOrUri = f.localPath,
                                                         title = f.name,
-                                                        mimeType = f.mimeType
+                                                        mimeType = f.mimeType,
+                                                        alreadyInGallery = f.fromGallery
                                                     )
                                                 ),
                                                 0
@@ -1389,7 +1444,8 @@ fun MainScreen(vm: MainViewModel) {
                                                     MediaPreviewItem.ImageBytes(
                                                         bytes = att.previewBytes,
                                                         title = AppI18n.tr("待发送图片 ${i + 1}", "Image ${i + 1}"),
-                                                        mimeType = att.mimeType
+                                                        mimeType = att.mimeType,
+                                                        alreadyInGallery = att.fromGallery
                                                     )
                                                 }
                                                 mediaPreviewController.open(items, idx)
@@ -1547,7 +1603,11 @@ fun MainScreen(vm: MainViewModel) {
                                             if (state.slashCommands.isEmpty()) {
                                                 Toast.makeText(context, AppI18n.tr("引擎就绪后可用 / 指令", "/ commands available when engine is ready"), Toast.LENGTH_SHORT).show()
                                             } else {
-                                                inputFieldValue = TextFieldValue("/", TextRange(1))
+                                                val cur = inputFieldValue.text
+                                                val selStart = inputFieldValue.selection.min.coerceIn(0, cur.length)
+                                                val selEnd = inputFieldValue.selection.max.coerceIn(selStart, cur.length)
+                                                val next = cur.substring(0, selStart) + "/" + cur.substring(selEnd)
+                                                inputFieldValue = TextFieldValue(next, TextRange(selStart + 1))
                                                 runCatching { composerFocusRequester.requestFocus() }
                                             }
                                         }
@@ -2710,6 +2770,7 @@ fun MainScreen(vm: MainViewModel) {
                     onToggleAlwaysShowFloatingCapsule = { vm.setAlwaysShowFloatingCapsule(it) },
                     onToggleFastControlUseDirectApi = { vm.setFastControlUseDirectApi(it) },
                     onToggleShowControlPointer = { vm.setShowControlPointer(it) },
+                    onTogglePreferBackgroundVd = { vm.setPreferBackgroundVd(it) },
                     onFastControlModelChange = { vm.setFastControlModel(it) },
                     onFastControlDirectApiModelChange = { vm.setFastControlDirectApiModel(it) },
                     onTestFastControlLatency = { m, direct, dm, cb -> vm.testFastControlLatency(m, direct, dm, cb) },
@@ -2974,6 +3035,34 @@ fun MainScreen(vm: MainViewModel) {
                 }
             }
         }
+
+    inspectedSlashCommand?.let { cmd ->
+        AgyCompactDialog(
+            onDismissRequest = { inspectedSlashCommand = null },
+            maxWidth = 320.dp
+        ) {
+            Text(
+                text = "/${cmd.name}",
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = c.accent
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = cmd.description.ifBlank { trUi("暂无说明", "No description") },
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    color = c.textPrimary
+                )
+            }
+        }
+    }
 
     previewRequest?.let { (items, idx) ->
         MediaPreviewDialog(

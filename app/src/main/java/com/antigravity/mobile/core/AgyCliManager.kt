@@ -1322,7 +1322,8 @@ class AgyCliManager(private val context: Context) {
                                 mimeType = mime.ifBlank { "video/mp4" },
                                 displayName = uri.substringAfterLast('/').ifBlank { "video.$ext" },
                                 requiresRootCopy = mode == ExecutionMode.ROOT && !File(uri).canRead(),
-                                thumbnailBytes = thumb
+                                thumbnailBytes = thumb,
+                                fromGallery = true
                             )
                         )
                         continue

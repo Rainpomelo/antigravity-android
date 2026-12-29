@@ -169,7 +169,10 @@ object FastPhoneExecutor {
         mcpHandler: PhoneMcpHandler,
         goal: String,
         maxSteps: Int = 8,
-        mode: String = "auto"
+        mode: String = "auto",
+        background: Boolean = false,
+        muteVd: Boolean = true,
+        keepVdOnDone: Boolean = false
     ): String {
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) {
@@ -185,6 +188,23 @@ object FastPhoneExecutor {
         val startMs = System.currentTimeMillis()
         val deadlineMs = startMs + HARD_DEADLINE_MS
         cancelRequested.set(false)
+
+        var activeDisplayId = 0
+        var vdJustStarted = false
+        var vdStateNote = ""
+        if (background && prefs.executionMode == ExecutionMode.ROOT) {
+            val hadExisting = server.hasActiveVirtualDisplay()
+            val (okVd, did, vdErr) = server.startOrReuseVirtualDisplay(muteAudio = muteVd)
+            if (!okVd || did <= 0) {
+                return buildString {
+                    appendLine("STATUS: BLOCKED")
+                    appendLine("CHANNEL: vd_unavailable")
+                    appendLine("SUMMARY: 无法启动后台虚拟屏: ${vdErr ?: "unknown"}")
+                }
+            }
+            activeDisplayId = did
+            vdJustStarted = !hadExisting
+        }
 
         val useDirectApiPref = prefs.fastControlUseDirectApi && resolveActiveApiKey(prefs).isNotBlank()
         val directApiModelId = prefs.fastControlDirectApiModel.trim().ifEmpty { "gemini-2.5-flash" }
@@ -214,7 +234,11 @@ object FastPhoneExecutor {
                 activeChannel = "acp_fast (${acpFast.modelLabel})"
             }
 
-            server.updateIslandForMcp(AppI18n.tr("执行中", "Running"), cleanGoal.take(18), 10)
+            server.updateIslandForMcp(
+                if (activeDisplayId > 0) AppI18n.tr("后台执行中", "Running (BG)") else AppI18n.tr("执行中", "Running"),
+                cleanGoal.take(18),
+                10
+            )
 
             for (stepIdx in 1..stepLimit) {
                 if (cancelRequested.get()) {
@@ -229,7 +253,7 @@ object FastPhoneExecutor {
                 }
 
                 // 1. Read UI tree (~38ms)
-                val tree = runCatching { server.dumpTreeForMcp(false) }.getOrElse { e ->
+                val tree = runCatching { server.dumpTreeForMcp(false, displayId = activeDisplayId) }.getOrElse { e ->
                     if (normMode == "tree") {
                         finalStatus = "BLOCKED"
                         finalSummary = e.message ?: "无法读取控件树"
@@ -248,9 +272,11 @@ object FastPhoneExecutor {
                 lastTreeHash = treeHash
 
                 val nonEmptyTreeLines = tree.lineSequence().count { it.trim().startsWith("[") }
-                val attachVision = when (normMode) {
-                    "vision" -> true
-                    "tree" -> false
+                val blankInitialVd = activeDisplayId > 0 && vdJustStarted && stepIdx == 1 && nonEmptyTreeLines == 0
+                val attachVision = when {
+                    blankInitialVd -> false
+                    normMode == "vision" -> true
+                    normMode == "tree" -> false
                     else -> {
                         val trigger = forceVisionNext || nonEmptyTreeLines < 4 || sameTreeCount >= 2
                         if (sameTreeCount >= 2) sameTreeCount = 0
@@ -265,7 +291,8 @@ object FastPhoneExecutor {
                     shotBytes = server.captureMainJpegBytesForMcp(
                         maxW = DEFAULT_VISION_MAX_W,
                         appOnly = false,
-                        forceFullScreen = false
+                        forceFullScreen = false,
+                        displayId = activeDisplayId
                     ).getOrNull()?.first
                 }
                 val perceptionTag = if (shotBytes != null) "vision" else "tree"
@@ -278,7 +305,10 @@ object FastPhoneExecutor {
                     tree = tree.take(4200),
                     hasVision = shotBytes != null,
                     isFirstStep = (stepIdx == 1),
-                    statefulAcp = !usingDirect
+                    statefulAcp = !usingDirect,
+                    vdDisplayId = activeDisplayId,
+                    vdMuted = muteVd,
+                    blankInitialVd = blankInitialVd
                 )
 
                 // 3. Call fast model
@@ -334,7 +364,11 @@ object FastPhoneExecutor {
                 executedSteps = stepIdx
                 val progressPct = ((stepIdx * 85) / stepLimit).coerceIn(10, 92)
                 if (decision.summary.isNotBlank()) {
-                    server.updateIslandForMcp(AppI18n.tr("执行中", "Running"), decision.summary.take(18), progressPct)
+                    server.updateIslandForMcp(
+                        if (activeDisplayId > 0) AppI18n.tr("后台执行中", "Running (BG)") else AppI18n.tr("执行中", "Running"),
+                        decision.summary.take(18),
+                        progressPct
+                    )
                 }
 
                 when (decision.status) {
@@ -383,7 +417,9 @@ object FastPhoneExecutor {
                             mcpHandler.executeStepsForExecutor(
                                 stepList = decision.steps,
                                 waitForSettle = true,
-                                maxSettleMs = 650L
+                                maxSettleMs = 650L,
+                                displayId = activeDisplayId,
+                                muteVd = muteVd
                             )
                         }
                         val actMs = (System.currentTimeMillis() - actStart).coerceAtLeast(0L)
@@ -397,7 +433,7 @@ object FastPhoneExecutor {
                         }
                         val logs = actOutcome.getOrThrow().logLines
                         val joined = logs.joinToString(" -> ")
-                        finalTree = runCatching { server.dumpTreeForMcp(false) }.getOrDefault(finalTree)
+                        finalTree = runCatching { server.dumpTreeForMcp(false, displayId = activeDisplayId) }.getOrDefault(finalTree)
                         finalStatus = targetStatus
                         finalSummary = decision.summary.ifBlank {
                             if (targetStatus == "DONE") "已完成目标操作" else "已到达待确认界面，请确认后再继续"
@@ -442,7 +478,9 @@ object FastPhoneExecutor {
                     mcpHandler.executeStepsForExecutor(
                         stepList = decision.steps,
                         waitForSettle = true,
-                        maxSettleMs = 650L
+                        maxSettleMs = 650L,
+                        displayId = activeDisplayId,
+                        muteVd = muteVd
                     )
                 }
                 val actMs = (System.currentTimeMillis() - actStart).coerceAtLeast(0L)
@@ -464,7 +502,7 @@ object FastPhoneExecutor {
             }
 
             if (finalStatus == "PARTIAL") {
-                finalTree = runCatching { server.dumpTreeForMcp(false) }.getOrDefault(finalTree)
+                finalTree = runCatching { server.dumpTreeForMcp(false, displayId = activeDisplayId) }.getOrDefault(finalTree)
             }
         } catch (e: Exception) {
             Log.w(TAG, "FastPhoneExecutor error: ${e.message}", e)
@@ -472,7 +510,17 @@ object FastPhoneExecutor {
             finalSummary = e.message ?: "执行异常"
         } finally {
             cancelRequested.set(false)
-            ControlPointerOverlay.dismissSoon(550L)
+            if (activeDisplayId == 0) {
+                ControlPointerOverlay.dismissSoon(550L)
+            } else {
+                val keepAlive = finalStatus == "NEED_CONFIRM" || (finalStatus == "DONE" && keepVdOnDone)
+                if (keepAlive) {
+                    vdStateNote = "kept_alive (displayId=$activeDisplayId, muted=$muteVd; call phone_vd action=to_front to hand over to main screen or action=stop to close)"
+                } else {
+                    runCatching { server.stopVirtualDisplay() }
+                    vdStateNote = "stopped_and_unmuted"
+                }
+            }
             acpFast?.let { session ->
                 runCatching {
                     runBlocking(Dispatchers.IO) {
@@ -487,6 +535,9 @@ object FastPhoneExecutor {
         return buildString {
             appendLine("STATUS: $finalStatus")
             appendLine("CHANNEL: $activeChannel")
+            if (vdStateNote.isNotBlank()) {
+                appendLine("VD_STATE: $vdStateNote")
+            }
             appendLine("STEPS: $executedSteps (${totalMs}ms)")
             appendLine("SUMMARY: $finalSummary")
             if (finalReason.isNotBlank()) {
@@ -744,7 +795,10 @@ object FastPhoneExecutor {
         tree: String,
         hasVision: Boolean,
         isFirstStep: Boolean,
-        statefulAcp: Boolean
+        statefulAcp: Boolean,
+        vdDisplayId: Int = 0,
+        vdMuted: Boolean = true,
+        blankInitialVd: Boolean = false
     ): String = buildString {
         if (statefulAcp && !isFirstStep) {
             appendLine("STEP: $stepIdx/$stepLimit | PERCEPTION: ${if (hasVision) "tree+image" else "tree"} | Use done_after/confirm_after on final action step. Output ONLY strict JSON:")
@@ -759,6 +813,10 @@ object FastPhoneExecutor {
         appendLine("Allowed steps: open <app>, shortcut <name> [arg], url <uri>, click <id>, click-text <q>, click-text-exact <q>, tap <x> <y>, tap-norm <0..1000> <0..1000>, type <text>, key <back|home|enter|recents|del>, scroll <up|down|left|right>, scroll-node <up|down> [id], wait-text <q> [ms], wait-idle [ms], wait <ms>.")
         if (isFirstStep) {
             appendLine("Shortcuts: dial, sms, web, map_search, map_nav, alipay_scan, alipay_pay, alipay_transit, wechat_scan, taobao_search, jd_search, pdd_search, meituan_search, bilibili_search, douyin_search, xhs_search, zhihu_search. Use shortcuts or open <app> in step 1 whenever faster.")
+        }
+        if (vdDisplayId > 0) {
+            val extra = if (blankInitialVd) ", blank initial screen — start by calling open/shortcut/url" else ""
+            appendLine("DISPLAY: background_virtual_display (id=$vdDisplayId, muted=$vdMuted$extra)")
         }
         appendLine("Rules: Chain consecutive deterministic steps in one turn (e.g. if both `删除` and `自定义表情` are visible, chain them). Do NOT re-click an already-selected [sel] tab (e.g. \"作品\" [sel]) — click the target item/video directly. In video/feed comment sections, if an \"emoji\"/\"表情\" icon is already visible on the bottom comment bar, click it directly (opens comment box + emoji panel in one step). For Taobao/JD/PDD/Meituan/Bilibili/Douyin/XHS/Zhihu searches, ALWAYS use `shortcut <app>_search <query>` + `wait-idle` in Step 1 instead of opening the home screen. NEVER return steps containing ONLY wait/wait-idle/wait-text without an action; chain click-text or the next action right after wait-text. NEVER use `wait 2000` or `wait 2500`; use `wait-idle` or `wait-text <label>`. SINGLE-TURN FINISH: whenever your `steps` array completes the goal, set status=\"done_after\"; whenever your `steps` array navigates right onto the pre-confirm screen (before send/pay/delete), set status=\"confirm_after\" — do NOT waste an extra turn just to return done/need_confirm! If the current screen already satisfies the goal, return status=\"done\" immediately. STICKERS/表情包: when goal asks for 表情包/贴纸/sticker/meme, do NOT pick classic text emojis ([赞]/[微笑]); switch to `自定义表情`/`图片表情`/sticker pack and stop there with `confirm_after` or `need_confirm`. NEVER tap payment/submit order/transfer/send message/post comment/delete/uninstall — stop right before it with `confirm_after` or `need_confirm`. Only set need_vision=true when the target element is genuinely missing or unlabeled in UI_TREE; if the target text or button already appears in UI_TREE, act directly without requesting a screenshot.")
         appendLine("GOAL: $goal")

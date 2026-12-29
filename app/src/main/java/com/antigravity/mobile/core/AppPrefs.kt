@@ -159,6 +159,17 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("show_control_pointer", true)
         set(value) = prefs.edit().putBoolean("show_control_pointer", value).apply()
 
+    var preferBackgroundVd: Boolean
+        get() = prefs.getBoolean("prefer_background_vd", false)
+        set(value) = prefs.edit().putBoolean("prefer_background_vd", value).apply()
+
+    var vdMutedPackages: Set<String>
+        get() = prefs.getStringSet("vd_muted_packages", emptySet())?.toSet().orEmpty()
+        set(value) {
+            // Synchronous commit so muted package tracking survives hard process kills for startup self-healing.
+            prefs.edit().putStringSet("vd_muted_packages", value.toSet()).commit()
+        }
+
     var themeMode: ThemeMode
         get() = runCatching {
             ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.DARK.name)!!)

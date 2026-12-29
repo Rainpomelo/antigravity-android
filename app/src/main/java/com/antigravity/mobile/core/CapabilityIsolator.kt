@@ -94,19 +94,28 @@ object CapabilityIsolator {
 
     private fun buildPhoneMcpCheatSheet(isRoot: Boolean): String {
         val shotExtra = if (isRoot) ",appOnly?:bool,fullScreen?:bool" else ""
+        val vdBgExtra = if (isRoot) ",background?:bool" else ""
+        val vdActExtra = if (isRoot) ",background?:bool,mute?:bool" else ""
+        val vdAutoExtra = if (isRoot) ",background?:bool,mute?:bool,keep_vd_on_done?:bool" else ""
         return buildString {
             appendLine("## Phone MCP Fast-Call Cheat Sheet (ServerName=\"phone\")")
             appendLine("- **MANDATORY ROUTING (Supersedes older workflow notes above)**:")
             appendLine("  - Multi-step GUI tasks (2+ actions: open app + search/sort/read/navigate/fill) -> **MUST call `phone_auto` in ONE call first** instead of looping `phone_act`/`phone_island`/`phone_shot`.")
             appendLine("  - **No Main-Model Rework**: When `phone_auto` returns `STATUS: DONE` or `STATUS: NEED_CONFIRM`, trust its report and reply directly to the user — do **NOT** call follow-up `phone_tree`/`phone_shot`/`phone_act` unless `phone_auto` returned `PARTIAL`/`BLOCKED` or the user explicitly asked for visual details missing from its summary.")
+            if (isRoot) {
+                appendLine("  - **Background Virtual Display**: When the user asks to run in background / quietly / without disturbing the main screen, pass `background:true` to `phone_auto` (muted by default; auto-closes and restores sound on `DONE`, kept alive on `NEED_CONFIRM` for `phone_vd(action=\"to_front\")`).")
+            }
             appendLine("  - **Explicit Sticker/Safety Goal**: When the user asks for 表情包/贴纸/sticker/meme in comments/chat, tell `phone_auto` to open the custom/image sticker tab (`自定义表情`/`图片表情`) rather than classic yellow emojis, and stop at that panel before sending (`NEED_CONFIRM`).")
             appendLine("  - Single-step controls -> `phone_sys` or 1 `phone_tree`/`phone_act` directly.")
             appendLine("  - When calling `phone_act`, use `shortcut <name> <arg>` (e.g. `taobao_search`, `jd_search`, `pdd_search`, `bilibili_search`) and `wait-idle` / `wait-text <q>`; **NEVER** hardcode `wait 2000`/`wait 2500`.")
             appendLine("- Call `call_mcp_tool(ServerName=\"phone\", ToolName=..., Arguments=...)` directly — do **NOT** waste Turn 1 calling `read_file` on `mcp/phone/*.json`.")
-            appendLine("- `phone_auto` (**PREFERRED for multi-step UI tasks**): `{goal:string, max_steps?:1..12, mode?:\"auto\"|\"tree\"|\"vision\"}` — runs fast isolated low-effort executor with inline images (zero `media_0.jpg` double round-trip!). Stops at payment/send/delete/CAPTCHA returning `NEED_CONFIRM`/`BLOCKED`.")
-            appendLine("- `phone_tree`: `{all?:bool}` (~37ms; includes `chk/radio/sw/et/tab`, `checked/sel/dis/foc`, `state=\"...\"`, `hint:...`).")
-            appendLine("- `phone_act`: `{steps:string[], return_mode?:\"tree\"|\"shot\"|\"none\", wait_ms?:int, maxW?:int$shotExtra}` — steps: `click <id>`, `click-text <q>`, `click-text-exact <q>`, `wait-text <q> [ms]`, `wait-idle [ms]`, `tap <x> <y>`, `tap-norm <0..1000> <0..1000>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `scroll <up|down|left|right>`, `scroll-node <up|down> [id]`, `type <text>`, `key <back|home|enter|recents|del|wakeup>`, `open <app>`, `url <uri>`, `shortcut <name> [arg]` (`shortcut list` lists installed shortcuts), `wait <ms>`.")
-            appendLine("- `phone_shot`: `{maxW?:int$shotExtra}` — JPEG only when `phone_tree` lacks needed visuals.")
+            appendLine("- `phone_auto` (**PREFERRED for multi-step UI tasks**): `{goal:string, max_steps?:1..12, mode?:\"auto\"|\"tree\"|\"vision\"$vdAutoExtra}` — runs fast isolated low-effort executor with inline images (zero `media_0.jpg` double round-trip!). Stops at payment/send/delete/CAPTCHA returning `NEED_CONFIRM`/`BLOCKED`.")
+            appendLine("- `phone_tree`: `{all?:bool$vdBgExtra}` (~37ms; includes `chk/radio/sw/et/tab`, `checked/sel/dis/foc`, `state=\"...\"`, `hint:...`).")
+            appendLine("- `phone_act`: `{steps:string[], return_mode?:\"tree\"|\"shot\"|\"none\", wait_ms?:int, maxW?:int$shotExtra$vdActExtra}` — steps: `click <id>`, `click-text <q>`, `click-text-exact <q>`, `wait-text <q> [ms]`, `wait-idle [ms]`, `tap <x> <y>`, `tap-norm <0..1000> <0..1000>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `scroll <up|down|left|right>`, `scroll-node <up|down> [id]`, `type <text>`, `key <back|home|enter|recents|del|wakeup>`, `open <app>`, `url <uri>`, `shortcut <name> [arg]` (`shortcut list` lists installed shortcuts), `wait <ms>`.")
+            appendLine("- `phone_shot`: `{maxW?:int$shotExtra$vdBgExtra}` — JPEG only when `phone_tree` lacks needed visuals.")
+            if (isRoot) {
+                appendLine("- `phone_vd`: `{action:\"status\"|\"start\"|\"stop\"|\"to_front\", mute?:bool, stop_after?:bool}` — control background virtual display & audio handover.")
+            }
             appendLine("- `phone_sys`: `{action, value?, sub?, stream?, percent?, auto?, confirm?, hour?, minute?, seconds?, label?, title?, start_ms?, duration_min?, text?, page?}` (`airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm:true`).")
             appendLine("- `phone_island`: `{status, detail, progress?:int}`.")
             append("- `app_self`: `{action, sub?, key?, value?, id?, title?, pinned?, cats?, confirm?, dry_run?, sort?, limit?, tab?, tail?, msg?}`.")

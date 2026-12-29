@@ -46,6 +46,7 @@ object ControlPointerOverlay {
 
     fun showTap(context: Context, x: Float, y: Float) {
         if (!x.isFinite() || !y.isFinite()) return
+        FloatingOverlayManager.markAutomatedTouch()
         val appCtx = context.applicationContext
         if (!AppPrefs(appCtx).showControlPointer) return
         mainHandler.post {
@@ -68,6 +69,7 @@ object ControlPointerOverlay {
         durationMs: Long = 320L
     ) {
         if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) return
+        FloatingOverlayManager.markAutomatedTouch()
         val appCtx = context.applicationContext
         if (!AppPrefs(appCtx).showControlPointer) return
         mainHandler.post {
@@ -111,6 +113,7 @@ object ControlPointerOverlay {
         suppressedForCapture.set(suppressed)
         val apply = {
             activeView?.let { v ->
+                v.alpha = if (suppressed) 0f else 1f
                 v.visibility = if (suppressed) View.INVISIBLE else View.VISIBLE
             }
         }
@@ -125,13 +128,15 @@ object ControlPointerOverlay {
             if (suppressed && view.isAttachedToWindow) {
                 view.invalidate()
                 view.postOnAnimation {
-                    mainHandler.postDelayed({ latch.countDown() }, 20L)
+                    view.postOnAnimation {
+                        mainHandler.postDelayed({ latch.countDown() }, 32L)
+                    }
                 }
             } else {
                 latch.countDown()
             }
         }
-        runCatching { latch.await(90L, TimeUnit.MILLISECONDS) }
+        runCatching { latch.await(160L, TimeUnit.MILLISECONDS) }
     }
 
     private fun cancelPendingDismissLocked() {
@@ -230,6 +235,9 @@ object ControlPointerOverlay {
         private val screenLoc = IntArray(2)
 
         private val easeOutCubic = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        private val easeOutBack = PathInterpolator(0.18f, 1.32f, 0.32f, 1f)
+        private val easeOutFast = PathInterpolator(0.2f, 0f, 0.2f, 1f)
+        private val easeInSmooth = PathInterpolator(0.4f, 0f, 1f, 1f)
         private val easeInOutSmooth = PathInterpolator(0.32f, 0f, 0.24f, 1f)
         private val rippleEase = DecelerateInterpolator(1.6f)
 
@@ -364,36 +372,78 @@ object ControlPointerOverlay {
             fadeAnim?.cancel()
             fadeAnim = null
             moveAnim?.cancel()
+            squishAnim?.cancel()
+            squishAnim = null
             trailFadeAnim?.cancel()
             trailPoints.clear()
             trailAlpha = 0f
 
-            val startX: Float
-            val startY: Float
-            val startAlpha: Float
-            val durationMs: Long
-            if (!hasShown || pointerAlpha < 0.05f) {
-                startX = targetX - 16f * density
-                startY = targetY + 22f * density
-                startAlpha = 0f
-                pointerScale = 0.70f
-                durationMs = 160L
+            if (!hasShown || pointerAlpha < 0.12f) {
+                // Restrained in-place spring pop-in + press choreography right at the target.
+                val startY = targetY + 10f * density
+                pointerX = targetX
+                pointerY = startY
+                pointerAlpha = 0f
+                pointerScale = 0.28f
+                pointerTiltDeg = -10f
                 hasShown = true
-            } else {
-                startX = pointerX
-                startY = pointerY
-                startAlpha = pointerAlpha
-                val dist = hypot((targetX - startX).toDouble(), (targetY - startY).toDouble()).toFloat()
-                durationMs = (140f + (dist / density) * 0.14f).toLong().coerceIn(140L, 220L)
+
+                moveAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 260L
+                    interpolator = null
+                    addUpdateListener { va ->
+                        val t = va.animatedValue as Float
+                        val posT = easeOutCubic.getInterpolation(min(1f, t / 0.55f))
+                        val alphaT = easeOutFast.getInterpolation(min(1f, t / 0.40f))
+                        pointerX = targetX
+                        pointerY = startY + (targetY - startY) * posT
+                        pointerAlpha = alphaT
+                        pointerTiltDeg = -10f * (1f - posT)
+                        pointerScale = when {
+                            t < 0.44f -> {
+                                val u = easeOutCubic.getInterpolation(t / 0.44f)
+                                0.28f + (1.07f - 0.28f) * u
+                            }
+                            t < 0.70f -> {
+                                val u = easeInOutSmooth.getInterpolation((t - 0.44f) / 0.26f)
+                                1.07f + (0.85f - 1.07f) * u
+                            }
+                            else -> {
+                                val u = easeOutBack.getInterpolation((t - 0.70f) / 0.30f)
+                                0.85f + (1.0f - 0.85f) * u
+                            }
+                        }
+                        invalidate()
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            pointerX = targetX
+                            pointerY = targetY
+                            pointerAlpha = 1f
+                            pointerScale = 1f
+                            pointerTiltDeg = 0f
+                            invalidate()
+                        }
+                    })
+                    start()
+                }
+                spawnRipple(targetX, targetY, maxRadiusPx = 26f * density, durationMs = 340L)
+                return
             }
+
+            val startX = pointerX
+            val startY = pointerY
+            val startAlpha = pointerAlpha
+            val dist = hypot((targetX - startX).toDouble(), (targetY - startY).toDouble()).toFloat()
+            val durationMs = (140f + (dist / density) * 0.14f).toLong().coerceIn(140L, 220L)
 
             // Gentle curved quadratic Bezier control point so motion feels fluid, not robotic.
             val dx = targetX - startX
             val dy = targetY - startY
-            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
-            val arcOffset = min(dist * 0.10f, 26f * density) * (if (dx >= 0f) -1f else 1f)
-            val nx = -dy / dist
-            val ny = dx / dist
+            val safeDist = dist.coerceAtLeast(1f)
+            val arcOffset = min(safeDist * 0.10f, 26f * density) * (if (dx >= 0f) -1f else 1f)
+            val nx = -dy / safeDist
+            val ny = dx / safeDist
             val ctrlX = (startX + targetX) * 0.5f + nx * arcOffset
             val ctrlY = (startY + targetY) * 0.5f + ny * arcOffset
             val maxTilt = (dx / (140f * density) * 6f).coerceIn(-6.5f, 6.5f)
@@ -434,16 +484,20 @@ object ControlPointerOverlay {
             fadeAnim?.cancel()
             fadeAnim = null
             moveAnim?.cancel()
+            squishAnim?.cancel()
+            squishAnim = null
             trailFadeAnim?.cancel()
             trailPoints.clear()
             trailAlpha = 1f
 
-            val approachX = if (!hasShown || pointerAlpha < 0.05f) x1 - 14f * density else pointerX
-            val approachY = if (!hasShown || pointerAlpha < 0.05f) y1 + 18f * density else pointerY
-            val startAlpha = if (!hasShown) 0f else pointerAlpha
+            val isFreshEntrance = !hasShown || pointerAlpha < 0.12f
+            val approachX = if (isFreshEntrance) x1 else pointerX
+            val approachY = if (isFreshEntrance) y1 + 9f * density else pointerY
+            val startAlpha = if (isFreshEntrance) 0f else pointerAlpha
+            val startScale = if (isFreshEntrance) 0.28f else pointerScale
             hasShown = true
 
-            val approachDur = 90f
+            val approachDur = if (isFreshEntrance) 150f else 90f
             val totalDur = approachDur + dragDurationMs.toFloat()
             val approachFrac = approachDur / totalDur
 
@@ -453,12 +507,25 @@ object ControlPointerOverlay {
                 addUpdateListener { va ->
                     val raw = va.animatedValue as Float
                     if (raw < approachFrac) {
-                        val t = easeOutCubic.getInterpolation((raw / approachFrac).coerceIn(0f, 1f))
+                        val u = (raw / approachFrac).coerceIn(0f, 1f)
+                        val t = easeOutCubic.getInterpolation(u)
                         pointerX = approachX + (x1 - approachX) * t
                         pointerY = approachY + (y1 - approachY) * t
-                        pointerAlpha = startAlpha + (1f - startAlpha) * t
-                        pointerScale = 1f - 0.14f * t
-                        pointerTiltDeg = 0f
+                        if (isFreshEntrance) {
+                            pointerAlpha = easeOutFast.getInterpolation(min(1f, u / 0.50f))
+                            pointerTiltDeg = -9f * (1f - t)
+                            pointerScale = if (u < 0.55f) {
+                                val p = easeOutCubic.getInterpolation(u / 0.55f)
+                                0.28f + (1.04f - 0.28f) * p
+                            } else {
+                                val p = easeInOutSmooth.getInterpolation((u - 0.55f) / 0.45f)
+                                1.04f + (0.86f - 1.04f) * p
+                            }
+                        } else {
+                            pointerAlpha = startAlpha + (1f - startAlpha) * t
+                            pointerScale = startScale + (0.86f - startScale) * t
+                            pointerTiltDeg = 0f
+                        }
                     } else {
                         val t = easeInOutSmooth.getInterpolation(
                             ((raw - approachFrac) / (1f - approachFrac)).coerceIn(0f, 1f)
@@ -497,21 +564,22 @@ object ControlPointerOverlay {
             squishAnim?.cancel()
             val startScale = if (pointerScale < 0.82f) pointerScale else 1f
             squishAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 190L
+                duration = 210L
+                interpolator = null
                 addUpdateListener { va ->
                     val t = va.animatedValue as Float
                     pointerScale = when {
                         t < 0.30f -> {
-                            val u = t / 0.30f
+                            val u = easeOutCubic.getInterpolation(t / 0.30f)
                             startScale + (0.84f - startScale) * u
                         }
                         t < 0.72f -> {
-                            val u = (t - 0.30f) / 0.42f
-                            0.84f + (1.05f - 0.84f) * u
+                            val u = easeInOutSmooth.getInterpolation((t - 0.30f) / 0.42f)
+                            0.84f + (1.06f - 0.84f) * u
                         }
                         else -> {
-                            val u = (t - 0.72f) / 0.28f
-                            1.05f + (1.00f - 1.05f) * u
+                            val u = easeOutBack.getInterpolation((t - 0.72f) / 0.28f)
+                            1.06f + (1.00f - 1.06f) * u
                         }
                     }
                     invalidate()
@@ -583,20 +651,41 @@ object ControlPointerOverlay {
 
         fun animateFadeOut(onDone: () -> Unit) {
             fadeAnim?.cancel()
+            moveAnim?.cancel()
+            moveAnim = null
+            squishAnim?.cancel()
+            squishAnim = null
             val startAlpha = pointerAlpha
             val startScale = pointerScale
+            val startY = pointerY
+            val startTilt = pointerTiltDeg
+            val startTrailAlpha = trailAlpha
+            var cancelled = false
             fadeAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 220L
-                interpolator = easeOutCubic
+                duration = 240L
+                interpolator = null
                 addUpdateListener { va ->
                     val t = va.animatedValue as Float
-                    pointerAlpha = startAlpha * (1f - t)
-                    pointerScale = startScale + (0.72f - startScale) * t
-                    trailAlpha *= (1f - t)
+                    if (t < 0.22f) {
+                        val u = easeOutCubic.getInterpolation(t / 0.22f)
+                        pointerScale = startScale * (1f + 0.06f * u)
+                    } else {
+                        val u = easeInSmooth.getInterpolation((t - 0.22f) / 0.78f)
+                        pointerScale = startScale * 1.06f * (1f - 0.74f * u)
+                        pointerAlpha = startAlpha * (1f - u)
+                        pointerY = startY + 8f * density * u
+                        pointerTiltDeg = startTilt + 8f * u
+                        trailAlpha = startTrailAlpha * (1f - u)
+                    }
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
+
                     override fun onAnimationEnd(animation: Animator) {
+                        if (cancelled) return
                         pointerAlpha = 0f
                         hasShown = false
                         trailPoints.clear()
@@ -610,6 +699,7 @@ object ControlPointerOverlay {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (suppressedForCapture.get()) return
             getLocationOnScreen(screenLoc)
             canvas.save()
             canvas.translate(-screenLoc[0].toFloat(), -screenLoc[1].toFloat())

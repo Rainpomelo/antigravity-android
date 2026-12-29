@@ -166,7 +166,7 @@ object BundledTools {
             "sn=\"\$(basename \"\$sd\")\"; R_SKILLS=\"\${R_SKILLS:+\$R_SKILLS, }\"'`'\"\$sn\"'`'; fi; done; fi; " +
             "printf '\\n%s\\n## Runtime Capability Manifest (Auto-Generated on Startup)\\n- **Active Session Privilege**: `ROOT (uid=0)` — full device & rootfs access.\\n- **Built-in Tools**: all `phone-ctl` commands (`--vd`, `--app`, `shortcut`, `sys` full hardware/settings/status/alarm/clipboard control, `tree`, `click`, `shot`, `type`, `key`, `batch`, `island`, `self`), MCP `phone_shot` (`appOnly` supported), `phone_tree`, `phone_act`, `phone_sys` (full direct control; `airplane on`/`wifi off`/`mobile_data off`/`lock` require user confirmation + `confirm=true`), `phone_island`, `app_self` (including `root_env`).\\n' '${CapabilityIsolator.MANIFEST_MARKER}' >> $rootAgentsDst; " +
             "if [ -n \"\$R_SKILLS\" ]; then printf -- '- **Root Skills Available**: %s.\\n' \"\$R_SKILLS\" >> $rootAgentsDst; fi; " +
-            "printf '\\n## Phone MCP Fast-Call Cheat Sheet (ServerName=\"phone\")\\n- **MANDATORY ROUTING (Supersedes older workflow notes above)**:\\n  - Multi-step GUI tasks (2+ actions: open app + search/sort/read/navigate/fill) -> **MUST call `phone_auto` in ONE call first** instead of looping `phone_act`/`phone_island`/`phone_shot`.\\n  - **No Main-Model Rework**: When `phone_auto` returns `STATUS: DONE` or `STATUS: NEED_CONFIRM`, trust its report and reply directly to the user — do **NOT** call follow-up `phone_tree`/`phone_shot`/`phone_act` unless `phone_auto` returned `PARTIAL`/`BLOCKED` or the user explicitly asked for visual details missing from its summary.\\n  - **Explicit Sticker/Safety Goal**: When the user asks for 表情包/贴纸/sticker/meme in comments/chat, tell `phone_auto` to open the custom/image sticker tab (`自定义表情`/`图片表情`) rather than classic yellow emojis, and stop at that panel before sending (`NEED_CONFIRM`).\\n  - Single-step controls -> `phone_sys` or 1 `phone_tree`/`phone_act` directly.\\n  - When calling `phone_act`, use `shortcut <name> <arg>` and `wait-idle` / `wait-text <q>`; **NEVER** hardcode `wait 2000`/`wait 2500`.\\n- Call `call_mcp_tool(ServerName=\"phone\", ToolName=..., Arguments=...)` directly — do **NOT** waste Turn 1 calling `read_file` on `mcp/phone/*.json`.\\n- `phone_auto` (**PREFERRED for multi-step UI tasks**): `{goal:string, max_steps?:1..12, mode?:\"auto\"|\"tree\"|\"vision\"}` — fast isolated low-effort executor with inline images (zero `media_0.jpg` double round-trip!).\\n- `phone_tree`: `{all?:bool}` (~37ms; includes `chk/radio/sw/et/tab`, `checked/sel/dis/foc`, `state=\"...\"`, `hint:...`).\\n- `phone_act`: `{steps:string[], return_mode?:\"tree\"|\"shot\"|\"none\", wait_ms?:int, maxW?:int, appOnly?:bool, fullScreen?:bool}` — steps: `click <id>`, `click-text <q>`, `click-text-exact <q>`, `wait-text <q> [ms]`, `wait-idle [ms]`, `tap <x> <y>`, `tap-norm <0..1000> <0..1000>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `scroll <up|down|left|right>`, `scroll-node <up|down> [id]`, `type <text>`, `key <back|home|enter|recents|del|wakeup>`, `open <app>`, `url <uri>`, `shortcut <name> [arg]` (`shortcut list`), `wait <ms>`.\\n- `phone_shot`: `{maxW?:int, appOnly?:bool, fullScreen?:bool}` — JPEG only when `phone_tree` lacks needed visuals.\\n- `phone_sys`: `{action, value?, sub?, stream?, percent?, auto?, confirm?, hour?, minute?, seconds?, label?, title?, start_ms?, duration_min?, text?, page?}`.\\n- `phone_island`: `{status, detail, progress?:int}`.\\n- `app_self`: `{action, sub?, key?, value?, id?, title?, pinned?, cats?, confirm?, dry_run?, sort?, limit?, tab?, tail?, msg?}`.\\n%s\\n' '<!-- agy-capability-manifest-end -->' >> $rootAgentsDst; fi"
+            "printf '\\n## Phone MCP Fast-Call Cheat Sheet (ServerName=\"phone\")\\n- **MANDATORY ROUTING (Supersedes older workflow notes above)**:\\n  - Multi-step GUI tasks (2+ actions: open app + search/sort/read/navigate/fill) -> **MUST call `phone_auto` in ONE call first** instead of looping `phone_act`/`phone_island`/`phone_shot`.\\n  - **No Main-Model Rework**: When `phone_auto` returns `STATUS: DONE` or `STATUS: NEED_CONFIRM`, trust its report and reply directly to the user — do **NOT** call follow-up `phone_tree`/`phone_shot`/`phone_act` unless `phone_auto` returned `PARTIAL`/`BLOCKED` or the user explicitly asked for visual details missing from its summary.\\n  - **Background Virtual Display**: When the user asks to run in background / quietly / without disturbing the main screen, pass `background:true` to `phone_auto` (muted by default; auto-closes and restores sound on `DONE`, kept alive on `NEED_CONFIRM` for `phone_vd(action=\"to_front\")`).\\n  - **Explicit Sticker/Safety Goal**: When the user asks for 表情包/贴纸/sticker/meme in comments/chat, tell `phone_auto` to open the custom/image sticker tab (`自定义表情`/`图片表情`) rather than classic yellow emojis, and stop at that panel before sending (`NEED_CONFIRM`).\\n  - Single-step controls -> `phone_sys` or 1 `phone_tree`/`phone_act` directly.\\n  - When calling `phone_act`, use `shortcut <name> <arg>` and `wait-idle` / `wait-text <q>`; **NEVER** hardcode `wait 2000`/`wait 2500`.\\n- Call `call_mcp_tool(ServerName=\"phone\", ToolName=..., Arguments=...)` directly — do **NOT** waste Turn 1 calling `read_file` on `mcp/phone/*.json`.\\n- `phone_auto` (**PREFERRED for multi-step UI tasks**): `{goal:string, max_steps?:1..12, mode?:\"auto\"|\"tree\"|\"vision\", background?:bool, mute?:bool, keep_vd_on_done?:bool}` — fast isolated low-effort executor with inline images (zero `media_0.jpg` double round-trip!).\\n- `phone_tree`: `{all?:bool, background?:bool}` (~37ms; includes `chk/radio/sw/et/tab`, `checked/sel/dis/foc`, `state=\"...\"`, `hint:...`).\\n- `phone_act`: `{steps:string[], return_mode?:\"tree\"|\"shot\"|\"none\", wait_ms?:int, maxW?:int, appOnly?:bool, fullScreen?:bool, background?:bool, mute?:bool}` — steps: `click <id>`, `click-text <q>`, `click-text-exact <q>`, `wait-text <q> [ms]`, `wait-idle [ms]`, `tap <x> <y>`, `tap-norm <0..1000> <0..1000>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `scroll <up|down|left|right>`, `scroll-node <up|down> [id]`, `type <text>`, `key <back|home|enter|recents|del|wakeup>`, `open <app>`, `url <uri>`, `shortcut <name> [arg]` (`shortcut list`), `wait <ms>`.\\n- `phone_shot`: `{maxW?:int, appOnly?:bool, fullScreen?:bool, background?:bool}` — JPEG only when `phone_tree` lacks needed visuals.\\n- `phone_vd`: `{action:\"status\"|\"start\"|\"stop\"|\"to_front\", mute?:bool, stop_after?:bool}` — control background virtual display & audio handover.\\n- `phone_sys`: `{action, value?, sub?, stream?, percent?, auto?, confirm?, hour?, minute?, seconds?, label?, title?, start_ms?, duration_min?, text?, page?}`.\\n- `phone_island`: `{status, detail, progress?:int}`.\\n- `app_self`: `{action, sub?, key?, value?, id?, title?, pinned?, cats?, confirm?, dry_run?, sort?, limit?, tab?, tail?, msg?}`.\\n%s\\n' '<!-- agy-capability-manifest-end -->' >> $rootAgentsDst; fi"
         return "if [ \"\$(cat $stampFile 2>/dev/null)\" != $stampEsc ] || [ ! -x $phoneCtlDst ] || [ ! -x $xdgDst ]; then $linkSnippets; if [ -f $phoneCtlSrc ]; then cp -f $phoneCtlSrc $phoneCtlDst && chmod 755 $phoneCtlDst; fi; if [ -f $xdgSrc ]; then cp -f $xdgSrc $xdgDst && chmod 755 $xdgDst; fi; $selfDocSnippet; printf '%s' $stampEsc > $stampFile; fi; $rootManifestSnippet"
     }
 
@@ -318,7 +318,7 @@ ensure_vd() {
     return 0
   fi
   local resp
-  resp=${'$'}(api_post "/vd/start" "") || die "Failed to start virtual display"
+  resp=${'$'}(api_post "/vd/start?mute=${'$'}VD_MUTE" "") || die "Failed to start virtual display"
   split_resp "${'$'}resp"
   [ "${'$'}RESP_CODE" = "200" ] || die "VD start failed (${'$'}RESP_CODE): ${'$'}RESP_BODY"
   printf '%s' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.displayId'
@@ -402,6 +402,8 @@ overlay_root_finish() {
 }
 
 USE_VD=0
+VD_MUTE=1
+VD_STOP=0
 USE_APP=0
 USE_FULL=0
 USE_ALL=0
@@ -417,6 +419,8 @@ while [ "${'$'}idx" -lt "${'$'}{#raw_args[@]}" ]; do
   a="${'$'}{raw_args[${'$'}idx]}"
   case "${'$'}a" in
     --vd)        USE_VD=1 ;;
+    --audio)     VD_MUTE=0 ;;
+    --stop)      VD_STOP=1 ;;
     --app)       USE_APP=1 ;;
     --full)      USE_FULL=1 ;;
     --all)       USE_ALL=1 ;;
@@ -587,12 +591,20 @@ case "${'$'}CMD" in
       echo "OPENED target=${'$'}{opened:-${'$'}{comp:-${'$'}target}} display=0"
     elif [ "${'$'}USE_VD" -eq 1 ]; then
       DID=${'$'}(ensure_vd) || exit 1
+      if [ "${'$'}VD_MUTE" -eq 1 ]; then
+        vd_pkg="${'$'}{comp%%/*}"
+        [ -z "${'$'}vd_pkg" ] && [[ "${'$'}target" == *.* ]] && vd_pkg="${'$'}target"
+        if [ -n "${'$'}vd_pkg" ]; then
+          e_pkg=${'$'}(url_enc "${'$'}vd_pkg")
+          api_post "/vd/mute?pkg=${'$'}e_pkg&mute=1" "" >/dev/null 2>&1 || true
+        fi
+      fi
       if [ -n "${'$'}comp" ]; then
         /system/bin/am start --display "${'$'}DID" -n "${'$'}comp" >/dev/null
       else
         /system/bin/am start --display "${'$'}DID" "${'$'}target" >/dev/null
       fi
-      echo "OPENED target=${'$'}{comp:-${'$'}target} display=${'$'}DID (vd)"
+      echo "OPENED target=${'$'}{comp:-${'$'}target} display=${'$'}DID (vd, muted=${'$'}VD_MUTE)"
     else
       /system/bin/input keyevent 224 2>/dev/null || true
       if [ -n "${'$'}comp" ]; then
@@ -629,8 +641,15 @@ case "${'$'}CMD" in
       echo "OPENED url=${'$'}uri display=0"
     elif [ "${'$'}USE_VD" -eq 1 ]; then
       DID=${'$'}(ensure_vd) || exit 1
+      if [ "${'$'}VD_MUTE" -eq 1 ]; then
+        resolved_pkg=${'$'}(/system/bin/cmd package resolve-activity --brief -a android.intent.action.VIEW -d "${'$'}uri" 2>/dev/null | tail -n 1 | cut -d/ -f1 | tr -d '\r')
+        if [ -n "${'$'}resolved_pkg" ] && [[ "${'$'}resolved_pkg" == *.* ]]; then
+          e_pkg=${'$'}(url_enc "${'$'}resolved_pkg")
+          api_post "/vd/mute?pkg=${'$'}e_pkg&mute=1" "" >/dev/null 2>&1 || true
+        fi
+      fi
       /system/bin/am start --display "${'$'}DID" -a android.intent.action.VIEW -d "${'$'}uri" >/dev/null
-      echo "OPENED url=${'$'}uri display=${'$'}DID (vd)"
+      echo "OPENED url=${'$'}uri display=${'$'}DID (vd, muted=${'$'}VD_MUTE)"
     else
       /system/bin/input keyevent 224 2>/dev/null || true
       /system/bin/am start --display 0 -a android.intent.action.VIEW -d "${'$'}uri" >/dev/null
@@ -702,8 +721,13 @@ case "${'$'}CMD" in
     ;;
   click)
     nid="${'$'}{ARGS[1]:-}"
-    [ -n "${'$'}nid" ] || die "Usage: phone-ctl click <node_id>"
-    resp=${'$'}(api_post "/click?id=${'$'}nid" "") || die "click request failed"
+    [ -n "${'$'}nid" ] || die "Usage: phone-ctl click <node_id> [--vd]"
+    DID=0
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay is not started"
+    fi
+    resp=${'$'}(api_post "/click?id=${'$'}nid&display=${'$'}DID" "") || die "click request failed"
     split_resp "${'$'}resp"
     [ "${'$'}RESP_CODE" = "200" ] || die_resp "click failed"
     echo "CLICK [${'$'}nid]"
@@ -711,7 +735,12 @@ case "${'$'}CMD" in
   scroll-node)
     sdir="${'$'}{ARGS[1]:-down}"
     nid="${'$'}{ARGS[2]:--1}"
-    resp=${'$'}(api_post "/scroll-node?dir=${'$'}sdir&id=${'$'}nid" "") || die "scroll-node request failed"
+    DID=0
+    if [ "${'$'}USE_VD" -eq 1 ]; then
+      DID=${'$'}(get_vd_id)
+      [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay is not started"
+    fi
+    resp=${'$'}(api_post "/scroll-node?dir=${'$'}sdir&id=${'$'}nid&display=${'$'}DID" "") || die "scroll-node request failed"
     split_resp "${'$'}resp"
     [ "${'$'}RESP_CODE" = "200" ] || die_resp "scroll-node failed"
     echo "SCROLL_NODE ${'$'}sdir"
@@ -903,16 +932,10 @@ case "${'$'}CMD" in
         echo "${'$'}RESP_BODY"
         ;;
       to-front)
-        DID=${'$'}(get_vd_id)
-        [ "${'$'}DID" -ge 1 ] 2>/dev/null || die "VirtualDisplay not started"
-        comp=${'$'}(/system/bin/dumpsys activity containers 2>/dev/null | awk -v d="#${'$'}DID " 'index(${'$'}0,d)>0{f=1;next} f&&/#[0-9]+ /{f=0} f&&/ActivityRecord/{print}' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1)
-        if [ -z "${'$'}comp" ]; then
-          comp=${'$'}(/system/bin/dumpsys activity activities 2>/dev/null | awk -v d="displayId=${'$'}DID" 'index(${'$'}0,d)>0{f=1} f&&/topResumedActivity=|mResumedActivity:/{print;exit}' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1)
-        fi
-        [ -n "${'$'}comp" ] || die "No active activity found on display ${'$'}DID"
-        /system/bin/input keyevent 224 2>/dev/null || true
-        /system/bin/am start --display 0 -n "${'$'}comp" >/dev/null
-        echo "MOVED_TO_FRONT component=${'$'}comp"
+        resp=${'$'}(api_post "/vd/to-front?stop=${'$'}VD_STOP" "") || die "vd to-front failed"
+        split_resp "${'$'}resp"
+        [ "${'$'}RESP_CODE" = "200" ] || die_resp "vd to-front failed"
+        printf '%s\n' "${'$'}RESP_BODY" | "${'$'}JQ" -r '.result // "OK"'
         ;;
       status)
         DID=${'$'}(get_vd_id 2>/dev/null || echo "-1")

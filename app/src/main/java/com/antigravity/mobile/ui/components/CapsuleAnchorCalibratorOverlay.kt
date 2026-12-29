@@ -72,8 +72,8 @@ import kotlin.math.roundToInt
 
 /**
  * Full-screen edge-to-edge calibrator for the floating overlay collapsed capsule start position.
- * Mirrors the exact visual dimensions (132.dp × 36.dp) and orientation-aware coordinate math
- * used by FloatingOverlayManager so saved coordinates match pixel-for-pixel.
+ * Mirrors the exact visual dimensions (108.dp × 34.dp, matching HyperOS Super Island) and
+ * orientation-aware coordinate math used by FloatingOverlayManager so saved coordinates match pixel-for-pixel.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -89,7 +89,7 @@ fun CapsuleAnchorCalibratorOverlay(
 
     BackHandler { onDismiss() }
 
-    val pillWidthDp = 124.dp
+    val pillWidthDp = 108.dp
     val pillHeightDp = 34.dp
     val pillWidthPx = with(density) { pillWidthDp.toPx() }
     val pillHeightPx = with(density) { pillHeightDp.toPx() }
@@ -237,16 +237,15 @@ fun CapsuleAnchorCalibratorOverlay(
             }
         }
 
-        // Real-size draggable preview capsule (132.dp × 36.dp)
+        // Real-size draggable preview capsule (108.dp × 34.dp, zero shadow)
         if (containerW > 0 && containerH > 0) {
             Box(
                 modifier = Modifier
                     .offset { IntOffset(dragX.roundToInt(), dragY.roundToInt()) }
                     .size(width = pillWidthDp, height = pillHeightDp)
-                    .shadow(8.dp, RoundedCornerShape(20.dp))
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(17.dp))
                     .background(Color(0xFF1A1B1E).copy(alpha = 0.96f))
-                    .border(1.dp, capsuleBorderColor, RoundedCornerShape(20.dp))
+                    .border(1.dp, capsuleBorderColor, RoundedCornerShape(17.dp))
                     .pointerInput(Unit) {
                         var rawAccumX = 0f
                         detectDragGestures(
@@ -272,7 +271,7 @@ fun CapsuleAnchorCalibratorOverlay(
                             }
                         )
                     }
-                    .padding(horizontal = 11.dp),
+                    .padding(horizontal = 13.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -280,19 +279,21 @@ fun CapsuleAnchorCalibratorOverlay(
                         modifier = Modifier.align(Alignment.CenterStart),
                         contentAlignment = Alignment.Center
                     ) {
-                        GeminiSparkleIcon(size = 14.5.dp)
+                        GeminiSparkleIcon(size = 17.5.dp)
                     }
-                    Text(
-                        text = trUi("就绪", "Ready"),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .padding(start = 22.dp)
-                    )
+                            .width(18.dp)
+                            .height(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val dotColor = Color.White.copy(alpha = 0.56f)
+                        Box(modifier = Modifier.width(2.8.dp).height(3.0.dp).clip(CircleShape).background(dotColor))
+                        Box(modifier = Modifier.width(2.8.dp).height(4.0.dp).clip(CircleShape).background(dotColor))
+                        Box(modifier = Modifier.width(2.8.dp).height(3.0.dp).clip(CircleShape).background(dotColor))
+                    }
                 }
             }
         }

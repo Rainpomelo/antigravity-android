@@ -257,7 +257,8 @@ internal fun buildElicitationToolCallBlock(
 data class AttachedImage(
     val base64: String,
     val mimeType: String,
-    val previewBytes: ByteArray
+    val previewBytes: ByteArray,
+    val fromGallery: Boolean = false
 )
 
 data class AttachedFile(
@@ -269,7 +270,8 @@ data class AttachedFile(
     val sizeBytes: Long = 0L,
     val isVideo: Boolean = false,
     val thumbnailBytes: ByteArray? = null,
-    val inlineBlob: Boolean = false
+    val inlineBlob: Boolean = false,
+    val fromGallery: Boolean = false
 )
 
 data class AttachedAudio(
@@ -290,7 +292,8 @@ data class VideoAttachmentPreview(
     val mimeType: String = "video/mp4",
     val displayName: String = "",
     val requiresRootCopy: Boolean = false,
-    val thumbnailBytes: ByteArray? = null
+    val thumbnailBytes: ByteArray? = null,
+    val fromGallery: Boolean = false
 )
 
 sealed class ChatMessage {
@@ -301,6 +304,7 @@ sealed class ChatMessage {
         override val id: String,
         val text: String,
         val imagePreviews: List<ByteArray> = emptyList(),
+        val imageFromGallery: List<Boolean> = emptyList(),
         val videoPreviews: List<VideoAttachmentPreview> = emptyList(),
         val audioPreviews: List<AudioAttachmentPreview> = emptyList(),
         val attachedFileNames: List<String> = emptyList(),

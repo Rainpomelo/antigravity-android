@@ -7,6 +7,10 @@
     public static void main(java.lang.String[]);
     *;
 }
+-keep class com.antigravity.mobile.core.RootVirtualDisplayDaemon {
+    public static void main(java.lang.String[]);
+    *;
+}
 
 # Android components referenced from Manifest / XML
 -keep class com.antigravity.mobile.MainActivity { *; }

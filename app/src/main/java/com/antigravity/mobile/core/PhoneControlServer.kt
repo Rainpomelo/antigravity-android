@@ -61,9 +61,38 @@ class PhoneControlServer(
     private var imageReader: ImageReader? = null
     private var vdHandlerThread: HandlerThread? = null
     private var latestVdBitmap: Bitmap? = null
+    private var vdDaemonProc: Process? = null
+    private var vdDaemonWriter: java.io.BufferedWriter? = null
+    private var vdDaemonReader: java.io.BufferedReader? = null
+    @Volatile
+    private var vdDisplayId: Int = -1
+    @Volatile
+    private var vdTrusted: Boolean = false
+    @Volatile
+    private var vdMuteAudioEnabled: Boolean = true
+
+    private val vdMuteLock = Any()
+    private val vdMutedPackages = linkedSetOf<String>()
 
     fun hasActiveVirtualDisplay(): Boolean = synchronized(vdLock) {
-        virtualDisplay != null
+        vdDisplayId > 0 && (isVdDaemonAliveLocked() || virtualDisplay != null)
+    }
+
+    internal fun activeVirtualDisplayId(): Int = synchronized(vdLock) {
+        if (vdDisplayId > 0 && (isVdDaemonAliveLocked() || virtualDisplay != null)) vdDisplayId else -1
+    }
+
+    internal fun isVirtualDisplayTrusted(): Boolean = vdTrusted
+
+    internal fun isVdMuteEnabled(): Boolean = vdMuteAudioEnabled
+
+    internal fun mutedPackageCount(): Int = synchronized(vdMuteLock) {
+        vdMutedPackages.size
+    }
+
+    private fun isVdDaemonAliveLocked(): Boolean {
+        val p = vdDaemonProc ?: return false
+        return p.isAlive && vdDaemonWriter != null && vdDaemonReader != null
     }
 
     fun start() {
@@ -92,6 +121,20 @@ class PhoneControlServer(
                 isDaemon = true
                 start()
             }
+            AgyAccessibilityService.onMainDisplayPackageChanged = { pkg ->
+                if (isPackageMutedForVd(pkg)) {
+                    workerPool?.execute {
+                        unmutePackageFromVd(pkg)
+                    }
+                }
+            }
+            val staleMuted = AppPrefs(context).vdMutedPackages
+            if (staleMuted.isNotEmpty() && !hasActiveVirtualDisplay()) {
+                synchronized(vdMuteLock) {
+                    vdMutedPackages.addAll(staleMuted)
+                }
+                workerPool?.execute { unmuteAllVdPackages() }
+            }
             Log.i(TAG, "PhoneControlServer started on 127.0.0.1:${ss.localPort}")
         }.onFailure { e ->
             Log.e(TAG, "Failed to start PhoneControlServer: ${e.message}")
@@ -101,6 +144,7 @@ class PhoneControlServer(
 
     fun stop() {
         running = false
+        AgyAccessibilityService.onMainDisplayPackageChanged = null
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptThread?.interrupt()
@@ -226,16 +270,20 @@ class PhoneControlServer(
                 writeResponse(out, code, "application/json; charset=utf-8", json.toString())
             }
             method == "GET" && path == "/health" -> {
-                val vdId = synchronized(vdLock) { virtualDisplay?.display?.displayId ?: -1 }
+                val vdId = activeVirtualDisplayId()
                 val acc = AgyAccessibilityService.instance
                 val (sw, sh) = getMainDisplaySize()
+                val prefs = AppPrefs(context)
                 val json = JSONObject().apply {
                     put("ok", true)
                     put("accessibility", acc != null)
                     put("vdDisplayId", vdId)
+                    put("vdTrusted", vdId > 0 && vdTrusted)
+                    put("vdMutedCount", mutedPackageCount())
+                    put("preferBackgroundVd", prefs.preferBackgroundVd)
                     put("screenWidth", sw)
                     put("screenHeight", sh)
-                    put("focusPackage", acc?.currentFocusPackage().orEmpty())
+                    put("focusPackage", acc?.currentFocusPackage(0).orEmpty())
                 }.toString()
                 writeResponse(out, 200, "application/json", json)
             }
@@ -294,31 +342,37 @@ class PhoneControlServer(
             }
             method == "POST" && path == "/click" -> {
                 val id = query["id"]?.toIntOrNull()
+                val displayId = query["display"]?.toIntOrNull() ?: 0
                 if (id == null || id < 0) {
                     writeResponse(out, 400, "application/json", """{"ok":false,"error":"Usage: phone-ctl click <node_id>"}""")
                     return
                 }
                 val acc = requireAccessibility(out) ?: return
-                val preCenter = acc.getNodeCenter(id)
-                if (preCenter != null) {
-                    ControlPointerOverlay.showTap(context, preCenter.first.toFloat(), preCenter.second.toFloat())
+                if (displayId == 0) {
+                    val preCenter = acc.getNodeCenter(id, displayId)
+                    if (preCenter != null) {
+                        ControlPointerOverlay.showTap(context, preCenter.first.toFloat(), preCenter.second.toFloat())
+                    }
                 }
-                val (ok, detail) = acc.clickNode(id)
+                val (ok, detail) = acc.clickNode(id, displayId)
                 val json = JSONObject().apply {
                     put("ok", ok)
                     put("id", id)
+                    put("displayId", displayId)
                     if (ok) put("detail", detail) else put("error", detail)
                 }.toString()
                 writeResponse(out, if (ok) 200 else 400, "application/json", json)
             }
             method == "POST" && path == "/scroll-node" -> {
                 val id = query["id"]?.toIntOrNull() ?: -1
+                val displayId = query["display"]?.toIntOrNull() ?: 0
                 val dir = query["dir"]?.trim()?.lowercase().orEmpty()
                 val forward = dir != "up"
                 val acc = requireAccessibility(out) ?: return
-                val (ok, detail) = acc.scrollNode(id, forward)
+                val (ok, detail) = acc.scrollNode(id, forward, displayId)
                 val json = JSONObject().apply {
                     put("ok", ok)
+                    put("displayId", displayId)
                     if (ok) put("detail", detail) else put("error", detail)
                 }.toString()
                 writeResponse(out, if (ok) 200 else 400, "application/json", json)
@@ -553,13 +607,17 @@ class PhoneControlServer(
                 }
             }
             method == "POST" && path == "/vd/start" -> {
-                val (ok, displayId, errMsg) = startOrReuseVirtualDisplay()
+                val muteParam = query["mute"]?.trim()?.lowercase()
+                val muteAudio = muteParam != "0" && muteParam != "false"
+                val (ok, displayId, errMsg) = startOrReuseVirtualDisplay(muteAudio = muteAudio)
                 if (ok) {
                     val json = JSONObject().apply {
                         put("ok", true)
                         put("displayId", displayId)
                         put("width", VD_WIDTH)
                         put("height", VD_HEIGHT)
+                        put("trusted", vdTrusted)
+                        put("muted", vdMuteAudioEnabled)
                     }.toString()
                     writeResponse(out, 200, "application/json", json)
                 } else {
@@ -571,7 +629,9 @@ class PhoneControlServer(
                 }
             }
             method == "POST" && path == "/vd/shot" -> {
-                val res = captureVirtualDisplayJpeg()
+                val maxW = (query["maxW"]?.toIntOrNull() ?: VD_WIDTH).coerceIn(240, 1200)
+                val quality = (query["q"]?.toIntOrNull() ?: 80).coerceIn(45, 95)
+                val res = captureVirtualDisplayJpeg(maxW = maxW, quality = quality)
                 res.onSuccess { (shotFile, displayId) ->
                     val json = JSONObject().apply {
                         put("ok", true)
@@ -591,7 +651,37 @@ class PhoneControlServer(
             }
             method == "POST" && path == "/vd/stop" -> {
                 stopVirtualDisplay()
-                writeResponse(out, 200, "application/json", """{"ok":true}""")
+                writeResponse(out, 200, "application/json", """{"ok":true,"unmuted":true}""")
+            }
+            method == "POST" && path == "/vd/to-front" -> {
+                val stopParam = query["stop"]?.trim()?.lowercase()
+                val stopVd = stopParam != "0" && stopParam != "false"
+                val (ok, detail) = moveVdToFront(stopVd = stopVd)
+                val json = JSONObject().apply {
+                    put("ok", ok)
+                    if (ok) put("result", detail) else put("error", detail)
+                }.toString()
+                writeResponse(out, if (ok) 200 else 400, "application/json", json)
+            }
+            method == "POST" && path == "/vd/mute" -> {
+                val pkg = query["pkg"]?.trim().orEmpty()
+                val muteParam = query["mute"]?.trim()?.lowercase()
+                val mute = muteParam != "0" && muteParam != "false"
+                if (pkg.isEmpty()) {
+                    writeResponse(out, 400, "application/json", """{"ok":false,"error":"missing pkg"}""")
+                } else {
+                    if (mute) {
+                        mutePackageForVdIfEnabled(pkg, force = true)
+                    } else {
+                        unmutePackageFromVd(pkg)
+                    }
+                    val json = JSONObject().apply {
+                        put("ok", true)
+                        put("pkg", pkg)
+                        put("muted", mute)
+                    }.toString()
+                    writeResponse(out, 200, "application/json", json)
+                }
             }
             method == "POST" && path == "/compress" -> {
                 val src = query["src"]?.trim().orEmpty()
@@ -727,11 +817,11 @@ class PhoneControlServer(
     private fun shellQuote(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
 
     /**
-     * Launch an Intent as root (`uid=0`) via `/system/bin/am start --display 0`.
+     * Launch an Intent as root (`uid=0`) via `/system/bin/am start --display <displayId>`.
      * Completely bypasses HyperOS per-app chain-start authorization prompts (`MIUIOP(10033)`).
      */
-    private fun startActivityAsRoot(intent: Intent): Pair<Boolean, String?> {
-        val sb = StringBuilder("/system/bin/am start --display 0 -f 0x10000000")
+    private fun startActivityAsRoot(intent: Intent, displayId: Int = 0): Pair<Boolean, String?> {
+        val sb = StringBuilder("/system/bin/am start --display $displayId -f 0x10000000")
         intent.action?.takeIf { it.isNotBlank() }?.let {
             sb.append(" -a ").append(shellQuote(it))
         }
@@ -774,10 +864,29 @@ class PhoneControlServer(
         }
     }
 
-    private fun launchIntentSmart(intent: Intent): Pair<Boolean, String?> {
+    private fun resolveIntentPackage(intent: Intent): String? {
+        intent.component?.packageName?.takeIf { it.isNotBlank() }?.let { return it }
+        intent.`package`?.takeIf { it.isNotBlank() }?.let { return it }
+        return runCatching {
+            val pm = context.packageManager
+            val ri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveActivity(intent, 0)
+            }
+            ri?.activityInfo?.packageName
+        }.getOrNull()
+    }
+
+    private fun launchIntentSmart(intent: Intent, displayId: Int = 0, muteVd: Boolean = true): Pair<Boolean, String?> {
+        if (displayId > 0 && muteVd) {
+            mutePackageForVdIfEnabled(resolveIntentPackage(intent))
+        }
         if (AppPrefs(context).executionMode == ExecutionMode.ROOT) {
-            val (ok, err) = startActivityAsRoot(intent)
+            val (ok, err) = startActivityAsRoot(intent, displayId = displayId)
             if (ok) return true to null
+            if (displayId > 0) return false to (err ?: "am start --display $displayId failed")
             Log.w(TAG, "Root am start failed ($err); falling back to startActivityOnMain")
         }
         return startActivityOnMain(intent)
@@ -803,7 +912,12 @@ class PhoneControlServer(
         return ok to errMsg
     }
 
-    private fun launchTargetApp(target: String, explicitComp: String): Triple<Boolean, String, Int> {
+    private fun launchTargetApp(
+        target: String,
+        explicitComp: String,
+        displayId: Int = 0,
+        muteVd: Boolean = true
+    ): Triple<Boolean, String, Int> {
         val pm = context.packageManager
         val compCandidate = when {
             explicitComp.contains('/') -> explicitComp
@@ -845,7 +959,7 @@ class PhoneControlServer(
             return Triple(false, "App not found: ${target.ifEmpty { explicitComp }}", 404)
         }
         resolvedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        val (ok, err) = launchIntentSmart(resolvedIntent)
+        val (ok, err) = launchIntentSmart(resolvedIntent, displayId = displayId, muteVd = muteVd)
         return if (ok) {
             Triple(true, displayTarget, 200)
         } else {
@@ -868,12 +982,216 @@ class PhoneControlServer(
         return ok
     }
 
-    private fun startOrReuseVirtualDisplay(): Triple<Boolean, Int, String?> {
-        synchronized(vdLock) {
-            virtualDisplay?.let { existing ->
-                return Triple(true, existing.display.displayId, null)
+    private fun isMuteablePackage(pkg: String?): Boolean {
+        val clean = pkg?.trim().orEmpty()
+        if (clean.isEmpty() || !PKG_NAME_REGEX.matches(clean)) return false
+        return clean !in PROTECTED_AUDIO_PACKAGES
+    }
+
+    private fun isPackageMutedForVd(pkg: String): Boolean = synchronized(vdMuteLock) {
+        pkg in vdMutedPackages
+    }
+
+    internal fun mutePackageForVdIfEnabled(pkg: String?, force: Boolean = false) {
+        if ((!force && !vdMuteAudioEnabled) || AppPrefs(context).executionMode != ExecutionMode.ROOT) return
+        val clean = pkg?.trim().orEmpty()
+        if (!isMuteablePackage(clean)) return
+        val newlyAdded = synchronized(vdMuteLock) {
+            val added = vdMutedPackages.add(clean)
+            if (added) {
+                AppPrefs(context).vdMutedPackages = vdMutedPackages
             }
-            return runCatching {
+            added
+        }
+        val qPkg = shellQuote(clean)
+        val (rc, out) = runSuCmd(
+            "/system/bin/cmd appops set $qPkg PLAY_AUDIO ignore; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS ignore"
+        )
+        if (rc == 0) {
+            if (newlyAdded) Log.i(TAG, "Muted VD package audio & focus: $clean")
+        } else {
+            Log.w(TAG, "Failed to mute VD package $clean (rc=$rc): $out")
+        }
+    }
+
+    internal fun unmutePackageFromVd(pkg: String) {
+        val clean = pkg.trim()
+        if (!isMuteablePackage(clean)) return
+        val shouldRestore = synchronized(vdMuteLock) {
+            val inMem = vdMutedPackages.remove(clean)
+            val persisted = AppPrefs(context).vdMutedPackages
+            val inDisk = clean in persisted
+            if (inMem || inDisk) {
+                AppPrefs(context).vdMutedPackages = (persisted - clean) + vdMutedPackages
+                true
+            } else false
+        }
+        if (!shouldRestore) return
+        val qPkg = shellQuote(clean)
+        val (rc, out) = runSuCmd(
+            "/system/bin/cmd appops set $qPkg PLAY_AUDIO default; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS default"
+        )
+        Log.i(TAG, "Unmuted VD package $clean (rc=$rc)${if (out.isNotBlank()) " out=$out" else ""}")
+    }
+
+    internal fun unmuteAllVdPackages() {
+        val toRestore = synchronized(vdMuteLock) {
+            val union = LinkedHashSet<String>()
+            union.addAll(vdMutedPackages)
+            union.addAll(AppPrefs(context).vdMutedPackages)
+            vdMutedPackages.clear()
+            AppPrefs(context).vdMutedPackages = emptySet()
+            union.filter { isMuteablePackage(it) }
+        }
+        if (toRestore.isEmpty()) return
+        val cmd = toRestore.joinToString("; ") { pkg ->
+            val qPkg = shellQuote(pkg)
+            "/system/bin/cmd appops set $qPkg PLAY_AUDIO default; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS default"
+        }
+        val (rc, out) = runSuCmd(cmd)
+        Log.i(TAG, "Unmuted all VD packages (${toRestore.size}, rc=$rc)${if (out.isNotBlank()) " out=$out" else ""}")
+    }
+
+    internal fun syncActiveVdPackageMute() {
+        if (!vdMuteAudioEnabled || AppPrefs(context).executionMode != ExecutionMode.ROOT) return
+        val did = activeVirtualDisplayId()
+        if (did <= 0) return
+        val pkg = AgyAccessibilityService.instance?.currentFocusPackage(did)?.takeIf { it.isNotBlank() }
+            ?: resolveTopComponentOnVd(did)?.substringBefore('/')
+        if (!pkg.isNullOrBlank()) {
+            mutePackageForVdIfEnabled(pkg)
+        }
+    }
+
+    private fun resolveTopComponentOnVd(displayId: Int): String? {
+        if (displayId <= 0) return null
+        val script =
+            "comp=$(/system/bin/dumpsys activity containers 2>/dev/null | awk -v d=\"#$displayId \" 'index($0,d)>0{f=1;next} f&&/#[0-9]+ /{f=0} f&&/ActivityRecord/{print}' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1); " +
+            "if [ -z \"\$comp\" ]; then " +
+            "comp=$(/system/bin/dumpsys activity activities 2>/dev/null | awk -v d=\"displayId=$displayId\" 'index($0,d)>0{f=1} f&&/topResumedActivity=|mResumedActivity:/{print;exit}' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1); " +
+            "fi; " +
+            "printf '%s' \"\$comp\""
+        val (rc, out) = runSuCmd(script)
+        if (rc == 0 && out.isNotBlank()) {
+            return out.trim().takeIf { it.contains('/') }
+        }
+        return null
+    }
+
+    internal fun moveVdToFront(stopVd: Boolean = true): Pair<Boolean, String> {
+        val did = activeVirtualDisplayId()
+        if (did <= 0) {
+            if (stopVd) unmuteAllVdPackages()
+            return false to "VirtualDisplay is not active"
+        }
+        val comp = resolveTopComponentOnVd(did)
+        val pkg = comp?.substringBefore('/')
+            ?: AgyAccessibilityService.instance?.currentFocusPackage(did)?.takeIf { it.isNotBlank() }
+        if (!pkg.isNullOrBlank()) {
+            unmutePackageFromVd(pkg)
+        }
+        val launchResult = when {
+            !comp.isNullOrBlank() -> {
+                runSuCmd("/system/bin/input keyevent 224 2>/dev/null || true; /system/bin/am start --display 0 -f 0x10000000 -n ${shellQuote(comp)}")
+                true to "MOVED_TO_FRONT component=$comp"
+            }
+            !pkg.isNullOrBlank() -> {
+                val (ok, info, _) = launchTargetApp(pkg, "", displayId = 0, muteVd = false)
+                ok to if (ok) "MOVED_TO_FRONT package=$info" else info
+            }
+            else -> false to "No active activity found on display $did"
+        }
+        if (stopVd) {
+            stopVirtualDisplay()
+        }
+        return launchResult
+    }
+
+    private fun tryStartVdDaemonLocked(): Triple<Boolean, Int, String?> {
+        if (AppPrefs(context).executionMode != ExecutionMode.ROOT) {
+            return Triple(false, -1, "ROOT mode required")
+        }
+        val apkPath = context.applicationInfo.sourceDir
+        val cmd = "CLASSPATH=${shellQuote(apkPath)} /system/bin/app_process /system/bin com.antigravity.mobile.core.RootVirtualDisplayDaemon $VD_WIDTH $VD_HEIGHT $VD_DPI"
+        return runCatching {
+            val p = ProcessBuilder("/system/bin/su", "-c", cmd).redirectErrorStream(true).start()
+            val w = java.io.BufferedWriter(java.io.OutputStreamWriter(p.outputStream, StandardCharsets.UTF_8))
+            val r = java.io.BufferedReader(java.io.InputStreamReader(p.inputStream, StandardCharsets.UTF_8))
+            // Read READY line with timeout via a helper thread so a hung daemon never blocks forever
+            var lineResult: String? = null
+            val latch = CountDownLatch(1)
+            Thread({
+                lineResult = runCatching { r.readLine() }.getOrNull()
+                latch.countDown()
+            }, "AgyVdReadyWait").apply { isDaemon = true; start() }
+            if (!latch.await(3500L, TimeUnit.MILLISECONDS)) {
+                runCatching { p.destroyForcibly() }
+                error("RootVirtualDisplayDaemon startup timeout")
+            }
+            val readyLine = lineResult ?: error("RootVirtualDisplayDaemon exited before READY")
+            if (!readyLine.startsWith("READY ")) {
+                runCatching { p.destroyForcibly() }
+                error("RootVirtualDisplayDaemon failed: $readyLine")
+            }
+            val parts = readyLine.split(' ')
+            val did = parts.getOrNull(1)?.toIntOrNull() ?: error("invalid displayId in: $readyLine")
+            val trusted = parts.getOrNull(4)?.equals("true", ignoreCase = true) == true
+            vdDaemonProc = p
+            vdDaemonWriter = w
+            vdDaemonReader = r
+            vdDisplayId = did
+            vdTrusted = trusted
+            Log.i(TAG, "RootVirtualDisplayDaemon started displayId=$did trusted=$trusted")
+            Triple(true, did, null)
+        }.getOrElse { e ->
+            Log.w(TAG, "RootVirtualDisplayDaemon start failed, falling back to in-process VD: ${e.message}")
+            closeVdDaemonLocked()
+            Triple(false, -1, e.message)
+        }
+    }
+
+    private fun closeVdDaemonLocked() {
+        runCatching { vdDaemonWriter?.write("QUIT\n"); vdDaemonWriter?.flush() }
+        runCatching { vdDaemonWriter?.close() }
+        runCatching { vdDaemonReader?.close() }
+        runCatching { vdDaemonProc?.destroyForcibly() }
+        vdDaemonWriter = null
+        vdDaemonReader = null
+        vdDaemonProc = null
+    }
+
+    internal fun startOrReuseVirtualDisplay(muteAudio: Boolean = true): Triple<Boolean, Int, String?> {
+        var shouldUnmuteNow = false
+        val result = synchronized(vdLock) {
+            vdMuteAudioEnabled = muteAudio
+            if (!muteAudio) shouldUnmuteNow = true
+            if (vdDisplayId > 0 && isVdDaemonAliveLocked()) {
+                val pingOk = runCatching {
+                    val w = vdDaemonWriter!!
+                    val r = vdDaemonReader!!
+                    w.write("PING\n")
+                    w.flush()
+                    r.readLine()?.trim() == "PONG"
+                }.getOrDefault(false)
+                if (pingOk) {
+                    return@synchronized Triple(true, vdDisplayId, null)
+                }
+                closeVdDaemonLocked()
+                vdDisplayId = -1
+                vdTrusted = false
+            }
+            virtualDisplay?.let { existing ->
+                val did = existing.display.displayId
+                vdDisplayId = did
+                return@synchronized Triple(true, did, null)
+            }
+
+            if (AppPrefs(context).executionMode == ExecutionMode.ROOT) {
+                val daemonRes = tryStartVdDaemonLocked()
+                if (daemonRes.first) return@synchronized daemonRes
+            }
+
+            return@synchronized runCatching {
                 val ht = HandlerThread("AgyVdFrame").apply { start() }
                 val vdHandler = Handler(ht.looper)
                 val reader = ImageReader.newInstance(VD_WIDTH, VD_HEIGHT, PixelFormat.RGBA_8888, 2)
@@ -916,15 +1234,51 @@ class PhoneControlServer(
                 vdHandlerThread = ht
                 imageReader = reader
                 virtualDisplay = vd
-                Triple(true, vd.display.displayId, null)
+                vdDisplayId = vd.display.displayId
+                vdTrusted = false
+                Triple(true, vdDisplayId, null)
             }.getOrElse { e ->
                 stopVirtualDisplayLocked()
                 Triple(false, -1, e.message)
             }
         }
+        if (shouldUnmuteNow) {
+            unmuteAllVdPackages()
+        }
+        return result
     }
 
-    private fun captureVirtualDisplayJpeg(): Result<Pair<File, Int>> = runCatching {
+    internal fun captureVirtualDisplayJpeg(maxW: Int = VD_WIDTH, quality: Int = 80): Result<Pair<File, Int>> = runCatching {
+        val outFile = File(context.cacheDir, "vd_shot.jpg")
+        val safeW = maxW.coerceIn(240, 1200)
+        val safeQ = quality.coerceIn(45, 95)
+
+        val daemonRes: Pair<Boolean, String>? = synchronized(vdLock) {
+            if (!isVdDaemonAliveLocked()) return@synchronized null
+            val did = vdDisplayId
+            val w = vdDaemonWriter ?: return@synchronized null
+            val r = vdDaemonReader ?: return@synchronized null
+            val resp = runCatching {
+                w.write("SHOT ${outFile.absolutePath} $safeW $safeQ\n")
+                w.flush()
+                r.readLine() ?: error("vd daemon EOF")
+            }.getOrElse { e ->
+                closeVdDaemonLocked()
+                return@synchronized false to (e.message ?: "vd daemon I/O error")
+            }
+            if (resp.startsWith("OK ")) {
+                true to did.toString()
+            } else {
+                false to resp.removePrefix("ERR ").trim()
+            }
+        }
+        if (daemonRes != null) {
+            if (daemonRes.first && outFile.isFile && outFile.length() > 0L) {
+                return@runCatching outFile to daemonRes.second.toInt()
+            }
+            error(daemonRes.second)
+        }
+
         val displayId: Int
         synchronized(vdLock) {
             val vd = virtualDisplay ?: error("virtual display not started")
@@ -944,25 +1298,37 @@ class PhoneControlServer(
             Thread.sleep(60L)
         }
         val bmp = copy ?: error("no frame rendered yet on virtual display $displayId")
-        val outFile = File(context.cacheDir, "vd_shot.jpg")
+        val targetW = min(safeW, VD_WIDTH).coerceAtLeast(1)
+        val targetH = ((VD_HEIGHT.toDouble() / VD_WIDTH.toDouble()) * targetW).toInt().coerceAtLeast(1)
+        val scaled = if (bmp.width != targetW || bmp.height != targetH) {
+            try {
+                Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+            } finally {
+                bmp.recycle()
+            }
+        } else {
+            bmp
+        }
         try {
             FileOutputStream(outFile).use { fos ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                scaled.compress(Bitmap.CompressFormat.JPEG, safeQ, fos)
             }
             outFile.setReadable(true, false)
         } finally {
-            bmp.recycle()
+            scaled.recycle()
         }
         outFile to displayId
     }
 
-    private fun stopVirtualDisplay() {
+    internal fun stopVirtualDisplay() {
         synchronized(vdLock) {
             stopVirtualDisplayLocked()
         }
+        unmuteAllVdPackages()
     }
 
     private fun stopVirtualDisplayLocked() {
+        closeVdDaemonLocked()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.setOnImageAvailableListener(null, null) }
@@ -972,6 +1338,8 @@ class PhoneControlServer(
         vdHandlerThread = null
         runCatching { latestVdBitmap?.recycle() }
         latestVdBitmap = null
+        vdDisplayId = -1
+        vdTrusted = false
     }
 
     private class CompressedInfo(
@@ -1082,6 +1450,9 @@ class PhoneControlServer(
 
     internal fun getMainDisplaySizeForMcp(): Pair<Int, Int> = getMainDisplaySize()
 
+    internal fun getDisplaySizeForMcp(displayId: Int): Pair<Int, Int> =
+        if (displayId > 0) VD_WIDTH to VD_HEIGHT else getMainDisplaySize()
+
     internal fun checkOverlayWarnCloseMsg(): String? {
         val ov = LiveTaskStateHolder.overlayVisibility.value
         if (!ov.visible) return null
@@ -1106,7 +1477,7 @@ class PhoneControlServer(
         return !(maxX < ov.left - pad || minX > ov.right + pad || maxY < ov.top - pad || minY > ov.bottom + pad)
     }
 
-    internal fun dumpTreeForMcp(includeAll: Boolean): String {
+    internal fun dumpTreeForMcp(includeAll: Boolean, displayId: Int = 0): String {
         val acc = AgyAccessibilityService.instance
             ?: error(
                 AppI18n.tr(
@@ -1114,7 +1485,7 @@ class PhoneControlServer(
                     "ACCESSIBILITY_DISABLED: Enable \"Antigravity Phone Control\" in system Accessibility settings first"
                 )
             )
-        val tree = runCatching { acc.dumpTree(0, includeOverlay = includeAll) }.getOrDefault("")
+        val tree = runCatching { acc.dumpTree(displayId, includeOverlay = includeAll) }.getOrDefault("")
         return tree.ifEmpty { "(empty tree)" }
     }
 
@@ -1122,8 +1493,11 @@ class PhoneControlServer(
         onIslandUpdate(status, detail, progress)
     }
 
-    internal fun execTapForMcp(isRoot: Boolean, x: Float, y: Float) {
-        if (isRoot) {
+    internal fun execTapForMcp(isRoot: Boolean, x: Float, y: Float, displayId: Int = 0) {
+        if (displayId > 0) {
+            val (rc, out) = runSuCmd("/system/bin/input -d $displayId tap ${x.toInt()} ${y.toInt()}")
+            if (rc != 0) error("input -d $displayId tap failed: $out")
+        } else if (isRoot) {
             val (rc, out) = runSuCmd("/system/bin/input tap ${x.toInt()} ${y.toInt()}")
             if (rc != 0) error("input tap failed: $out")
         } else {
@@ -1132,8 +1506,11 @@ class PhoneControlServer(
         }
     }
 
-    internal fun execSwipeForMcp(isRoot: Boolean, x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
-        if (isRoot) {
+    internal fun execSwipeForMcp(isRoot: Boolean, x1: Float, y1: Float, x2: Float, y2: Float, ms: Long, displayId: Int = 0) {
+        if (displayId > 0) {
+            val (rc, out) = runSuCmd("/system/bin/input -d $displayId swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $ms")
+            if (rc != 0) error("input -d $displayId swipe failed: $out")
+        } else if (isRoot) {
             val (rc, out) = runSuCmd("/system/bin/input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $ms")
             if (rc != 0) error("input swipe failed: $out")
         } else {
@@ -1142,8 +1519,8 @@ class PhoneControlServer(
         }
     }
 
-    internal fun execKeyForMcp(isRoot: Boolean, keyName: String) {
-        if (isRoot && keyName != "wakeup") {
+    internal fun execKeyForMcp(isRoot: Boolean, keyName: String, displayId: Int = 0) {
+        if ((displayId > 0 || isRoot) && keyName != "wakeup") {
             val code = when (keyName) {
                 "back" -> 4
                 "home" -> 3
@@ -1152,18 +1529,19 @@ class PhoneControlServer(
                 "del" -> 67
                 else -> error("Unknown key: $keyName")
             }
-            val (rc, out) = runSuCmd("/system/bin/input keyevent $code")
+            val dFlag = if (displayId > 0) "-d $displayId " else ""
+            val (rc, out) = runSuCmd("/system/bin/input ${dFlag}keyevent $code")
             if (rc != 0) error("input keyevent failed: $out")
         } else {
             val acc = AgyAccessibilityService.instance ?: error("Accessibility disabled")
-            val (okKey, detailKey) = acc.performKey(keyName)
+            val (okKey, detailKey) = acc.performKey(keyName, displayId)
             if (!okKey) error("key failed: $keyName ($detailKey)")
         }
     }
 
-    internal fun execTypeForMcp(isRoot: Boolean, text: String) {
+    internal fun execTypeForMcp(isRoot: Boolean, text: String, displayId: Int = 0) {
         val acc = AgyAccessibilityService.instance
-        if (acc != null && acc.inputText(displayId = 0, text = text)) {
+        if (acc != null && acc.inputText(displayId = displayId, text = text)) {
             return
         }
         val latch = CountDownLatch(1)
@@ -1175,13 +1553,14 @@ class PhoneControlServer(
             latch.countDown()
         }
         latch.await(1500L, TimeUnit.MILLISECONDS)
-        if (isRoot) {
+        if (isRoot || displayId > 0) {
             Thread.sleep(100L)
-            runSuCmd("/system/bin/input keyevent 279")
+            val dFlag = if (displayId > 0) "-d $displayId " else ""
+            runSuCmd("/system/bin/input ${dFlag}keyevent 279")
         }
     }
 
-    internal fun execOpenForMcp(target: String): Pair<Boolean, String> {
+    internal fun execOpenForMcp(target: String, displayId: Int = 0, muteVd: Boolean = true): Pair<Boolean, String> {
         val apps = queryApps(target)
         val lines = apps.lineSequence().filter { it.isNotBlank() }.toList()
         val exact = lines.firstOrNull { it.substringBefore('\t') == target }
@@ -1192,22 +1571,24 @@ class PhoneControlServer(
             exact != null -> exact.split('\t').getOrNull(2).orEmpty()
             else -> ""
         }
-        val (ok, info, _) = launchTargetApp(target, comp)
+        val (ok, info, _) = launchTargetApp(target, comp, displayId = displayId, muteVd = muteVd)
         return ok to info
     }
 
-    internal fun execOpenUrlForMcp(uriStr: String): Pair<Boolean, String> {
+    internal fun execOpenUrlForMcp(uriStr: String, displayId: Int = 0, muteVd: Boolean = true): Pair<Boolean, String> {
         val uri = runCatching { Uri.parse(uriStr.trim()) }.getOrNull()
         if (uri == null || uri.scheme.isNullOrBlank()) {
             return false to "invalid uri: $uriStr"
         }
         val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val (ok, err) = launchIntentSmart(intent)
+        val (ok, err) = launchIntentSmart(intent, displayId = displayId, muteVd = muteVd)
         return if (ok) true to uriStr else false to (err ?: "open url failed")
     }
 
-    internal fun execShortcutForMcp(name: String, arg: String): Pair<Boolean, String> {
-        val res = AppShortcutBridge.execute(context, name, arg, ::launchIntentSmart)
+    internal fun execShortcutForMcp(name: String, arg: String, displayId: Int = 0, muteVd: Boolean = true): Pair<Boolean, String> {
+        val res = AppShortcutBridge.execute(context, name, arg) { intent ->
+            launchIntentSmart(intent, displayId = displayId, muteVd = muteVd)
+        }
         return res.ok to res.message
     }
 
@@ -1300,8 +1681,17 @@ class PhoneControlServer(
     internal fun captureMainJpegBytesForMcp(
         maxW: Int,
         appOnly: Boolean,
-        forceFullScreen: Boolean = false
+        forceFullScreen: Boolean = false,
+        displayId: Int = 0
     ): Result<Pair<ByteArray, String>> = runCatching {
+        if (displayId > 0) {
+            val (shotFile, did) = captureVirtualDisplayJpeg(maxW = maxW, quality = 74).getOrThrow()
+            val bytes = shotFile.readBytes()
+            val targetW = min(maxW, VD_WIDTH).coerceAtLeast(1)
+            val targetH = ((VD_HEIGHT.toDouble() / VD_WIDTH.toDouble()) * targetW).toInt().coerceAtLeast(1)
+            return@runCatching bytes to
+                "display=$did (vd) size=${VD_WIDTH}x${VD_HEIGHT} image=${targetW}x${targetH} (use tap-norm 0..1000 or VD pixels)"
+        }
         val prefs = AppPrefs(context)
         val isRoot = prefs.executionMode == ExecutionMode.ROOT
         val acc = AgyAccessibilityService.instance
@@ -1452,5 +1842,11 @@ class PhoneControlServer(
         private const val VD_WIDTH = 720
         private const val VD_HEIGHT = 1560
         private const val VD_DPI = 320
+        private val PKG_NAME_REGEX = Regex("^[a-zA-Z0-9_.]+$")
+        private val PROTECTED_AUDIO_PACKAGES = setOf(
+            "com.antigravity.mobile",
+            "com.android.systemui",
+            "android"
+        )
     }
 }

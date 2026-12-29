@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            viewModel.attachMediaUri(uri)
+            viewModel.attachMediaUri(uri, fromGallery = true)
         }
     }
 

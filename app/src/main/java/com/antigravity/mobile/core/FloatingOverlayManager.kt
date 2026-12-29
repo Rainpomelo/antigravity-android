@@ -29,6 +29,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -50,15 +51,22 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -74,6 +82,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -85,14 +94,18 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -115,10 +128,14 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -147,9 +164,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.tan
 
 /**
  * True zero-focus floating overlay card hosted inside AgyAccessibilityService via TYPE_ACCESSIBILITY_OVERLAY.
@@ -174,17 +196,26 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var overlayState = mutableStateOf(OverlayDisplayState.EXPANDED)
     private var cardVisualWidthPxState = mutableIntStateOf(0)
     private var expandedWidthPxState = mutableIntStateOf(0)
+    private var expandedCornerDpState = mutableFloatStateOf(34f)
     private var cardCenterOffsetPxState = mutableFloatStateOf(0f)
     private var screenHeightPxState = mutableIntStateOf(2400)
+    private var expandUpwardState = mutableStateOf(false)
+    private var fillWindowHeightState = mutableStateOf(false)
     private var draftTextState = mutableStateOf("")
-    private var voiceStatusTipState = mutableStateOf("")
+    private val showAttachMenuState = mutableStateOf(false)
+    private val actionSheetSessionState = mutableStateOf<SessionSummary?>(null)
+    private val renameTargetSessionState = mutableStateOf<SessionSummary?>(null)
+    private val deleteTargetSessionState = mutableStateOf<SessionSummary?>(null)
+    private var lastPopupDismissOutsideUptimeMs: Long = 0L
     private var isResizingState = mutableStateOf(false)
     private var isShowing = false
     private var isDismissing = false
     private var isDragging = false
+    private var isMorphing = false
     private var pendingCollapseShrinkAfterDrag = false
     private var passthroughDepth = 0
     private var passthroughRestoreRunnable: Runnable? = null
+    private val lastExpandedHeightByMode = mutableMapOf<Boolean, Int>()
 
     private var screenWidthPx = 1080
     private var screenHeightPx = 2400
@@ -198,6 +229,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var lastCardHeightPx = 0
     private var targetWindowX = 0
     private var targetWindowY = 0
+    private var targetWindowGravity = Gravity.TOP or Gravity.START
+    private var targetWindowBottomMarginPx = 0
     private var targetWindowWidthPx = 0
     private var expandedWindowWidthPx = 0
 
@@ -207,6 +240,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var dragAccumX = 0f
     private var wasCenterSnapped = false
     private var lastHeaderTapUptimeMs = 0L
+    private var lastExpandStartUptimeMs = 0L
 
     // Rotation disappear-then-fade-in & collapse/circle lifecycle
     private var rotationRevealRunnable: Runnable? = null
@@ -214,6 +248,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var rotateSeq = 0
     private var collapseSeq = 0
     private var collapseWindowShrinkRunnable: Runnable? = null
+    private var expandSettleSeq = 0
+    private var expandSettleRunnable: Runnable? = null
     private var activeCircleView: CircleExpandOverlayView? = null
     private var circleCleanupRunnable: Runnable? = null
     private var swapOldContainer: FrameLayout? = null
@@ -228,12 +264,36 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var resizeStartWidth = 0
     private var resizeStartChatDp = 260f
 
-    private fun cardInsetPx(): Int = (8f * service.resources.displayMetrics.density).roundToInt()
+    private fun cardInsetPx(): Int = (2f * service.resources.displayMetrics.density).roundToInt()
 
     private fun compactCapsuleWidthPx(): Int =
         (COMPACT_CAPSULE_WIDTH_DP * service.resources.displayMetrics.density)
             .roundToInt()
             .coerceAtMost(screenWidthPx.coerceAtLeast(1))
+
+    private fun collapsedWindowHeightPx(): Int {
+        val density = service.resources.displayMetrics.density
+        return ((34f * density) + cardInsetPx() * 2).roundToInt()
+    }
+
+    private fun estimatedExpandedHeightPx(): Int {
+        val density = service.resources.displayMetrics.density
+        return ((chatMaxHeightDpState.floatValue + 132f) * density + cardInsetPx() * 2).roundToInt()
+    }
+
+    private fun shouldExpandUpwardFor(pillTopPx: Int, pillHeightPx: Int): Boolean {
+        val availBelow = screenHeightPx - pillTopPx
+        val pillBottomPx = pillTopPx + pillHeightPx
+        return availBelow < estimatedExpandedHeightPx() && pillBottomPx > availBelow
+    }
+
+    private fun currentWindowTopPx(winH: Int): Int {
+        return if ((targetWindowGravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
+            screenHeightPx - targetWindowBottomMarginPx - winH
+        } else {
+            targetWindowY
+        }
+    }
 
     fun isVisible(): Boolean = isShowing
 
@@ -252,11 +312,12 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             }
             refreshScreenMetrics()
             val inset = cardInsetPx()
-            val geom = resolveGeometryForOrientation(isLandscape)
+            val geom = resolveGeometryForOrientation(isLandscape, forCollapsed = startCollapsed)
             val anchor = prefs.getCapsuleAnchor(isLandscape)
             val cardWidth: Int
             val startX: Int
-            val startY: Int
+            val startGravity: Int
+            val startWindowY: Int
             if (startCollapsed) {
                 val pillW = compactCapsuleWidthPx()
                 val minX = -inset
@@ -268,12 +329,28 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 }
                 cardWidth = pillW
                 startX = idealX.coerceIn(minX, maxX)
-                startY = geom.startY
+                startGravity = Gravity.TOP or Gravity.START
+                startWindowY = geom.startY
+                expandUpwardState.value = false
                 overlayState.value = OverlayDisplayState.COLLAPSED_PILL
+                targetWindowY = geom.startY
+                targetWindowBottomMarginPx = 0
             } else {
                 cardWidth = geom.widthPx
                 startX = geom.startX
-                startY = geom.startY
+                if (geom.expandUpward) {
+                    startGravity = Gravity.BOTTOM or Gravity.START
+                    startWindowY = geom.bottomMarginPx
+                    expandUpwardState.value = true
+                    targetWindowBottomMarginPx = geom.bottomMarginPx
+                    targetWindowY = geom.startY
+                } else {
+                    startGravity = Gravity.TOP or Gravity.START
+                    startWindowY = geom.startY
+                    expandUpwardState.value = false
+                    targetWindowBottomMarginPx = 0
+                    targetWindowY = geom.startY
+                }
                 overlayState.value = OverlayDisplayState.EXPANDED
             }
             chatMaxHeightDpState.floatValue = geom.chatHeightDp
@@ -286,16 +363,17 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             pendingCollapseShrinkAfterDrag = false
             lastHeaderTapUptimeMs = 0L
             targetWindowX = startX
-            targetWindowY = startY
+            targetWindowGravity = startGravity
             targetWindowWidthPx = cardWidth
             lastCardWidthPx = (cardWidth - inset * 2).coerceAtLeast(1)
 
             val built = buildOverlayWindow(
                 widthPx = cardWidth,
                 x = startX,
-                y = startY,
+                y = startWindowY,
                 flags = BASE_FLAGS,
-                initialAlpha = 1f
+                initialAlpha = 1f,
+                gravity = startGravity
             )
 
             val added = runCatching {
@@ -334,16 +412,18 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         x: Int,
         y: Int,
         flags: Int,
-        initialAlpha: Float
+        initialAlpha: Float,
+        gravity: Int = Gravity.TOP or Gravity.START,
+        heightPx: Int = WindowManager.LayoutParams.WRAP_CONTENT
     ): BuiltOverlayWindow {
         val params = WindowManager.LayoutParams(
             widthPx,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            heightPx,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            this.gravity = gravity
             this.x = x
             this.y = y
             windowAnimations = 0
@@ -362,16 +442,28 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             }
 
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
-                if (keyboardFocusState.value && event?.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    setKeyboardFocus(false)
-                    return true
+                if (event?.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    if (dismissActiveInCardPopup()) {
+                        return true
+                    }
+                    if (keyboardFocusState.value) {
+                        setKeyboardFocus(false)
+                        return true
+                    }
                 }
                 return super.dispatchKeyEvent(event)
             }
 
             override fun onTouchEvent(event: MotionEvent?): Boolean {
-                if (keyboardFocusState.value && event?.action == MotionEvent.ACTION_OUTSIDE) {
-                    setKeyboardFocus(false)
+                if (event?.action == MotionEvent.ACTION_OUTSIDE) {
+                    if (dismissActiveInCardPopup()) {
+                        return true
+                    }
+                    if (keyboardFocusState.value) {
+                        setKeyboardFocus(false)
+                    } else {
+                        handleOutsideTap()
+                    }
                     return true
                 }
                 // Swallow non-outside touches inside the overlay window bounds so they never leak to the app underneath
@@ -400,18 +492,27 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 val displayState by overlayState
                 val cardVisualWidthPx by cardVisualWidthPxState
                 val expandedWidthPx by expandedWidthPxState
+                val expandedCornerDp by expandedCornerDpState
                 val cardCenterOffsetPx by cardCenterOffsetPxState
                 val screenHeightPxVal by screenHeightPxState
+                val expandUpward by expandUpwardState
+                val fillWindowHeight by fillWindowHeightState
                 val isResizing by isResizingState
                 FloatingOverlayCardRoot(
                     visible = isCardVisible,
                     displayState = displayState,
+                    expandUpward = expandUpward,
+                    fillWindowHeight = fillWindowHeight,
                     cardVisualWidthPx = cardVisualWidthPx,
                     expandedWidthPx = expandedWidthPx,
+                    expandedCornerDp = expandedCornerDp,
                     cardCenterOffsetPx = cardCenterOffsetPx,
                     maxRevealHeightPx = (screenHeightPxVal - cardInsetPx() * 2).coerceAtLeast(1),
                     draftTextState = draftTextState,
-                    voiceStatusTipState = voiceStatusTipState,
+                    showAttachMenuState = showAttachMenuState,
+                    actionSheetSessionState = actionSheetSessionState,
+                    renameTargetSessionState = renameTargetSessionState,
+                    deleteTargetSessionState = deleteTargetSessionState,
                     isResizing = isResizing,
                     keyboardMode = isKeyboardMode,
                     keyboardFocused = isKeyboardFocused,
@@ -431,7 +532,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                             kotlin.math.abs(h - lastCardHeightPx) >= 2
                         lastCardWidthPx = w
                         lastCardHeightPx = h
-                        if (isShowing && !isDismissing && sizeChanged) {
+                        if (isShowing && !isDismissing && !isMorphing && sizeChanged) {
                             publishBounds()
                         }
                     },
@@ -450,6 +551,9 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                         AgyEngineService.exitSessionFromOverlay()
                         transitionOverlayState(OverlayDisplayState.EXPANDED)
                     },
+                    onTogglePinSession = { sid -> AgyEngineService.togglePinSessionFromOverlay(sid) },
+                    onRenameSession = { sid, newTitle -> AgyEngineService.renameSessionFromOverlay(sid, newTitle) },
+                    onDeleteSession = { sid -> AgyEngineService.deleteSessionFromOverlay(sid) },
                     serviceContext = service
                 )
             }
@@ -458,7 +562,11 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             cv,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
+                if (heightPx == WindowManager.LayoutParams.WRAP_CONTENT) {
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                } else {
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                }
             )
         )
         return BuiltOverlayWindow(container, cv, params, lifecycleOwner)
@@ -472,10 +580,12 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             }
             if (isDismissing) return@post
             cancelCollapseShrink()
+            cancelExpandSettle()
             cancelRotationFade(restoreAlpha = true)
             cancelPendingSwap()
             isDismissing = true
             lastHeaderTapUptimeMs = 0L
+            clearAllInCardPopups(releaseKeyboardFocus = false)
             setKeyboardMode(false)
             AudioCaptureHelper.cancelRecording()
             visibleState.value = false
@@ -561,6 +671,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private fun removeViewImmediate() {
         clearPassthroughSafetyRestore()
         cancelCollapseShrink()
+        cancelExpandSettle()
         cancelRotationFade(restoreAlpha = true)
         cancelPendingSwap()
         AudioCaptureHelper.cancelRecording()
@@ -568,10 +679,17 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         isDismissing = false
         isShowing = false
         isDragging = false
+        isMorphing = false
         pendingCollapseShrinkAfterDrag = false
         lastHeaderTapUptimeMs = 0L
+        lastExpandStartUptimeMs = 0L
         isResizingState.value = false
+        expandUpwardState.value = false
+        fillWindowHeightState.value = false
+        targetWindowGravity = Gravity.TOP or Gravity.START
+        targetWindowBottomMarginPx = 0
         cardCenterOffsetPxState.floatValue = 0f
+        clearAllInCardPopups(releaseKeyboardFocus = false)
         keyboardModeState.value = false
         keyboardFocusState.value = false
         expandingToFullState.value = false
@@ -600,6 +718,63 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         collapseWindowShrinkRunnable = null
     }
 
+    private fun cancelExpandSettle() {
+        expandSettleSeq++
+        expandSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        expandSettleRunnable = null
+    }
+
+    private fun hasOpenInCardPopup(): Boolean =
+        deleteTargetSessionState.value != null ||
+            renameTargetSessionState.value != null ||
+            actionSheetSessionState.value != null ||
+            showAttachMenuState.value
+
+    private fun clearAllInCardPopups(releaseKeyboardFocus: Boolean = true) {
+        val hadRename = renameTargetSessionState.value != null
+        deleteTargetSessionState.value = null
+        renameTargetSessionState.value = null
+        actionSheetSessionState.value = null
+        showAttachMenuState.value = false
+        if (releaseKeyboardFocus && hadRename) {
+            setKeyboardFocus(false)
+        }
+    }
+
+    private fun dismissActiveInCardPopup(): Boolean {
+        if (!hasOpenInCardPopup()) return false
+        when {
+            deleteTargetSessionState.value != null -> {
+                deleteTargetSessionState.value = null
+            }
+            renameTargetSessionState.value != null -> {
+                renameTargetSessionState.value = null
+                setKeyboardFocus(false)
+            }
+            actionSheetSessionState.value != null -> {
+                actionSheetSessionState.value = null
+            }
+            showAttachMenuState.value -> {
+                showAttachMenuState.value = false
+            }
+        }
+        lastPopupDismissOutsideUptimeMs = SystemClock.uptimeMillis()
+        return true
+    }
+
+    private fun handleOutsideTap() {
+        if (!isShowing || isDismissing || expandingToFullState.value) return
+        if (overlayState.value != OverlayDisplayState.EXPANDED) return
+        if (isDragging || isResizingState.value || passthroughDepth > 0) return
+        if (AudioCaptureHelper.isRecording.value) return
+        if (hasOpenInCardPopup()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPopupDismissOutsideUptimeMs < 180L) return
+        if (now - lastAutomatedTouchUptimeMs < 450L) return
+        if (now - lastExpandStartUptimeMs < 350L) return
+        transitionOverlayState(OverlayDisplayState.COLLAPSED_PILL)
+    }
+
     private fun cancelPendingSwap() {
         swapSeq++
         swapCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -624,6 +799,9 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private fun performDirectWindowSwap(
         targetW: Int,
         targetX: Int,
+        targetGravity: Int = targetWindowGravity,
+        targetY: Int = if ((targetGravity and Gravity.BOTTOM) == Gravity.BOTTOM) targetWindowBottomMarginPx else targetWindowY,
+        targetH: Int = WindowManager.LayoutParams.WRAP_CONTENT,
         beforeSwap: (() -> Unit)? = null,
         afterLatched: () -> Unit
     ) {
@@ -637,9 +815,11 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val built = buildOverlayWindow(
             widthPx = targetW,
             x = targetX,
-            y = targetWindowY,
+            y = targetY,
             flags = oldParams.flags,
-            initialAlpha = if (wasHiddenVisual) 0f else 1f
+            initialAlpha = if (wasHiddenVisual) 0f else 1f,
+            gravity = targetGravity,
+            heightPx = targetH
         )
         val newAdded = runCatching {
             wm.addView(built.container, built.params)
@@ -647,9 +827,26 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         }.getOrDefault(false)
         if (!newAdded) {
             built.owner.onDestroy()
+            oldParams.gravity = targetGravity
             oldParams.width = targetW
+            oldParams.height = targetH
             oldParams.x = targetX
+            oldParams.y = targetY
+            composeView?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                if (targetH == WindowManager.LayoutParams.WRAP_CONTENT) {
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                } else {
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                }
+            )
+            targetWindowGravity = targetGravity
             targetWindowX = targetX
+            if ((targetGravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
+                targetWindowBottomMarginPx = targetY
+            } else {
+                targetWindowY = targetY
+            }
             targetWindowWidthPx = targetW
             runCatching { wm.updateViewLayout(oldContainer, oldParams) }
             afterLatched()
@@ -661,7 +858,13 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         composeView = built.composeView
         layoutParams = built.params
         owner = built.owner
+        targetWindowGravity = targetGravity
         targetWindowX = targetX
+        if ((targetGravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
+            targetWindowBottomMarginPx = targetY
+        } else {
+            targetWindowY = targetY
+        }
         targetWindowWidthPx = targetW
         swapOldContainer = oldContainer
         swapOldOwner = oldOwner
@@ -737,19 +940,43 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val p = layoutParams ?: return
         val inset = cardInsetPx()
         val pillW = compactCapsuleWidthPx()
+        // Never use rootView.height while the window is pinned to a tall morph height.
+        val pillH = collapsedWindowHeightPx()
         val curW = p.width
         val minX = -inset
         val maxX = (screenWidthPx - pillW + inset).coerceAtLeast(minX)
         val pillX = (targetWindowX + (curW - pillW) / 2).coerceIn(minX, maxX)
-        if (p.width != pillW || p.x != pillX) {
+        val topGravity = Gravity.TOP or Gravity.START
+        val minY = -inset
+        val maxY = (screenHeightPx - pillH + inset).coerceAtLeast(minY)
+        val nextTopY = if ((targetWindowGravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
+            (screenHeightPx - targetWindowBottomMarginPx - pillH).coerceIn(minY, maxY)
+        } else {
+            targetWindowY.coerceIn(minY, maxY)
+        }
+        isMorphing = false
+        val needsSwap = p.width != pillW ||
+            p.height != WindowManager.LayoutParams.WRAP_CONTENT ||
+            p.x != pillX ||
+            p.gravity != topGravity ||
+            expandUpwardState.value ||
+            fillWindowHeightState.value
+        if (needsSwap) {
             performDirectWindowSwap(
                 targetW = pillW,
                 targetX = pillX,
+                targetGravity = topGravity,
+                targetY = nextTopY,
+                targetH = WindowManager.LayoutParams.WRAP_CONTENT,
                 beforeSwap = {
+                    expandUpwardState.value = false
+                    fillWindowHeightState.value = false
                     cardCenterOffsetPxState.floatValue = 0f
                     cardVisualWidthPxState.intValue = pillW
                 }
             ) {
+                targetWindowBottomMarginPx = 0
+                targetWindowY = nextTopY
                 lastCardWidthPx = (pillW - inset * 2).coerceAtLeast(1)
                 publishBounds()
             }
@@ -773,10 +1000,29 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         }
         val inset = cardInsetPx()
         cancelCollapseShrink()
+        cancelExpandSettle()
+
+        val snapNow = LiveTaskStateHolder.state.value
+        val hasSessionNow = snapNow.messages.isNotEmpty() || snapNow.isLoadingSession
 
         if (next == OverlayDisplayState.COLLAPSED_PILL) {
-            // Shrink symmetrically toward the exact center while keeping the window wide for the full 240ms morph
+            // Lock window height during collapse morph so WMS never runs per-frame relayouts (zero jank).
+            val curWinH = view.height.takeIf { it > 0 } ?: (lastCardHeightPx + inset * 2)
+            if (params.height == WindowManager.LayoutParams.WRAP_CONTENT && curWinH > collapsedWindowHeightPx() + 16) {
+                lastExpandedHeightByMode[hasSessionNow] = curWinH
+            }
+            isMorphing = true
+            fillWindowHeightState.value = true
+            if (params.height != curWinH) {
+                composeView?.layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                params.height = curWinH
+                runCatching { wm.updateViewLayout(view, params) }
+            }
             val pillW = compactCapsuleWidthPx()
+            clearAllInCardPopups(releaseKeyboardFocus = false)
             setKeyboardMode(false)
             AudioCaptureHelper.cancelRecording()
             cardCenterOffsetPxState.floatValue = 0f
@@ -795,7 +1041,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             collapseWindowShrinkRunnable = shrinkTask
             mainHandler.postDelayed(shrinkTask, 265L)
         } else {
-            // Expand symmetrically outward from the capsule's exact center using a zero-move-animation window swap
+            // Expand symmetrically outward (and upward when space below is insufficient) inside a fixed-height
+            // window so the 240ms GPU morph never triggers per-frame WMS relayouts.
             val targetW = expandedWindowWidthPx.takeIf { it > 0 } ?: resolveGeometryForOrientation(isLandscape).widthPx
             val oldX = targetWindowX
             val oldW = params.width
@@ -805,25 +1052,97 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             val nextX = idealX.coerceIn(minX, maxX)
             val centerDelta = (oldX + oldW * 0.5f) - (nextX + targetW * 0.5f)
 
+            val pillH = if (fillWindowHeightState.value) {
+                collapsedWindowHeightPx()
+            } else {
+                view.height.takeIf { it > 0 } ?: collapsedWindowHeightPx()
+            }
+            val curTop = currentWindowTopPx(pillH)
+            val curBottom = curTop + pillH
+            val upward = shouldExpandUpwardFor(curTop, pillH)
+            val nextGravity = if (upward) Gravity.BOTTOM or Gravity.START else Gravity.TOP or Gravity.START
+            val minY = -inset
+            val maxY = (screenHeightPx - pillH + inset).coerceAtLeast(minY)
+            val nextWindowY = if (upward) {
+                (screenHeightPx - curBottom).coerceIn(minY, maxY)
+            } else {
+                curTop.coerceIn(minY, maxY)
+            }
+            val maxAvailH = (screenHeightPx - nextWindowY).coerceAtLeast(pillH)
+            val morphWindowH = (lastExpandedHeightByMode[hasSessionNow] ?: estimatedExpandedHeightPx())
+                .coerceIn(pillH, maxAvailH)
+
             expandedWidthPxState.intValue = targetW
             lastCardWidthPx = (targetW - inset * 2).coerceAtLeast(1)
+            isMorphing = true
+            lastExpandStartUptimeMs = SystemClock.uptimeMillis()
+
+            val scheduleSettle = {
+                val mySettleSeq = ++expandSettleSeq
+                val settle = Runnable {
+                    if (mySettleSeq != expandSettleSeq || !isShowing || isDismissing) return@Runnable
+                    isMorphing = false
+                    if (overlayState.value != OverlayDisplayState.EXPANDED || isDragging || isResizingState.value) return@Runnable
+                    val curView = rootView ?: return@Runnable
+                    val curParams = layoutParams ?: return@Runnable
+                    val actualH = (lastCardHeightPx + inset * 2).coerceAtLeast(pillH)
+                    lastExpandedHeightByMode[hasSessionNow] = actualH
+                    if (kotlin.math.abs(actualH - curParams.height) <= 6) {
+                        fillWindowHeightState.value = false
+                        composeView?.layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT
+                        )
+                        curParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                        runCatching { wm.updateViewLayout(curView, curParams) }
+                        publishBounds()
+                    } else {
+                        performDirectWindowSwap(
+                            targetW = curParams.width,
+                            targetX = curParams.x,
+                            targetGravity = curParams.gravity,
+                            targetY = curParams.y,
+                            targetH = WindowManager.LayoutParams.WRAP_CONTENT,
+                            beforeSwap = {
+                                fillWindowHeightState.value = false
+                            }
+                        ) {
+                            publishBounds()
+                        }
+                    }
+                }
+                expandSettleRunnable = settle
+                mainHandler.postDelayed(settle, 275L)
+            }
 
             val beginExpandAnim = {
                 if (isShowing && !isDismissing) {
                     overlayState.value = OverlayDisplayState.EXPANDED
                     cardVisualWidthPxState.intValue = targetW
                     cardCenterOffsetPxState.floatValue = 0f
-                    publishBounds()
+                    scheduleSettle()
                 }
             }
 
-            if (view.width == targetW && params.x == nextX) {
+            val alreadyMatches = view.width == targetW &&
+                params.height == morphWindowH &&
+                params.x == nextX &&
+                params.gravity == nextGravity &&
+                params.y == nextWindowY &&
+                expandUpwardState.value == upward &&
+                fillWindowHeightState.value
+            if (alreadyMatches) {
                 beginExpandAnim()
             } else {
                 performDirectWindowSwap(
                     targetW = targetW,
                     targetX = nextX,
+                    targetGravity = nextGravity,
+                    targetY = nextWindowY,
+                    targetH = morphWindowH,
                     beforeSwap = {
+                        expandUpwardState.value = upward
+                        fillWindowHeightState.value = true
                         // Anchor the pill at its exact pre-swap screen center inside the wider window for frame 0
                         cardCenterOffsetPxState.floatValue = centerDelta
                     }
@@ -847,14 +1166,18 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             val isPill = overlayState.value == OverlayDisplayState.COLLAPSED_PILL
 
             cancelCollapseShrink()
+            cancelExpandSettle()
+            lastExpandedHeightByMode.clear()
             isDragging = false
+            isMorphing = false
+            fillWindowHeightState.value = false
             cardCenterOffsetPxState.floatValue = 0f
             cancelPendingSwap()
             cancelRotationFade(restoreAlpha = false)
             refreshScreenMetrics()
 
             val orientationChanged = (isLandscape != oldLandscape) || (currentRotation != oldRotation)
-            val geom = resolveGeometryForOrientation(isLandscape)
+            val geom = resolveGeometryForOrientation(isLandscape, forCollapsed = isPill)
             val params = layoutParams ?: return@post
             val view = rootView ?: return@post
 
@@ -865,12 +1188,15 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             val targetW: Int
             val targetX: Int
             val targetY: Int
+            val targetGravity: Int
             if (isPill) {
                 targetW = compactCapsuleWidthPx()
+                targetGravity = Gravity.TOP or Gravity.START
+                expandUpwardState.value = false
                 val minX = -inset
                 val maxX = (screenWidthPx - targetW + inset).coerceAtLeast(minX)
                 val minY = -inset
-                val maxY = (screenHeightPx - oldCardH.coerceAtLeast(120) - inset).coerceAtLeast(minY)
+                val maxY = (screenHeightPx - oldCardH.coerceAtLeast((34f * density).roundToInt()) - inset).coerceAtLeast(minY)
                 if (orientationChanged) {
                     // Honor the new orientation's saved capsule anchor (center or custom X% + Y)
                     val anchor = prefs.getCapsuleAnchor(isLandscape)
@@ -885,17 +1211,37 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     targetX = oldX.coerceIn(minX, maxX)
                     targetY = oldY.coerceIn(minY, maxY)
                 }
+                targetWindowBottomMarginPx = 0
+                targetWindowY = targetY
             } else {
                 targetW = geom.widthPx
                 targetX = geom.startX
-                targetY = geom.startY
+                if (geom.expandUpward) {
+                    targetGravity = Gravity.BOTTOM or Gravity.START
+                    expandUpwardState.value = true
+                    targetY = geom.bottomMarginPx
+                    targetWindowBottomMarginPx = geom.bottomMarginPx
+                    targetWindowY = geom.startY
+                } else {
+                    targetGravity = Gravity.TOP or Gravity.START
+                    expandUpwardState.value = false
+                    targetY = geom.startY
+                    targetWindowBottomMarginPx = 0
+                    targetWindowY = geom.startY
+                }
             }
 
+            params.gravity = targetGravity
             params.width = targetW
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
             params.x = targetX
             params.y = targetY
+            composeView?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            targetWindowGravity = targetGravity
             targetWindowX = targetX
-            targetWindowY = targetY
             targetWindowWidthPx = targetW
             cardVisualWidthPxState.intValue = targetW
             lastCardWidthPx = (targetW - inset * 2).coerceAtLeast(1)
@@ -986,7 +1332,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val view = rootView ?: return
         val params = layoutParams ?: return
         val inset = cardInsetPx()
-        val visHeight = lastCardHeightPx.coerceAtLeast((52f * service.resources.displayMetrics.density).roundToInt())
+        val visHeight = lastCardHeightPx.coerceAtLeast((34f * service.resources.displayMetrics.density).roundToInt())
         val minX = -inset
         val maxX = (screenWidthPx - params.width + inset).coerceAtLeast(minX)
         val minY = -inset
@@ -1007,9 +1353,15 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             params.x = dragAccumX.roundToInt().coerceIn(minX, maxX)
             wasCenterSnapped = false
         }
-        params.y = (params.y + dy.roundToInt()).coerceIn(minY, maxY)
+        if ((targetWindowGravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
+            params.y = (params.y - dy.roundToInt()).coerceIn(minY, maxY)
+            targetWindowBottomMarginPx = params.y
+            targetWindowY = screenHeightPx - params.y - (visHeight + inset * 2)
+        } else {
+            params.y = (params.y + dy.roundToInt()).coerceIn(minY, maxY)
+            targetWindowY = params.y
+        }
         targetWindowX = params.x
-        targetWindowY = params.y
         runCatching { wm.updateViewLayout(view, params) }
         publishBounds()
     }
@@ -1026,6 +1378,17 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private fun beginResize(edge: OverlayResizeEdge, localX: Float, localY: Float) {
         if (overlayState.value == OverlayDisplayState.COLLAPSED_PILL) return
         val params = layoutParams ?: return
+        cancelExpandSettle()
+        isMorphing = false
+        if (fillWindowHeightState.value) {
+            fillWindowHeightState.value = false
+            composeView?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
+            rootView?.let { runCatching { wm.updateViewLayout(it, params) } }
+        }
         isResizingState.value = true
         resizeStartScreenX = lastTouchRawX
         resizeStartScreenY = lastTouchRawY
@@ -1052,7 +1415,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
 
         var layoutChanged = false
         when (edge) {
-            OverlayResizeEdge.RIGHT, OverlayResizeEdge.BOTTOM_RIGHT -> {
+            OverlayResizeEdge.RIGHT, OverlayResizeEdge.BOTTOM_RIGHT, OverlayResizeEdge.TOP_RIGHT -> {
                 val targetW = (resizeStartWidth + totalDx.roundToInt()).coerceIn(minW, maxW)
                 val maxAllowedW = (screenWidthPx + inset - resizeStartX).coerceAtLeast(minW)
                 val clampedW = targetW.coerceAtMost(maxAllowedW)
@@ -1068,7 +1431,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     layoutChanged = true
                 }
             }
-            OverlayResizeEdge.LEFT, OverlayResizeEdge.BOTTOM_LEFT -> {
+            OverlayResizeEdge.LEFT, OverlayResizeEdge.BOTTOM_LEFT, OverlayResizeEdge.TOP_LEFT -> {
                 val anchoredRight = resizeStartX + resizeStartWidth
                 val targetW = (resizeStartWidth - totalDx.roundToInt()).coerceIn(minW, maxW)
                 val maxAllowedW = (anchoredRight + inset).coerceAtLeast(minW)
@@ -1087,13 +1450,20 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     layoutChanged = true
                 }
             }
-            OverlayResizeEdge.BOTTOM -> Unit
+            OverlayResizeEdge.BOTTOM, OverlayResizeEdge.TOP -> Unit
         }
 
         if (edge == OverlayResizeEdge.BOTTOM || edge == OverlayResizeEdge.BOTTOM_LEFT || edge == OverlayResizeEdge.BOTTOM_RIGHT) {
             val nextChatDp = (resizeStartChatDp + totalDy / density).coerceIn(minChatDp, maxChatDp)
             val maxBottomAllowedDp = ((screenHeightPx - (params.y + inset)) / density - 116f).coerceAtLeast(minChatDp)
             val finalDp = nextChatDp.coerceAtMost(maxBottomAllowedDp)
+            if (kotlin.math.abs(finalDp - chatMaxHeightDpState.floatValue) >= 0.4f) {
+                chatMaxHeightDpState.floatValue = finalDp
+            }
+        } else if (edge == OverlayResizeEdge.TOP || edge == OverlayResizeEdge.TOP_LEFT || edge == OverlayResizeEdge.TOP_RIGHT) {
+            val nextChatDp = (resizeStartChatDp - totalDy / density).coerceIn(minChatDp, maxChatDp)
+            val maxTopAllowedDp = ((screenHeightPx - targetWindowBottomMarginPx - inset) / density - 116f).coerceAtLeast(minChatDp)
+            val finalDp = nextChatDp.coerceAtMost(maxTopAllowedDp)
             if (kotlin.math.abs(finalDp - chatMaxHeightDpState.floatValue) >= 0.4f) {
                 chatMaxHeightDpState.floatValue = finalDp
             }
@@ -1107,6 +1477,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
 
     private fun endResize() {
         isResizingState.value = false
+        lastExpandedHeightByMode.clear()
         val params = layoutParams ?: return
         if (overlayState.value == OverlayDisplayState.COLLAPSED_PILL) return
         expandedWindowWidthPx = params.width
@@ -1118,10 +1489,12 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val widthPx: Int,
         val startX: Int,
         val startY: Int,
-        val chatHeightDp: Float
+        val chatHeightDp: Float,
+        val expandUpward: Boolean = false,
+        val bottomMarginPx: Int = 0
     )
 
-    private fun resolveGeometryForOrientation(landscape: Boolean): OverlayGeometry {
+    private fun resolveGeometryForOrientation(landscape: Boolean, forCollapsed: Boolean = false): OverlayGeometry {
         val density = service.resources.displayMetrics.density
         val inset = cardInsetPx()
         val safeW = (safeRightPx - safeLeftPx).coerceAtLeast(1)
@@ -1135,8 +1508,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val defaultW = if (landscape) {
             (safeW * 0.62f).roundToInt().coerceIn(minW, maxDefaultW)
         } else {
-            // Match exact portrait reference width: 1186px on 1200px @3x (7px side pad -> ~10.3dp visual margin)
-            val portSidePad = (2.33f * density).roundToInt()
+            // Preserve exact portrait visual margin (~10.3dp per side) after shrinking inset 8dp -> 2dp
+            val portSidePad = (8.33f * density).roundToInt()
             (safeW - portSidePad * 2).coerceIn(minW, maxSavedW)
         }
         val defaultChatDp = if (landscape) {
@@ -1167,16 +1540,31 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val minX = -inset
         val maxX = (screenWidthPx - widthPx + inset).coerceAtLeast(minX)
         val minY = -inset
-        val maxY = (screenHeightPx - (104f * density).roundToInt() - inset).coerceAtLeast(minY)
+        val pillH = collapsedWindowHeightPx()
+        val maxCollapsedY = (screenHeightPx - (34f * density).roundToInt() - inset).coerceAtLeast(minY)
         val startX = defaultX.coerceIn(minX, maxX)
-        val startY = defaultY.coerceIn(minY, maxY)
-        return OverlayGeometry(widthPx, startX, startY, chatDp)
+        if (forCollapsed) {
+            return OverlayGeometry(widthPx, startX, defaultY.coerceIn(minY, maxCollapsedY), chatDp)
+        }
+        val rawClampedY = defaultY.coerceIn(minY, maxCollapsedY)
+        val estExpandedH = ((chatDp + 132f) * density + inset * 2).roundToInt()
+        val availBelow = screenHeightPx - rawClampedY
+        val pillBottomPx = rawClampedY + pillH
+        val expandUpward = availBelow < estExpandedH && pillBottomPx > availBelow
+        return if (expandUpward) {
+            val bottomMargin = (screenHeightPx - pillBottomPx).coerceIn(minY, maxCollapsedY)
+            OverlayGeometry(widthPx, startX, rawClampedY, chatDp, expandUpward = true, bottomMarginPx = bottomMargin)
+        } else {
+            val maxY = (screenHeightPx - (104f * density).roundToInt() - inset).coerceAtLeast(minY)
+            OverlayGeometry(widthPx, startX, defaultY.coerceIn(minY, maxY), chatDp)
+        }
     }
 
     private fun publishBounds() {
         val inset = cardInsetPx()
         val x = targetWindowX + inset
-        val y = targetWindowY + inset
+        val winTop = currentWindowTopPx(lastCardHeightPx + inset * 2)
+        val y = winTop + inset
         LiveTaskStateHolder.setOverlayVisibility(
             visible = isShowing && !isDismissing,
             isTrueOverlay = true,
@@ -1228,8 +1616,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 runCatching { imm?.hideSoftInputFromWindow(view.windowToken, 0) }
                 if (params != null) {
-                    params.flags = (params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) and
-                        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv()
+                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     runCatching { wm.updateViewLayout(view, params) }
                 }
             }
@@ -1240,6 +1627,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         mainHandler.post {
             if (!isShowing || isDismissing || expandingToFullState.value) return@post
             cancelCollapseShrink()
+            cancelExpandSettle()
             cancelPendingSwap()
             cancelRotationFade(restoreAlpha = true)
             setKeyboardMode(false)
@@ -1261,7 +1649,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 originY = loc[1] + originLocalY
             } else {
                 originX = targetWindowX + inset + cardW * 0.5f
-                originY = targetWindowY + inset + cardH * 0.5f
+                originY = currentWindowTopPx(cardH.roundToInt() + inset * 2) + inset + cardH * 0.5f
             }
 
             val isDark = isCurrentlyDark()
@@ -1407,6 +1795,42 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             val dm = service.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
             dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: AndroidSurface.ROTATION_0
         }.getOrDefault(AndroidSurface.ROTATION_0)
+        expandedCornerDpState.floatValue = resolveConcentricExpandedCornerDp()
+    }
+
+    private fun resolveConcentricExpandedCornerDp(): Float {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return 34f
+        val density = service.resources.displayMetrics.density.coerceAtLeast(1f)
+        val positions = intArrayOf(
+            android.view.RoundedCorner.POSITION_TOP_LEFT,
+            android.view.RoundedCorner.POSITION_TOP_RIGHT,
+            android.view.RoundedCorner.POSITION_BOTTOM_LEFT,
+            android.view.RoundedCorner.POSITION_BOTTOM_RIGHT
+        )
+        val radii = mutableListOf<Int>()
+        runCatching {
+            val wi = wm.maximumWindowMetrics.windowInsets
+            for (pos in positions) {
+                val r = wi.getRoundedCorner(pos)?.radius ?: 0
+                if (r > 0) radii += r
+            }
+        }
+        if (radii.isEmpty()) {
+            runCatching {
+                val dm = service.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                if (display != null) {
+                    for (pos in positions) {
+                        val r = display.getRoundedCorner(pos)?.radius ?: 0
+                        if (r > 0) radii += r
+                    }
+                }
+            }
+        }
+        val avgScreenCornerPx = if (radii.isNotEmpty()) radii.average().toFloat() else 0f
+        if (avgScreenCornerPx <= 0f) return 34f
+        val screenCornerDp = avgScreenCornerPx / density
+        return (screenCornerDp - 11.5f).coerceIn(28f, 48f)
     }
 
     private fun applyFullScreenWindowAttributes(params: WindowManager.LayoutParams) {
@@ -1456,13 +1880,23 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     }
 
     companion object {
-        private const val COMPACT_CAPSULE_WIDTH_DP = 140f
+        // With 2dp inset per side, visual collapsed capsule width is exact 108dp (matches HyperOS Super Island 108dp × 34dp)
+        private const val COMPACT_CAPSULE_WIDTH_DP = 112f
         private const val BASE_FLAGS =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+
+        @Volatile
+        var lastAutomatedTouchUptimeMs: Long = 0L
+            private set
+
+        fun markAutomatedTouch() {
+            lastAutomatedTouchUptimeMs = SystemClock.uptimeMillis()
+        }
     }
 }
 
@@ -1472,7 +1906,7 @@ private enum class OverlayDisplayState {
 }
 
 private enum class OverlayResizeEdge {
-    LEFT, RIGHT, BOTTOM, BOTTOM_LEFT, BOTTOM_RIGHT
+    LEFT, RIGHT, BOTTOM, BOTTOM_LEFT, BOTTOM_RIGHT, TOP, TOP_LEFT, TOP_RIGHT
 }
 
 /**
@@ -1583,15 +2017,380 @@ private class CircleExpandOverlayView(
 }
 
 @Composable
+private fun rememberCapsuleWavePhase(active: Boolean): Float {
+    if (!active) return 0f
+    val waveTransition = rememberInfiniteTransition(label = "capsuleWave")
+    val phase by waveTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1050, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "capsuleWavePhase"
+    )
+    return phase
+}
+
+@Composable
+private fun rememberSparklePulse(active: Boolean): Pair<Float, Float> {
+    if (!active) return 1f to 1f
+    val runningPulse = rememberInfiniteTransition(label = "overlaySparklePulse")
+    val scale by runningPulse.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "sparkleScale"
+    )
+    val alpha by runningPulse.animateFloat(
+        initialValue = 0.78f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "sparkleAlpha"
+    )
+    return scale to alpha
+}
+
+@Composable
+private fun CapsuleStatusIndicator(
+    isRunning: Boolean,
+    showDoneCheck: Boolean,
+    accentColor: Color,
+    idleColor: Color,
+    doneColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val stateKey = when {
+        isRunning -> 1
+        showDoneCheck -> 2
+        else -> 0
+    }
+    val energy by animateFloatAsState(
+        targetValue = if (isRunning) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
+        label = "capsuleWaveEnergy"
+    )
+    val phase = rememberCapsuleWavePhase(active = isRunning || energy > 0.01f)
+
+    AnimatedContent(
+        targetState = stateKey,
+        modifier = modifier.size(width = 18.dp, height = 16.dp),
+        transitionSpec = {
+            (scaleIn(
+                initialScale = 0.65f,
+                animationSpec = spring(dampingRatio = 0.68f, stiffness = 420f)
+            ) + fadeIn(tween(140))) togetherWith
+                (scaleOut(
+                    targetScale = 0.70f,
+                    animationSpec = tween(110)
+                ) + fadeOut(tween(100)))
+        },
+        label = "capsuleStatusSwap"
+    ) { mode ->
+        if (mode == 2) {
+            var started by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { started = true }
+            val drawP by animateFloatAsState(
+                targetValue = if (started) 1f else 0f,
+                animationSpec = tween(durationMillis = 280, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)),
+                label = "capsuleCheckStroke"
+            )
+            val checkPath = remember { Path() }
+            val checkMeasure = remember { PathMeasure() }
+            val checkSeg = remember { Path() }
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val p = drawP.coerceIn(0f, 1f)
+                if (p > 0.01f) {
+                    val w = size.width
+                    val h = size.height
+                    checkPath.reset()
+                    checkPath.moveTo(w * 0.16f, h * 0.52f)
+                    checkPath.lineTo(w * 0.41f, h * 0.76f)
+                    checkPath.lineTo(w * 0.84f, h * 0.25f)
+                    checkMeasure.setPath(checkPath, forceClosed = false)
+                    checkSeg.reset()
+                    checkMeasure.getSegment(0f, checkMeasure.length * p, checkSeg, true)
+                    drawPath(
+                        path = checkSeg,
+                        color = doneColor,
+                        style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round)
+                    )
+                }
+            }
+        } else {
+            val barColor by androidx.compose.animation.animateColorAsState(
+                targetValue = if (isRunning) accentColor else idleColor,
+                animationSpec = tween(180),
+                label = "capsuleBarColor"
+            )
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val offsets = floatArrayOf(0f, 1.25f, 2.5f)
+                val idleHeights = floatArrayOf(3.0f, 4.0f, 3.0f)
+                val maxHeights = floatArrayOf(11.0f, 15.0f, 11.0f)
+                for (i in 0..2) {
+                    val wave = 0.5f - 0.5f * cos(phase + offsets[i])
+                    val runningH = 3.6f + (maxHeights[i] - 3.6f) * wave
+                    val hDp = idleHeights[i] + (runningH - idleHeights[i]) * energy
+                    Box(
+                        modifier = Modifier
+                            .width(2.8.dp)
+                            .height(hDp.dp)
+                            .clip(CircleShape)
+                            .background(barColor)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceAmplitudeWaveform(
+    amplitude: Float,
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    val barCount = 15
+    val latestAmp by rememberUpdatedState(amplitude.coerceIn(0f, 1f))
+    val samples = remember { FloatArray(barCount) }
+    val smoothed = remember { FloatArray(barCount) }
+    var frameTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        var lastNanos = 0L
+        var accumNs = 0L
+        while (true) {
+            withFrameNanos { nowNanos ->
+                val dtNs = if (lastNanos == 0L) 16_000_000L else (nowNanos - lastNanos).coerceIn(1_000_000L, 64_000_000L)
+                lastNanos = nowNanos
+                accumNs += dtNs
+                if (accumNs >= 45_000_000L) {
+                    accumNs = 0L
+                    // Ripple new microphone energy outward from the center for a natural symmetric voiceprint.
+                    val mid = barCount / 2
+                    for (i in 0 until mid) {
+                        samples[i] = samples[i + 1]
+                    }
+                    for (i in barCount - 1 downTo mid + 1) {
+                        samples[i] = samples[i - 1]
+                    }
+                    samples[mid] = latestAmp
+                }
+                val dtSec = dtNs / 1_000_000_000f
+                val alpha = 1f - exp(-dtSec * 16f)
+                for (i in 0 until barCount) {
+                    val target = samples[i]
+                    smoothed[i] = smoothed[i] + (target - smoothed[i]) * alpha
+                }
+                frameTick++
+            }
+        }
+    }
+
+    Canvas(
+        modifier = modifier
+            .width(86.dp)
+            .height(18.dp)
+    ) {
+        @Suppress("UNUSED_EXPRESSION")
+        frameTick
+        val barW = 2.4.dp.toPx()
+        val minH = 3.2.dp.toPx()
+        val maxH = size.height.coerceAtLeast(minH)
+        val totalBarW = barW * barCount
+        val gap = if (barCount > 1) ((size.width - totalBarW) / (barCount - 1)).coerceAtLeast(0f) else 0f
+        val radius = CornerRadius(barW * 0.5f, barW * 0.5f)
+        val centerY = size.height * 0.5f
+        for (i in 0 until barCount) {
+            val env = 0.32f + 0.68f * sin(PI * (i + 0.5) / barCount).toFloat()
+            val level = (smoothed[i] * env).coerceIn(0f, 1f)
+            val h = minH + (maxH - minH) * level
+            val x = i * (barW + gap)
+            drawRoundRect(
+                color = tint.copy(alpha = 0.45f + 0.55f * (0.35f + 0.65f * level)),
+                topLeft = Offset(x, centerY - h * 0.5f),
+                size = Size(barW, h),
+                cornerRadius = radius
+            )
+        }
+    }
+}
+
+private fun buildSmoothRoundedRectPath(
+    path: Path,
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    radiusPx: Float,
+    smoothing: Float
+) {
+    path.reset()
+    val w = right - left
+    val h = bottom - top
+    if (w <= 0.5f || h <= 0.5f) return
+    val halfMin = minOf(w, h) * 0.5f
+    val r = radiusPx.coerceIn(0f, halfMin)
+    val midX = (left + right) * 0.5f
+    if (r <= 0.5f) {
+        path.moveTo(midX, top)
+        path.lineTo(right, top)
+        path.lineTo(right, bottom)
+        path.lineTo(left, bottom)
+        path.lineTo(left, top)
+        path.close()
+        return
+    }
+    val p = minOf(r * (1f + smoothing.coerceIn(0f, 1f)), halfMin)
+    val sEff = ((p / r) - 1f).coerceIn(0f, 1f)
+    if (sEff < 0.01f) {
+        path.moveTo(midX, top)
+        path.lineTo(right - r, top)
+        path.arcTo(Rect(right - 2f * r, top, right, top + 2f * r), -90f, 90f, false)
+        path.lineTo(right, bottom - r)
+        path.arcTo(Rect(right - 2f * r, bottom - 2f * r, right, bottom), 0f, 90f, false)
+        path.lineTo(left + r, bottom)
+        path.arcTo(Rect(left, bottom - 2f * r, left + 2f * r, bottom), 90f, 90f, false)
+        path.lineTo(left, top + r)
+        path.arcTo(Rect(left, top, left + 2f * r, top + 2f * r), 180f, 90f, false)
+        path.close()
+        return
+    }
+
+    val thetaDeg = 45f * sEff
+    val thetaRad = thetaDeg * (PI / 180.0)
+    val sinT = sin(thetaRad).toFloat()
+    val cosT = cos(thetaRad).toFloat()
+    val halfTan = tan(thetaRad * 0.5).toFloat()
+    val halfCos = cos(thetaRad * 0.5).toFloat()
+    val arcSweepDeg = 90f - 2f * thetaDeg
+    val qDist = r * (1f - halfTan)
+    val l1 = (p - qDist).coerceAtLeast(0.01f)
+    val cpDist = (0.75f * r * halfTan / (halfCos * halfCos)).coerceIn(0f, l1 * 0.95f)
+    val qPlusCp = qDist + cpDist
+    val a1 = r * (1f - sinT)
+    val a2 = r * (1f - cosT)
+
+    // Start at top-center clockwise so PathMeasure progress rings always begin at top-center.
+    path.moveTo(midX, top)
+
+    // Top-Right corner
+    path.lineTo(right - p, top)
+    path.cubicTo(
+        right - qPlusCp, top,
+        right - qDist, top,
+        right - a1, top + a2
+    )
+    path.arcTo(Rect(right - 2f * r, top, right, top + 2f * r), -90f + thetaDeg, arcSweepDeg, false)
+    path.cubicTo(
+        right, top + qDist,
+        right, top + qPlusCp,
+        right, top + p
+    )
+
+    // Bottom-Right corner
+    path.lineTo(right, bottom - p)
+    path.cubicTo(
+        right, bottom - qPlusCp,
+        right, bottom - qDist,
+        right - a2, bottom - a1
+    )
+    path.arcTo(Rect(right - 2f * r, bottom - 2f * r, right, bottom), thetaDeg, arcSweepDeg, false)
+    path.cubicTo(
+        right - qDist, bottom,
+        right - qPlusCp, bottom,
+        right - p, bottom
+    )
+
+    // Bottom-Left corner
+    path.lineTo(left + p, bottom)
+    path.cubicTo(
+        left + qPlusCp, bottom,
+        left + qDist, bottom,
+        left + a1, bottom - a2
+    )
+    path.arcTo(Rect(left, bottom - 2f * r, left + 2f * r, bottom), 90f + thetaDeg, arcSweepDeg, false)
+    path.cubicTo(
+        left, bottom - qDist,
+        left, bottom - qPlusCp,
+        left, bottom - p
+    )
+
+    // Top-Left corner
+    path.lineTo(left, top + p)
+    path.cubicTo(
+        left, top + qPlusCp,
+        left, top + qDist,
+        left + a2, top + a1
+    )
+    path.arcTo(Rect(left, top, left + 2f * r, top + 2f * r), 180f + thetaDeg, arcSweepDeg, false)
+    path.cubicTo(
+        left + qDist, top,
+        left + qPlusCp, top,
+        left + p, top
+    )
+
+    path.close()
+}
+
+private class SmoothRoundedCornerShape(
+    private val cornerRadiusDp: Dp,
+    private val smoothing: Float
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline {
+        val path = Path()
+        buildSmoothRoundedRectPath(
+            path = path,
+            left = 0f,
+            top = 0f,
+            right = size.width,
+            bottom = size.height,
+            radiusPx = with(density) { cornerRadiusDp.toPx() },
+            smoothing = smoothing
+        )
+        return Outline.Generic(path)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SmoothRoundedCornerShape) return false
+        return cornerRadiusDp == other.cornerRadiusDp && smoothing == other.smoothing
+    }
+
+    override fun hashCode(): Int = 31 * cornerRadiusDp.hashCode() + smoothing.hashCode()
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun FloatingOverlayCardRoot(
     visible: Boolean,
     displayState: OverlayDisplayState,
+    expandUpward: Boolean,
+    fillWindowHeight: Boolean,
     cardVisualWidthPx: Int,
     expandedWidthPx: Int,
+    expandedCornerDp: Float,
     cardCenterOffsetPx: Float,
     maxRevealHeightPx: Int,
     draftTextState: MutableState<String>,
-    voiceStatusTipState: MutableState<String>,
+    showAttachMenuState: MutableState<Boolean>,
+    actionSheetSessionState: MutableState<SessionSummary?>,
+    renameTargetSessionState: MutableState<SessionSummary?>,
+    deleteTargetSessionState: MutableState<SessionSummary?>,
     isResizing: Boolean,
     keyboardMode: Boolean,
     keyboardFocused: Boolean,
@@ -1616,7 +2415,10 @@ private fun FloatingOverlayCardRoot(
     onRequestMicPermission: () -> Unit,
     onPickMedia: (String) -> Unit,
     onSelectSession: (SessionSummary) -> Unit,
-    onExitSession: () -> Unit
+    onExitSession: () -> Unit,
+    onTogglePinSession: (String) -> Unit,
+    onRenameSession: (String, String) -> Unit,
+    onDeleteSession: (String) -> Unit
 ) {
     val snap by LiveTaskStateHolder.state.collectAsStateWithLifecycle()
     val appLang by AppI18n.languageFlow.collectAsStateWithLifecycle()
@@ -1629,15 +2431,26 @@ private fun FloatingOverlayCardRoot(
     val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val inputFocusRequester = remember { FocusRequester() }
+    val renameFocusRequester = remember { FocusRequester() }
 
     var dragCancelVoice by remember { mutableStateOf(false) }
-    var voiceStatusTip by voiceStatusTipState
     var draftText by draftTextState
-    var showAttachMenu by remember { mutableStateOf(false) }
+    var showAttachMenu by showAttachMenuState
+    var actionSheetSession by actionSheetSessionState
+    var cachedActionSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var renameTargetSession by renameTargetSessionState
+    var cachedRenameSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var deleteTargetSession by deleteTargetSessionState
+    var cachedDeleteSession by remember { mutableStateOf<SessionSummary?>(null) }
+    LaunchedEffect(actionSheetSession) { if (actionSheetSession != null) cachedActionSession = actionSheetSession }
+    LaunchedEffect(renameTargetSession) { if (renameTargetSession != null) cachedRenameSession = renameTargetSession }
+    LaunchedEffect(deleteTargetSession) { if (deleteTargetSession != null) cachedDeleteSession = deleteTargetSession }
+
     val isPill = displayState == OverlayDisplayState.COLLAPSED_PILL
     val isExpanded = displayState == OverlayDisplayState.EXPANDED
     val hasActiveSession = snap.messages.isNotEmpty() || snap.isLoadingSession
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = snap.messages.size)
+    val sessionPickerListState = rememberLazyListState()
     val bottomThresholdPx = with(density) { 36.dp.roundToPx() }
     var followBottom by remember { mutableStateOf(true) }
     var userInteractedScroll by remember { mutableStateOf(false) }
@@ -1645,8 +2458,14 @@ private fun FloatingOverlayCardRoot(
         mutableStateOf(snap.messages.lastOrNull { it is ChatMessage.UserMessage }?.id)
     }
 
-    LaunchedEffect(isPill) {
-        if (isPill) showAttachMenu = false
+    LaunchedEffect(isPill, visible) {
+        if (isPill || !visible) {
+            showAttachMenu = false
+            if (renameTargetSession != null) onKeyboardFocusChange(false)
+            actionSheetSession = null
+            renameTargetSession = null
+            deleteTargetSession = null
+        }
     }
 
     fun isListAtBottom(): Boolean {
@@ -1713,10 +2532,14 @@ private fun FloatingOverlayCardRoot(
             }
     }
 
-    LaunchedEffect(keyboardFocused) {
+    LaunchedEffect(keyboardFocused, renameTargetSession != null) {
         if (keyboardFocused) {
             delay(80L)
-            runCatching { inputFocusRequester.requestFocus() }
+            if (renameTargetSession != null) {
+                runCatching { renameFocusRequester.requestFocus() }
+            } else {
+                runCatching { inputFocusRequester.requestFocus() }
+            }
             runCatching { keyboardController?.show() }
         } else {
             runCatching { keyboardController?.hide() }
@@ -1730,7 +2553,6 @@ private fun FloatingOverlayCardRoot(
         showAttachMenu = false
         followBottom = true
         onSendText(clean)
-        voiceStatusTip = if (snap.isRunning) AppI18n.tr("已插入引导", "Guidance sent") else AppI18n.tr("已发送", "Sent")
         onKeyboardFocusChange(false)
     }
 
@@ -1752,15 +2574,13 @@ private fun FloatingOverlayCardRoot(
             listState.scrollToItem(total - 1, Int.MAX_VALUE)
         }
     }
-    LaunchedEffect(voiceStatusTip) {
-        if (voiceStatusTip.isNotBlank()) {
-            delay(2600L)
-            voiceStatusTip = ""
-        }
-    }
     LaunchedEffect(snap.overlayFeedback) {
         if (snap.overlayFeedback.isNotBlank()) {
-            voiceStatusTip = snap.overlayFeedback
+            android.widget.Toast.makeText(
+                serviceContext,
+                snap.overlayFeedback,
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
             LiveTaskStateHolder.setOverlayFeedback("")
         }
     }
@@ -1776,39 +2596,31 @@ private fun FloatingOverlayCardRoot(
             return
         }
         val res = AudioCaptureHelper.startRecording(serviceContext) { autoAudio ->
-            voiceStatusTip = AppI18n.tr("已达 60 秒上限，正在发送…", "Reached 60s limit, sending…")
             onSendAudio(autoAudio)
         }
         res.onSuccess {
             dragCancelVoice = false
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         }.onFailure { e ->
-            voiceStatusTip = e.message ?: AppI18n.tr("录音启动失败", "Failed to start recording")
+            android.widget.Toast.makeText(
+                serviceContext,
+                e.message ?: AppI18n.tr("录音启动失败", "Failed to start recording"),
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
     fun finishAndSendVoice() {
         val res = AudioCaptureHelper.stopAndBuildWav(serviceContext)
         res.onSuccess { audio ->
-            voiceStatusTip = if (snap.isRunning) {
-                AppI18n.tr(
-                    "已发送语音 ${AudioCaptureHelper.formatDuration(audio.durationMs)}",
-                    "Sent voice ${AudioCaptureHelper.formatDuration(audio.durationMs)}"
-                )
-            } else {
-                AppI18n.tr("语音已发送", "Voice sent")
-            }
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             onSendAudio(audio)
-        }.onFailure { e ->
-            voiceStatusTip = e.message ?: AppI18n.tr("语音取消", "Voice cancelled")
         }
     }
 
     fun cancelVoice() {
         AudioCaptureHelper.cancelRecording()
         dragCancelVoice = false
-        voiceStatusTip = AppI18n.tr("已取消录音", "Recording cancelled")
     }
 
     CompositionLocalProvider(LocalAppLanguage provides appLang) {
@@ -1839,32 +2651,41 @@ private fun FloatingOverlayCardRoot(
         )
         val effectiveWidthDp = if (isResizing) targetWidthDp else animatedWidthDpRaw
         val effectiveCenterOffsetPx = if (isResizing) 0f else animatedCenterOffsetPxRaw
+        val cornerExtraPad = ((expandedCornerDp - 24f) * 0.24f).coerceIn(0f, 6f)
+        val expandedStartEndPad = 12f + cornerExtraPad
+        val expandedTopPad = 10f + cornerExtraPad * 0.7f
+        val expandedBottomPad = 13f + cornerExtraPad * 0.6f
         val contentInnerWidthDp = with(density) {
             val basePx = if (isResizing) cardVisualWidthPx else expandedWidthPx.coerceAtLeast(cardVisualWidthPx)
-            (basePx.coerceAtLeast(1).toDp() - 16.dp - 22.dp).coerceAtLeast(180.dp)
+            (basePx.coerceAtLeast(1).toDp() - (4f + expandedStartEndPad * 2f).dp).coerceAtLeast(180.dp)
         }
         val animatedCornerDp by animateDpAsState(
-            targetValue = if (isPill) 20.dp else 22.dp,
+            targetValue = if (isPill) 17.dp else expandedCornerDp.dp,
             animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardCorner"
         )
+        val animatedCornerSmoothing by animateFloatAsState(
+            targetValue = if (isPill) 0f else 0.60f,
+            animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
+            label = "overlayCardCornerSmooth"
+        )
         val animatedTopPadDp by animateDpAsState(
-            targetValue = if (isPill) 6.dp else 9.dp,
+            targetValue = if (isPill) 0.dp else expandedTopPad.dp,
             animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardTopPad"
         )
         val animatedBottomPadDp by animateDpAsState(
-            targetValue = if (isPill) 6.dp else 14.dp,
+            targetValue = if (isPill) 0.dp else expandedBottomPad.dp,
             animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardBottomPad"
         )
         val animatedStartPadDp by animateDpAsState(
-            targetValue = if (isPill) 11.dp else 12.dp,
+            targetValue = if (isPill) 13.dp else expandedStartEndPad.dp,
             animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardStartPad"
         )
         val animatedEndPadDp by animateDpAsState(
-            targetValue = if (isPill) 11.dp else 10.dp,
+            targetValue = if (isPill) 13.dp else expandedStartEndPad.dp,
             animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardEndPad"
         )
@@ -1878,59 +2699,66 @@ private fun FloatingOverlayCardRoot(
         } else {
             ((morphProgress - 0.30f) / 0.60f).coerceIn(0f, 1f)
         }
-        val runningPulse = rememberInfiniteTransition(label = "overlaySparklePulse")
-        val sparklePulseScale by runningPulse.animateFloat(
-            initialValue = 0.94f,
-            targetValue = 1.08f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(900, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "sparkleScale"
-        )
-        val sparklePulseAlpha by runningPulse.animateFloat(
-            initialValue = 0.78f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(900, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "sparkleAlpha"
-        )
+        val (sparklePulseScale, sparklePulseAlpha) = rememberSparklePulse(active = snap.isRunning)
+
+        var wasRunning by remember { mutableStateOf(snap.isRunning) }
+        var showDoneCheck by remember { mutableStateOf(false) }
+        LaunchedEffect(snap.isRunning, snap.shortStatus) {
+            val isDoneNow = snap.shortStatus == "回答完毕" || snap.shortStatus == "Done"
+            if (snap.isRunning) {
+                wasRunning = true
+                showDoneCheck = false
+            } else if (wasRunning && isDoneNow) {
+                wasRunning = false
+                showDoneCheck = true
+                delay(1900L)
+                showDoneCheck = false
+            } else {
+                wasRunning = false
+            }
+        }
 
         val islandEnterEase = remember { CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f) }
         val islandFadeEase = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f) }
         val islandExitEase = remember { CubicBezierEasing(0.4f, 0.0f, 1.0f, 1.0f) }
 
+        val slideDir = if (expandUpward) 1 else -1
         AnimatedVisibility(
             visible = visible,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (fillWindowHeight) Modifier.fillMaxHeight() else Modifier),
             enter = scaleIn(
                 initialScale = 0.92f,
-                transformOrigin = TransformOrigin(0.5f, 0f),
+                transformOrigin = TransformOrigin(0.5f, if (expandUpward) 1f else 0f),
                 animationSpec = tween(durationMillis = 280, easing = islandEnterEase)
             ) + slideInVertically(
-                initialOffsetY = { -with(density) { 12.dp.roundToPx() } },
+                initialOffsetY = { slideDir * with(density) { 12.dp.roundToPx() } },
                 animationSpec = tween(durationMillis = 280, easing = islandEnterEase)
             ) + fadeIn(tween(durationMillis = 220, easing = islandFadeEase)),
             exit = scaleOut(
                 targetScale = 0.92f,
-                transformOrigin = TransformOrigin(0.5f, 0f),
+                transformOrigin = TransformOrigin(0.5f, if (expandUpward) 1f else 0f),
                 animationSpec = tween(durationMillis = 170, easing = islandExitEase)
             ) + slideOutVertically(
-                targetOffsetY = { -with(density) { 10.dp.roundToPx() } },
+                targetOffsetY = { slideDir * with(density) { 10.dp.roundToPx() } },
                 animationSpec = tween(durationMillis = 170, easing = islandExitEase)
             ) + fadeOut(tween(durationMillis = 150))
         ) {
             var activeResizeEdge by remember { mutableStateOf<OverlayResizeEdge?>(null) }
             Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.TopCenter
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (fillWindowHeight) Modifier.fillMaxHeight() else Modifier),
+                contentAlignment = if (expandUpward) Alignment.BottomCenter else Alignment.TopCenter
             ) {
+            val cardShape = remember(animatedCornerDp, animatedCornerSmoothing) {
+                SmoothRoundedCornerShape(animatedCornerDp, animatedCornerSmoothing)
+            }
             Surface(
-                shape = RoundedCornerShape(animatedCornerDp),
+                shape = cardShape,
                 color = c.surface.copy(alpha = if (isDark) 0.96f else 0.98f),
-                shadowElevation = 8.dp,
+                shadowElevation = 0.dp,
                 border = BorderStroke(
                     width = if (activeResizeEdge != null && !isPill) 1.2.dp else 0.8.dp,
                     color = if (activeResizeEdge != null && !isPill) c.accent.copy(alpha = 0.55f) else c.borderStrong
@@ -1943,7 +2771,7 @@ private fun FloatingOverlayCardRoot(
                         translationX = effectiveCenterOffsetPx
                         alpha = if (isExpandingToFull) 0.99f else 1f
                     }
-                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .padding(horizontal = 2.dp, vertical = 2.dp)
                     .onGloballyPositioned { coords ->
                         onCardMeasured(coords.size.width, coords.size.height)
                     }
@@ -1979,45 +2807,15 @@ private fun FloatingOverlayCardRoot(
                                 val maxRad = ((minOf(right - left, bottom - top)) * 0.5f).coerceAtLeast(0f)
                                 val rad = (animatedCornerDp.toPx() - inset).coerceIn(0f, maxRad)
                                 if (right - left > 4f && bottom - top > 4f) {
-                                    holdRingPath.reset()
-                                    holdRingPath.moveTo(w * 0.5f, top)
-                                    holdRingPath.lineTo(right - rad, top)
-                                    if (rad > 0.5f) {
-                                        holdRingPath.arcTo(
-                                            rect = Rect(right - 2f * rad, top, right, top + 2f * rad),
-                                            startAngleDegrees = -90f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false
-                                        )
-                                    }
-                                    holdRingPath.lineTo(right, bottom - rad)
-                                    if (rad > 0.5f) {
-                                        holdRingPath.arcTo(
-                                            rect = Rect(right - 2f * rad, bottom - 2f * rad, right, bottom),
-                                            startAngleDegrees = 0f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false
-                                        )
-                                    }
-                                    holdRingPath.lineTo(left + rad, bottom)
-                                    if (rad > 0.5f) {
-                                        holdRingPath.arcTo(
-                                            rect = Rect(left, bottom - 2f * rad, left + 2f * rad, bottom),
-                                            startAngleDegrees = 90f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false
-                                        )
-                                    }
-                                    holdRingPath.lineTo(left, top + rad)
-                                    if (rad > 0.5f) {
-                                        holdRingPath.arcTo(
-                                            rect = Rect(left, top, left + 2f * rad, top + 2f * rad),
-                                            startAngleDegrees = 180f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false
-                                        )
-                                    }
-                                    holdRingPath.close()
+                                    buildSmoothRoundedRectPath(
+                                        path = holdRingPath,
+                                        left = left,
+                                        top = top,
+                                        right = right,
+                                        bottom = bottom,
+                                        radiusPx = rad,
+                                        smoothing = animatedCornerSmoothing
+                                    )
 
                                     holdRingMeasure.setPath(holdRingPath, forceClosed = true)
                                     val totalLen = holdRingMeasure.length
@@ -2037,28 +2835,18 @@ private fun FloatingOverlayCardRoot(
                             }
                         }
                 ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = animatedStartPadDp, end = animatedEndPadDp, bottom = animatedBottomPadDp)
-                ) {
-                    // Clean draggable header bar: instant single-tap toggles collapse/expand, double-tap opens full app, 1s hold closes
+                val headerBar: @Composable () -> Unit = {
+                    // Clean draggable header bar: instant single-tap toggles collapse/expand, double-tap opens full app, hold closes
                     var headerRootOffset by remember { mutableStateOf(Offset.Zero) }
                     val latestOnHeaderTap by rememberUpdatedState(onHeaderTap)
-                    val pillStatusText = when {
-                        snap.isRunning -> snap.shortStatus.ifBlank { trUi("思考中", "Thinking") }
-                        snap.shortStatus == "回答完毕" || snap.shortStatus == "Done" -> snap.shortStatus
-                        else -> trUi("就绪", "Ready")
-                    }
-                    val pillStatusColor = when {
-                        snap.isRunning -> c.accent
-                        snap.shortStatus == "回答完毕" || snap.shortStatus == "Done" -> c.textPrimary
-                        else -> c.textSecondary
-                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = if (isPill) 22.dp else 28.dp)
+                            .then(
+                                if (expandUpward) Modifier.padding(bottom = animatedTopPadDp)
+                                else Modifier.padding(top = animatedTopPadDp)
+                            )
+                            .heightIn(min = if (isPill) 34.dp else 28.dp)
                             .onGloballyPositioned { coords ->
                                 headerRootOffset = coords.positionInRoot()
                             }
@@ -2136,7 +2924,6 @@ private fun FloatingOverlayCardRoot(
                                     }
                                 )
                             }
-                            .padding(top = animatedTopPadDp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -2151,7 +2938,7 @@ private fun FloatingOverlayCardRoot(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            GeminiSparkleIcon(size = if (isPill) 14.5.dp else 16.dp)
+                            GeminiSparkleIcon(size = if (isPill) 17.5.dp else 16.dp)
                         }
                         androidx.compose.animation.AnimatedVisibility(
                             visible = isPill,
@@ -2159,14 +2946,12 @@ private fun FloatingOverlayCardRoot(
                             exit = fadeOut(tween(90)),
                             modifier = Modifier.align(Alignment.CenterEnd)
                         ) {
-                            Text(
-                                text = pillStatusText,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = pillStatusColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(start = 22.dp)
+                            CapsuleStatusIndicator(
+                                isRunning = snap.isRunning,
+                                showDoneCheck = showDoneCheck,
+                                accentColor = c.accent,
+                                idleColor = c.textSecondary.copy(alpha = 0.52f),
+                                doneColor = c.green
                             )
                         }
                         androidx.compose.animation.AnimatedVisibility(
@@ -2183,7 +2968,9 @@ private fun FloatingOverlayCardRoot(
                             )
                         }
                     }
+                }
 
+                val expandedDeck: @Composable () -> Unit = {
                     // Single unified reveal for body + lower deck.
                     // Measuring with screen-height maxHeight breaks ViewRootImpl's WRAP_CONTENT pass-2
                     // AT_MOST(prevMeasH) feedback loop so sibling rows never get squished or snap at the end.
@@ -2204,18 +2991,18 @@ private fun FloatingOverlayCardRoot(
                                         (targetH * morphProgress).roundToInt().coerceIn(0, targetH)
                                     }
                                     layout(placeable.width, shownH) {
-                                        placeable.placeRelative(0, 0)
+                                        val yOffset = if (expandUpward) shownH - targetH else 0
+                                        placeable.placeRelative(0, yOffset)
                                     }
                                 },
-                            contentAlignment = Alignment.TopCenter
+                            contentAlignment = if (expandUpward) Alignment.BottomCenter else Alignment.TopCenter
                         ) {
                         Column(
                             modifier = Modifier
                                 .requiredWidth(contentInnerWidthDp)
                                 .graphicsLayer { alpha = revealContentAlpha }
                         ) {
-                            Spacer(Modifier.height(6.dp))
-                            val sessionPickerListState = rememberLazyListState()
+                            if (!expandUpward) Spacer(Modifier.height(6.dp))
                             val bodyPageState = when {
                                 snap.messages.isNotEmpty() -> 2
                                 snap.isLoadingSession -> 1
@@ -2303,8 +3090,11 @@ private fun FloatingOverlayCardRoot(
                                                         msg = msg,
                                                         canRetry = false,
                                                         onRetry = {},
-                                                        defaultExpandTimeline = true,
-                                                        showActionRow = false
+                                                        defaultExpandTimeline = false,
+                                                        autoExpandThinking = snap.autoExpandThinking,
+                                                        showActionRow = false,
+                                                        executionMode = snap.executionMode,
+                                                        sessionId = snap.currentSessionId
                                                     )
                                                 }
                                             }
@@ -2430,6 +3220,9 @@ private fun FloatingOverlayCardRoot(
                                                         Row(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
+                                                                .animateItem(
+                                                                    placementSpec = spring(dampingRatio = 0.80f, stiffness = 360f)
+                                                                )
                                                                 .clip(RoundedCornerShape(10.dp))
                                                                 .background(
                                                                     if (session.sessionId == snap.currentSessionId) {
@@ -2443,9 +3236,13 @@ private fun FloatingOverlayCardRoot(
                                                                     if (session.sessionId == snap.currentSessionId) c.border else Color.Transparent,
                                                                     RoundedCornerShape(10.dp)
                                                                 )
-                                                                .appleSpringPress(pressedScale = 0.97f) {
-                                                                    onSelectSession(session)
-                                                                }
+                                                                .combinedClickable(
+                                                                    onClick = { onSelectSession(session) },
+                                                                    onLongClick = {
+                                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                        actionSheetSession = session
+                                                                    }
+                                                                )
                                                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                                                             verticalAlignment = Alignment.CenterVertically,
                                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2497,36 +3294,17 @@ private fun FloatingOverlayCardRoot(
                                     }
                                 }
                             }
-                    // Lower deck (tip, attachments, attach menu, bottom action bar) shares the unified reveal above.
-                    // Optional subtle tip (permission / non-Gemini warning / send feedback)
-                    val shownTip = when {
-                        isRecording && dragCancelVoice -> trUi("松开取消录音", "Release to cancel")
-                        isRecording -> trUi(
-                            "正在录音 ${AudioCaptureHelper.formatDuration(elapsedMs)} · ${
-                                if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) "松开发送，上滑取消" else "再点发送"
-                            }",
-                            "Recording ${AudioCaptureHelper.formatDuration(elapsedMs)} · ${
-                                if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) "Release to send, slide up to cancel" else "Tap again to send"
-                            }"
-                        )
-                        voiceStatusTip.isNotBlank() -> voiceStatusTip
-                        isNonGemini -> trUi(
-                            "当前模型可能不支持原生语音，建议切回 Gemini",
-                            "Current model may not support native voice; consider switching to Gemini"
-                        )
-                        else -> ""
-                    }
-                    if (shownTip.isNotBlank()) {
+                    // Lower deck (attachments, attach menu, bottom action bar) shares the unified reveal above.
+                    // Only show the rare non-Gemini voice warning; no mic/send status text rows.
+                    if (isNonGemini) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = shownTip,
+                            text = trUi(
+                                "当前模型可能不支持原生语音，建议切回 Gemini",
+                                "Current model may not support native voice; consider switching to Gemini"
+                            ),
                             fontSize = 10.5.sp,
-                            color = when {
-                                isRecording && dragCancelVoice -> c.red
-                                isRecording -> c.accent
-                                isNonGemini -> c.amber
-                                else -> c.textMuted
-                            },
+                            color = c.amber,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(start = 4.dp)
@@ -2844,37 +3622,45 @@ private fun FloatingOverlayCardRoot(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    val pulseScale by animateFloatAsState(
-                                        targetValue = if (isRecording) 1f + amplitude * 0.08f else 1f,
-                                        animationSpec = tween(90),
-                                        label = "voicePulse"
+                                    val voiceBg by androidx.compose.animation.animateColorAsState(
+                                        targetValue = when {
+                                            isRecording && dragCancelVoice -> c.redBg
+                                            isRecording -> c.accentContainer
+                                            else -> c.surfaceElevated
+                                        },
+                                        animationSpec = tween(160),
+                                        label = "voiceBg"
                                     )
-                                    val voiceBg = when {
-                                        isRecording && dragCancelVoice -> c.redBg
-                                        isRecording -> c.accentContainer
-                                        else -> c.surfaceElevated
-                                    }
-                                    val voiceTint = when {
-                                        isRecording && dragCancelVoice -> c.red
-                                        isRecording -> c.onAccentContainer
-                                        else -> c.textPrimary
-                                    }
-                                    val voiceBorder = when {
-                                        isRecording && dragCancelVoice -> c.red.copy(alpha = 0.6f)
-                                        isRecording -> c.accent
-                                        else -> c.border
-                                    }
+                                    val voiceTint by androidx.compose.animation.animateColorAsState(
+                                        targetValue = when {
+                                            isRecording && dragCancelVoice -> c.red
+                                            isRecording -> c.onAccentContainer
+                                            else -> c.textPrimary
+                                        },
+                                        animationSpec = tween(160),
+                                        label = "voiceTint"
+                                    )
+                                    val voiceBorder by androidx.compose.animation.animateColorAsState(
+                                        targetValue = when {
+                                            isRecording && dragCancelVoice -> c.red.copy(alpha = 0.6f)
+                                            isRecording -> c.accent
+                                            else -> c.border
+                                        },
+                                        animationSpec = tween(160),
+                                        label = "voiceBorder"
+                                    )
 
                                     if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) {
                                         val cancelThresholdPx = with(density) { 48.dp.toPx() }
-                                        Row(
+                                        val holdContentState = when {
+                                            !isRecording -> 0
+                                            dragCancelVoice -> 2
+                                            else -> 1
+                                        }
+                                        Box(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(38.dp)
-                                                .graphicsLayer {
-                                                    scaleX = pulseScale
-                                                    scaleY = pulseScale
-                                                }
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(voiceBg)
                                                 .border(0.9.dp, voiceBorder, RoundedCornerShape(999.dp))
@@ -2902,27 +3688,80 @@ private fun FloatingOverlayCardRoot(
                                                         }
                                                     }
                                                 },
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center
+                                            contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(
-                                                imageVector = if (isRecording && dragCancelVoice) Icons.Rounded.Close else Icons.Rounded.Mic,
-                                                contentDescription = trUi("按住说话", "Hold to talk"),
-                                                tint = voiceTint,
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = when {
-                                                    isRecording && dragCancelVoice -> trUi("松开取消", "Release to cancel")
-                                                    isRecording -> trUi("正在听 · ${AudioCaptureHelper.formatDuration(elapsedMs)}", "Listening · ${AudioCaptureHelper.formatDuration(elapsedMs)}")
-                                                    else -> trUi("按住说话", "Hold to talk")
+                                            AnimatedContent(
+                                                targetState = holdContentState,
+                                                transitionSpec = {
+                                                    (fadeIn(tween(140)) + scaleIn(
+                                                        initialScale = 0.92f,
+                                                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f)
+                                                    )) togetherWith (fadeOut(tween(100)) + scaleOut(
+                                                        targetScale = 0.94f,
+                                                        animationSpec = tween(100)
+                                                    ))
                                                 },
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = voiceTint,
-                                                maxLines = 1
-                                            )
+                                                label = "holdVoiceContent"
+                                            ) { mode ->
+                                                when (mode) {
+                                                    1 -> Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.Center
+                                                    ) {
+                                                        VoiceAmplitudeWaveform(
+                                                            amplitude = amplitude,
+                                                            tint = voiceTint
+                                                        )
+                                                        Spacer(Modifier.width(8.dp))
+                                                        Text(
+                                                            text = AudioCaptureHelper.formatDuration(elapsedMs),
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            color = voiceTint,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                    2 -> Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Close,
+                                                            contentDescription = trUi("松开取消", "Release to cancel"),
+                                                            tint = voiceTint,
+                                                            modifier = Modifier.size(17.dp)
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text(
+                                                            text = trUi("松开取消", "Release to cancel"),
+                                                            fontSize = 12.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = voiceTint,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                    else -> Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Mic,
+                                                            contentDescription = trUi("按住说话", "Hold to talk"),
+                                                            tint = voiceTint,
+                                                            modifier = Modifier.size(17.dp)
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text(
+                                                            text = trUi("按住说话", "Hold to talk"),
+                                                            fontSize = 12.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = voiceTint,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     } else {
                                         // TAP_TO_TOGGLE
@@ -2938,41 +3777,79 @@ private fun FloatingOverlayCardRoot(
                                                 Icon(Icons.Rounded.Close, contentDescription = trUi("取消录音", "Cancel recording"), tint = c.red, modifier = Modifier.size(18.dp))
                                             }
                                         }
-                                        Row(
+                                        Box(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(38.dp)
-                                                .graphicsLayer {
-                                                    scaleX = pulseScale
-                                                    scaleY = pulseScale
-                                                }
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(voiceBg)
                                                 .border(0.9.dp, voiceBorder, RoundedCornerShape(999.dp))
                                                 .clickable {
                                                     if (isRecording) finishAndSendVoice() else startVoice()
                                                 },
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center
+                                            contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(
-                                                imageVector = if (isRecording) Icons.Rounded.ArrowUpward else Icons.Rounded.Mic,
-                                                contentDescription = if (isRecording) trUi("结束并发送", "Stop and send") else trUi("点击说话", "Tap to talk"),
-                                                tint = voiceTint,
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = if (isRecording) {
-                                                    trUi("发送语音 · ${AudioCaptureHelper.formatDuration(elapsedMs)}", "Send voice · ${AudioCaptureHelper.formatDuration(elapsedMs)}")
-                                                } else {
-                                                    trUi("点击说话", "Tap to talk")
+                                            AnimatedContent(
+                                                targetState = isRecording,
+                                                transitionSpec = {
+                                                    (fadeIn(tween(140)) + scaleIn(
+                                                        initialScale = 0.92f,
+                                                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f)
+                                                    )) togetherWith (fadeOut(tween(100)) + scaleOut(
+                                                        targetScale = 0.94f,
+                                                        animationSpec = tween(100)
+                                                    ))
                                                 },
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = voiceTint,
-                                                maxLines = 1
-                                            )
+                                                label = "tapVoiceContent"
+                                            ) { rec ->
+                                                if (rec) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.Center
+                                                    ) {
+                                                        VoiceAmplitudeWaveform(
+                                                            amplitude = amplitude,
+                                                            tint = voiceTint
+                                                        )
+                                                        Spacer(Modifier.width(8.dp))
+                                                        Text(
+                                                            text = AudioCaptureHelper.formatDuration(elapsedMs),
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            color = voiceTint,
+                                                            maxLines = 1
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.ArrowUpward,
+                                                            contentDescription = trUi("结束并发送", "Stop and send"),
+                                                            tint = voiceTint,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                } else {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Mic,
+                                                            contentDescription = trUi("点击说话", "Tap to talk"),
+                                                            tint = voiceTint,
+                                                            modifier = Modifier.size(17.dp)
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text(
+                                                            text = trUi("点击说话", "Tap to talk"),
+                                                            fontSize = 12.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = voiceTint,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -3006,8 +3883,29 @@ private fun FloatingOverlayCardRoot(
                             }
                         }
                     }
+                            if (expandUpward) Spacer(Modifier.height(6.dp))
                         }
                         }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (expandUpward) {
+                                Modifier.padding(start = animatedStartPadDp, end = animatedEndPadDp, top = animatedBottomPadDp)
+                            } else {
+                                Modifier.padding(start = animatedStartPadDp, end = animatedEndPadDp, bottom = animatedBottomPadDp)
+                            }
+                        )
+                ) {
+                    if (expandUpward) {
+                        expandedDeck()
+                        headerBar()
+                    } else {
+                        headerBar()
+                        expandedDeck()
                     }
                 }
 
@@ -3059,68 +3957,516 @@ private fun FloatingOverlayCardRoot(
                                     content = content
                                 )
                             }
-                            // Bottom edge grabber (interactive)
-                            ResizeHandle(
-                                edge = OverlayResizeEdge.BOTTOM,
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 28.dp)
-                                    .height(14.dp)
-                            ) {
-                                Box(
+                            if (expandUpward) {
+                                // Top edge grabber (interactive)
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.TOP,
                                     modifier = Modifier
-                                        .graphicsLayer { alpha = grabberAlpha }
-                                        .width(38.dp)
-                                        .height(3.5.dp)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(handleColor)
+                                        .align(Alignment.TopCenter)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 28.dp)
+                                        .height(14.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .graphicsLayer { alpha = grabberAlpha }
+                                            .width(38.dp)
+                                            .height(3.5.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(handleColor)
+                                    )
+                                }
+                                // Left edge resize strip
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.LEFT,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .width(12.dp)
+                                        .fillMaxHeight()
+                                        .padding(top = 22.dp, bottom = 42.dp)
+                                )
+                                // Right edge resize strip
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.RIGHT,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .width(12.dp)
+                                        .fillMaxHeight()
+                                        .padding(top = 22.dp, bottom = 42.dp)
+                                )
+                                // Top-left diagonal corner
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.TOP_LEFT,
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .size(24.dp)
+                                )
+                                // Top-right diagonal corner
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.TOP_RIGHT,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(24.dp)
+                                )
+                            } else {
+                                // Bottom edge grabber (interactive)
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.BOTTOM,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 28.dp)
+                                        .height(14.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .graphicsLayer { alpha = grabberAlpha }
+                                            .width(38.dp)
+                                            .height(3.5.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(handleColor)
+                                    )
+                                }
+                                // Left edge resize strip
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.LEFT,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .width(12.dp)
+                                        .fillMaxHeight()
+                                        .padding(top = 42.dp, bottom = 22.dp)
+                                )
+                                // Right edge resize strip
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.RIGHT,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .width(12.dp)
+                                        .fillMaxHeight()
+                                        .padding(top = 42.dp, bottom = 22.dp)
+                                )
+                                // Bottom-left diagonal corner
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.BOTTOM_LEFT,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .size(24.dp)
+                                )
+                                // Bottom-right diagonal corner
+                                ResizeHandle(
+                                    edge = OverlayResizeEdge.BOTTOM_RIGHT,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(24.dp)
                                 )
                             }
-                            // Left edge resize strip
-                            ResizeHandle(
-                                edge = OverlayResizeEdge.LEFT,
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .width(12.dp)
-                                    .fillMaxHeight()
-                                    .padding(top = 42.dp, bottom = 22.dp)
-                            )
-                            // Right edge resize strip
-                            ResizeHandle(
-                                edge = OverlayResizeEdge.RIGHT,
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .width(12.dp)
-                                    .fillMaxHeight()
-                                    .padding(top = 42.dp, bottom = 22.dp)
-                            )
-                            // Bottom-left diagonal corner
-                            ResizeHandle(
-                                edge = OverlayResizeEdge.BOTTOM_LEFT,
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .size(24.dp)
-                            )
-                            // Bottom-right diagonal corner
-                            ResizeHandle(
-                                edge = OverlayResizeEdge.BOTTOM_RIGHT,
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .size(24.dp)
-                            )
                         } else {
                             // Fading-out grabber pill without touch interception while collapsing
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 5.dp)
+                                    .align(if (expandUpward) Alignment.TopCenter else Alignment.BottomCenter)
+                                    .then(
+                                        if (expandUpward) Modifier.padding(top = 5.dp)
+                                        else Modifier.padding(bottom = 5.dp)
+                                    )
                                     .graphicsLayer { alpha = grabberAlpha }
                                     .width(38.dp)
                                     .height(3.5.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(handleColor)
                             )
+                        }
+                    }
+                }
+
+                // Compact in-card session action menu (TYPE_ACCESSIBILITY_OVERLAY cannot host Window Dialogs).
+                val showActionSheet = isExpanded && actionSheetSession != null
+                AnimatedVisibility(
+                    visible = showActionSheet,
+                    enter = fadeIn(tween(130)),
+                    exit = fadeOut(tween(100)),
+                    modifier = Modifier.matchParentSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.36f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { actionSheetSession = null }
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showActionSheet,
+                    enter = scaleIn(
+                        initialScale = 0.88f,
+                        animationSpec = AgyMotion.ApplePopupScaleSpring
+                    ) + fadeIn(tween(130)),
+                    exit = scaleOut(
+                        targetScale = 0.92f,
+                        animationSpec = tween(110, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f))
+                    ) + fadeOut(tween(100)),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    val sess = actionSheetSession ?: cachedActionSession
+                    if (sess != null) {
+                        Column(
+                            modifier = Modifier
+                                .width(172.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(c.surface)
+                                .border(0.75.dp, c.borderStrong, RoundedCornerShape(16.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {}
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val pinning = !sess.isPinned
+                                        actionSheetSession = null
+                                        onTogglePinSession(sess.sessionId)
+                                        if (pinning) {
+                                            scope.launch {
+                                                delay(90L)
+                                                var guard = 0
+                                                while (sessionPickerListState.canScrollBackward && guard < 4) {
+                                                    guard++
+                                                    val approxPx = sessionPickerListState.firstVisibleItemScrollOffset.toFloat() +
+                                                        (sessionPickerListState.firstVisibleItemIndex.coerceAtLeast(0) * 180f).coerceAtLeast(240f)
+                                                    val durationMs = (360 + (approxPx / 12f).toInt()).coerceIn(360, 560)
+                                                    sessionPickerListState.animateScrollBy(
+                                                        value = -approxPx,
+                                                        animationSpec = tween(
+                                                            durationMillis = durationMs,
+                                                            easing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PushPin,
+                                    contentDescription = null,
+                                    tint = c.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (sess.isPinned) trUi("取消置顶", "Unpin") else trUi("置顶对话", "Pin chat"),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.textPrimary
+                                )
+                            }
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = c.border,
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        actionSheetSession = null
+                                        renameTargetSession = sess
+                                        onKeyboardFocusChange(true)
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = null,
+                                    tint = c.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = trUi("重命名", "Rename"),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.textPrimary
+                                )
+                            }
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = c.border,
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        actionSheetSession = null
+                                        deleteTargetSession = sess
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = c.red,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = trUi("删除对话", "Delete chat"),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.red
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // In-card rename dialog
+                val showRenameDialog = isExpanded && renameTargetSession != null
+                AnimatedVisibility(
+                    visible = showRenameDialog,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier.matchParentSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.56f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                renameTargetSession = null
+                                onKeyboardFocusChange(false)
+                            }
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showRenameDialog,
+                    enter = scaleIn(
+                        initialScale = 0.90f,
+                        animationSpec = AgyMotion.ApplePopupScaleSpring
+                    ) + fadeIn(tween(140)),
+                    exit = scaleOut(
+                        targetScale = 0.92f,
+                        animationSpec = tween(110)
+                    ) + fadeOut(tween(110)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 18.dp)
+                ) {
+                    val sess = renameTargetSession ?: cachedRenameSession
+                    if (sess != null) {
+                        var renameFieldValue by remember(sess.sessionId) {
+                            mutableStateOf(TextFieldValue(sess.title, TextRange(sess.title.length)))
+                        }
+                        val submitRename = {
+                            onRenameSession(sess.sessionId, renameFieldValue.text)
+                            renameTargetSession = null
+                            onKeyboardFocusChange(false)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 268.dp)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(c.surface)
+                                .border(0.8.dp, c.borderStrong, RoundedCornerShape(18.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {}
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = trUi("重命名对话", "Rename conversation"),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(c.surfaceElevated)
+                                    .border(0.9.dp, c.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                AnimatedCaretTextField(
+                                    value = renameFieldValue,
+                                    onValueChange = { renameFieldValue = it },
+                                    textStyle = TextStyle(
+                                        color = c.textPrimary,
+                                        fontSize = 13.5.sp
+                                    ),
+                                    cursorColor = c.accent,
+                                    maxLines = 1,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = { submitRename() }),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(renameFocusRequester),
+                                    placeholder = {
+                                        Text(
+                                            text = trUi("输入新标题", "Enter title"),
+                                            fontSize = 13.sp,
+                                            color = c.textMuted
+                                        )
+                                    }
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .appleSpringPress(pressedScale = 0.94f) {
+                                            renameTargetSession = null
+                                            onKeyboardFocusChange(false)
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = trUi("取消", "Cancel"),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.textSecondary
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent)
+                                        .appleSpringPress(pressedScale = 0.94f) { submitRename() }
+                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = trUi("保存", "Save"),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.onAccent
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // In-card delete confirmation dialog
+                val showDeleteDialog = isExpanded && deleteTargetSession != null
+                AnimatedVisibility(
+                    visible = showDeleteDialog,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier.matchParentSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.56f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { deleteTargetSession = null }
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showDeleteDialog,
+                    enter = scaleIn(
+                        initialScale = 0.90f,
+                        animationSpec = AgyMotion.ApplePopupScaleSpring
+                    ) + fadeIn(tween(140)),
+                    exit = scaleOut(
+                        targetScale = 0.92f,
+                        animationSpec = tween(110)
+                    ) + fadeOut(tween(110)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 18.dp)
+                ) {
+                    val sess = deleteTargetSession ?: cachedDeleteSession
+                    if (sess != null) {
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 268.dp)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(c.surface)
+                                .border(0.8.dp, c.borderStrong, RoundedCornerShape(18.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {}
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = trUi("删除对话", "Delete conversation"),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary
+                            )
+                            Text(
+                                text = trUi(
+                                    "确定要删除「${sess.title}」吗？该对话的本地记录也会一并清除。",
+                                    "Delete \"${sess.title}\"? Local history for this conversation will also be removed."
+                                ),
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = c.textSecondary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .appleSpringPress(pressedScale = 0.94f) {
+                                            deleteTargetSession = null
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = trUi("取消", "Cancel"),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.textSecondary
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.redBg)
+                                        .appleSpringPress(pressedScale = 0.94f) {
+                                            onDeleteSession(sess.sessionId)
+                                            deleteTargetSession = null
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = trUi("删除", "Delete"),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = c.red
+                                    )
+                                }
+                            }
                         }
                     }
                 }

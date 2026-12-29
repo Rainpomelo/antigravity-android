@@ -29,6 +29,7 @@ data class LiveTaskSnapshot(
     val executionMode: ExecutionMode = ExecutionMode.NORMAL,
     val overlayConflictMode: OverlayConflictMode = OverlayConflictMode.PASSTHROUGH,
     val voiceTriggerMode: VoiceTriggerMode = VoiceTriggerMode.HOLD_TO_TALK,
+    val autoExpandThinking: Boolean = false,
     val activeModelName: String = "",
     val overlayFeedback: String = "",
     val sessions: List<SessionSummary> = emptyList(),
@@ -75,13 +76,15 @@ object LiveTaskStateHolder {
         executionMode: ExecutionMode,
         conflictMode: OverlayConflictMode,
         voiceTriggerMode: VoiceTriggerMode,
-        activeModelName: String = _state.value.activeModelName
+        activeModelName: String = _state.value.activeModelName,
+        autoExpandThinking: Boolean = _state.value.autoExpandThinking
     ) {
         _state.update { cur ->
             if (cur.executionMode == executionMode &&
                 cur.overlayConflictMode == conflictMode &&
                 cur.voiceTriggerMode == voiceTriggerMode &&
-                cur.activeModelName == activeModelName
+                cur.activeModelName == activeModelName &&
+                cur.autoExpandThinking == autoExpandThinking
             ) {
                 cur
             } else {
@@ -89,7 +92,8 @@ object LiveTaskStateHolder {
                     executionMode = executionMode,
                     overlayConflictMode = conflictMode,
                     voiceTriggerMode = voiceTriggerMode,
-                    activeModelName = activeModelName
+                    activeModelName = activeModelName,
+                    autoExpandThinking = autoExpandThinking
                 )
             }
         }
@@ -114,6 +118,7 @@ object LiveTaskStateHolder {
             executionMode = prev.executionMode,
             overlayConflictMode = prev.overlayConflictMode,
             voiceTriggerMode = prev.voiceTriggerMode,
+            autoExpandThinking = prev.autoExpandThinking,
             activeModelName = prev.activeModelName,
             sessions = prev.sessions,
             currentSessionId = prev.currentSessionId,
@@ -250,6 +255,7 @@ object LiveTaskStateHolder {
                 executionMode = cur.executionMode,
                 overlayConflictMode = cur.overlayConflictMode,
                 voiceTriggerMode = cur.voiceTriggerMode,
+                autoExpandThinking = cur.autoExpandThinking,
                 activeModelName = cur.activeModelName,
                 sessions = cur.sessions,
                 currentSessionId = cur.currentSessionId,

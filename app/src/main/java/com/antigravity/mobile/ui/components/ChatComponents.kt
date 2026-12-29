@@ -261,10 +261,16 @@ fun UserMessageBubble(
     val previewController = LocalMediaPreviewState.current
     val isEn = isAppEn()
     var localPreviewIndex by remember { mutableIntStateOf(-1) }
-    val allMediaItems = remember(msg.imagePreviews, msg.videoPreviews, isEn) {
+    val allMediaItems = remember(msg.imagePreviews, msg.imageFromGallery, msg.videoPreviews, isEn) {
         buildList {
             msg.imagePreviews.forEachIndexed { idx, bytes ->
-                add(MediaPreviewItem.ImageBytes(bytes = bytes, title = if (isEn) "Image ${idx + 1}" else "图片 ${idx + 1}"))
+                add(
+                    MediaPreviewItem.ImageBytes(
+                        bytes = bytes,
+                        title = if (isEn) "Image ${idx + 1}" else "图片 ${idx + 1}",
+                        alreadyInGallery = msg.imageFromGallery.getOrElse(idx) { true }
+                    )
+                )
             }
             msg.videoPreviews.forEach { vid ->
                 add(
@@ -272,7 +278,8 @@ fun UserMessageBubble(
                         pathOrUri = vid.uri,
                         title = vid.displayName.ifBlank { vid.uri.substringAfterLast('/') },
                         mimeType = vid.mimeType,
-                        requiresRootCopy = vid.requiresRootCopy
+                        requiresRootCopy = vid.requiresRootCopy,
+                        alreadyInGallery = vid.fromGallery
                     )
                 )
             }

@@ -93,14 +93,10 @@ class AgyEngineService : Service() {
                 hasUnviewedCompletedReply = false
                 syncIdleIslandState()
                 onTaskCancelRequested?.invoke()
-                if (phoneControlServer?.hasActiveVirtualDisplay() == true) {
+                val activeServer = phoneControlServer
+                if (activeServer?.hasActiveVirtualDisplay() == true) {
                     Thread {
-                        runCatching {
-                            ProcessBuilder(
-                                "/system/bin/su", "-c",
-                                "/data/adb/agy-root/bin/phone-ctl vd to-front; /data/adb/agy-root/bin/phone-ctl vd stop"
-                            ).start().waitFor()
-                        }
+                        runCatching { activeServer.moveVdToFront(stopVd = true) }
                     }.start()
                 }
                 return START_NOT_STICKY
@@ -680,6 +676,9 @@ class AgyEngineService : Service() {
         var onRemoveAttachedFileRequested: ((Int) -> Unit)? = null
         var onSelectSessionRequested: ((SessionSummary) -> Unit)? = null
         var onExitSessionRequested: (() -> Unit)? = null
+        var onTogglePinSessionRequested: ((String) -> Unit)? = null
+        var onRenameSessionRequested: ((String, String) -> Unit)? = null
+        var onDeleteSessionRequested: ((String) -> Unit)? = null
 
         fun selectSessionFromOverlay(session: SessionSummary) {
             onSelectSessionRequested?.invoke(session)
@@ -687,6 +686,18 @@ class AgyEngineService : Service() {
 
         fun exitSessionFromOverlay() {
             onExitSessionRequested?.invoke()
+        }
+
+        fun togglePinSessionFromOverlay(sessionId: String) {
+            onTogglePinSessionRequested?.invoke(sessionId)
+        }
+
+        fun renameSessionFromOverlay(sessionId: String, newTitle: String) {
+            onRenameSessionRequested?.invoke(sessionId, newTitle)
+        }
+
+        fun deleteSessionFromOverlay(sessionId: String) {
+            onDeleteSessionRequested?.invoke(sessionId)
         }
 
         fun setMainForeground(context: Context, inForeground: Boolean) {

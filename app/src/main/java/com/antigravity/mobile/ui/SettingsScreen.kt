@@ -136,6 +136,7 @@ fun SettingsScreen(
     onToggleAlwaysShowFloatingCapsule: (Boolean) -> Unit = {},
     onToggleFastControlUseDirectApi: (Boolean) -> Unit = {},
     onToggleShowControlPointer: (Boolean) -> Unit = {},
+    onTogglePreferBackgroundVd: (Boolean) -> Unit = {},
     onFastControlModelChange: (String) -> Unit = {},
     onFastControlDirectApiModelChange: (String) -> Unit = {},
     onTestFastControlLatency: (String, Boolean, String, (FastPhoneExecutor.LatencyTestResult) -> Unit) -> Unit = { _, _, _, _ -> },
@@ -510,6 +511,8 @@ fun SettingsScreen(
                         onToggleFastControlUseDirectApi = onToggleFastControlUseDirectApi,
                         showControlPointer = uiState.showControlPointer,
                         onToggleShowControlPointer = onToggleShowControlPointer,
+                        preferBackgroundVd = uiState.preferBackgroundVd,
+                        onTogglePreferBackgroundVd = onTogglePreferBackgroundVd,
                         fastControlModel = uiState.fastControlModel,
                         onFastControlModelChange = onFastControlModelChange,
                         fastControlDirectApiModel = uiState.fastControlDirectApiModel,
@@ -1019,6 +1022,8 @@ private fun GeneralTab(
     onToggleFastControlUseDirectApi: (Boolean) -> Unit,
     showControlPointer: Boolean,
     onToggleShowControlPointer: (Boolean) -> Unit,
+    preferBackgroundVd: Boolean,
+    onTogglePreferBackgroundVd: (Boolean) -> Unit,
     fastControlModel: String,
     onFastControlModelChange: (String) -> Unit,
     fastControlDirectApiModel: String,
@@ -1331,6 +1336,15 @@ private fun GeneralTab(
                     checked = showControlPointer,
                     onCheckedChange = onToggleShowControlPointer
                 )
+                if (isRootMode) {
+                    Hairline()
+                    SettingToggleRow(
+                        title = trUi("优先后台虚拟屏", "Prefer Background Virtual Display"),
+                        subtitle = trUi("ROOT 模式下默认在静音虚拟屏控机，不打断主屏；关闭时仅在明确要求后台时启用", "Default to a muted virtual display in ROOT mode; when off, only used when requested"),
+                        checked = preferBackgroundVd,
+                        onCheckedChange = onTogglePreferBackgroundVd
+                    )
+                }
                 Hairline()
                 SettingToggleRow(
                     title = trUi("显示上下文占用", "Show Context Meter"),

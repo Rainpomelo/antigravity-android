@@ -5,17 +5,20 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -61,6 +64,20 @@ class AgyAccessibilityService : AccessibilityService() {
             uiEventSeq.incrementAndGet()
             synchronized(uiEventMonitor) {
                 uiEventMonitor.notifyAll()
+            }
+            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg.isNotEmpty()) {
+                val cb = onMainDisplayPackageChanged
+                if (cb != null) {
+                    val onMain = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val evDisplay = runCatching { event.displayId }.getOrDefault(Display.DEFAULT_DISPLAY)
+                        evDisplay == Display.DEFAULT_DISPLAY
+                    } else {
+                        currentFocusPackage(Display.DEFAULT_DISPLAY) == pkg
+                    }
+                    if (onMain) {
+                        runCatching { cb.invoke(pkg) }
+                    }
+                }
             }
         }
     }
@@ -145,7 +162,8 @@ class AgyAccessibilityService : AccessibilityService() {
         quietMs: Long = 220L,
         maxWaitMs: Long = 2600L,
         initialChangeWaitMs: Long = 1600L,
-        minLabeledNodes: Int = 5
+        minLabeledNodes: Int = 5,
+        displayId: Int = 0
     ): Long {
         val start = SystemClock.uptimeMillis()
         val limit = maxWaitMs.coerceIn(400L, 4500L)
@@ -162,7 +180,7 @@ class AgyAccessibilityService : AccessibilityService() {
             if (!sawTransition) {
                 val seqAdvanced = uiEventSeq.get() > sinceSeq
                 val pkgChanged = prev.isNotEmpty() && runCatching {
-                    val curPkg = currentFocusPackage().orEmpty()
+                    val curPkg = currentFocusPackage(displayId).orEmpty()
                     curPkg.isNotEmpty() && curPkg != prev
                 }.getOrDefault(false)
                 if (pkgChanged || (seqAdvanced && (prev.isEmpty() || (now - start) >= 700L))) {
@@ -178,7 +196,7 @@ class AgyAccessibilityService : AccessibilityService() {
             } else {
                 val idleFor = now - lastUiEventUptimeMs.get()
                 if (idleFor >= quiet && (now - start) >= 300L) {
-                    if (minLabeledNodes <= 0 || countLabeledVisibleNodes(minLabeledNodes) >= minLabeledNodes) {
+                    if (minLabeledNodes <= 0 || countLabeledVisibleNodes(minLabeledNodes, displayId) >= minLabeledNodes) {
                         return (now - start).coerceAtLeast(0L)
                     }
                     // Still on a blank splash / loading spinner: wait briefly for real content
@@ -241,8 +259,31 @@ class AgyAccessibilityService : AccessibilityService() {
         return floatingOverlay?.setPassthrough(enable, hideVisual) ?: false
     }
 
-    @Volatile
-    private var lastTreeNodes: List<AccessibilityNodeInfo> = emptyList()
+    private val lastTreeNodesByDisplay = ConcurrentHashMap<Int, List<AccessibilityNodeInfo>>()
+
+    private fun getDisplayBounds(displayId: Int): Pair<Int, Int> {
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            val dm = resources.displayMetrics
+            return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+        }
+        val dMgr = getSystemService(DisplayManager::class.java)
+        val disp = runCatching { dMgr?.getDisplay(displayId) }.getOrNull()
+        if (disp != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val mode = runCatching { disp.mode }.getOrNull()
+                if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                    return mode.physicalWidth to mode.physicalHeight
+                }
+            }
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            runCatching { disp.getRealMetrics(metrics) }
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                return metrics.widthPixels to metrics.heightPixels
+            }
+        }
+        return 4096 to 4096
+    }
 
     private fun getWindowsForDisplay(displayId: Int): List<AccessibilityWindowInfo> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -277,7 +318,7 @@ class AgyAccessibilityService : AccessibilityService() {
     fun dumpTree(displayId: Int, includeOverlay: Boolean = false): String {
         val roots = getRootsForDisplay(displayId, includeOverlay)
         if (roots.isEmpty()) {
-            lastTreeNodes = emptyList()
+            lastTreeNodesByDisplay[displayId] = emptyList()
             return ""
         }
 
@@ -285,9 +326,7 @@ class AgyAccessibilityService : AccessibilityService() {
         val capturedNodes = mutableListOf<AccessibilityNodeInfo>()
         val seenEmpty = HashSet<String>()
         val rect = Rect()
-        val dm = resources.displayMetrics
-        val maxScreenW = dm.widthPixels.coerceAtLeast(1)
-        val maxScreenH = dm.heightPixels.coerceAtLeast(1)
+        val (maxScreenW, maxScreenH) = getDisplayBounds(displayId)
 
         fun shortRoleTag(className: CharSequence?): String {
             val cls = className?.toString().orEmpty()
@@ -383,13 +422,13 @@ class AgyAccessibilityService : AccessibilityService() {
         }
 
         roots.forEach { visit(it) }
-        lastTreeNodes = capturedNodes
+        lastTreeNodesByDisplay[displayId] = capturedNodes
         return lines.joinToString("\n")
     }
 
-    fun currentFocusPackage(): String? = runCatching {
-        getRootsForDisplay(0, includeOverlay = false).firstOrNull()?.packageName?.toString()
-            ?: rootInActiveWindow?.packageName?.toString()
+    fun currentFocusPackage(displayId: Int = 0): String? = runCatching {
+        getRootsForDisplay(displayId, includeOverlay = false).firstOrNull()?.packageName?.toString()
+            ?: if (displayId == 0) rootInActiveWindow?.packageName?.toString() else null
     }.getOrNull()
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -450,8 +489,8 @@ class AgyAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun getNodeCenter(index: Int): Pair<Int, Int>? {
-        val node = lastTreeNodes.getOrNull(index) ?: return null
+    fun getNodeCenter(index: Int, displayId: Int = 0): Pair<Int, Int>? {
+        val node = lastTreeNodesByDisplay[displayId]?.getOrNull(index) ?: return null
         runCatching { node.refresh() }
         val r = Rect()
         node.getBoundsInScreen(r)
@@ -473,9 +512,7 @@ class AgyAccessibilityService : AccessibilityService() {
         val roots = getRootsForDisplay(displayId, includeOverlay = false)
         if (roots.isEmpty()) return null
 
-        val dm = resources.displayMetrics
-        val maxScreenW = dm.widthPixels.coerceAtLeast(1)
-        val maxScreenH = dm.heightPixels.coerceAtLeast(1)
+        val (maxScreenW, maxScreenH) = getDisplayBounds(displayId)
         val tmpRect = Rect()
 
         var bestNode: AccessibilityNodeInfo? = null
@@ -580,8 +617,8 @@ class AgyAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun clickNode(index: Int): Pair<Boolean, String> {
-        val raw = lastTreeNodes.getOrNull(index)
+    fun clickNode(index: Int, displayId: Int = 0): Pair<Boolean, String> {
+        val raw = lastTreeNodesByDisplay[displayId]?.getOrNull(index)
             ?: return false to AppI18n.tr(
                 "无效控件编号 [$index]，请先执行 phone-ctl tree 获取最新编号",
                 "Invalid node index [$index]. Run phone-ctl tree first to get fresh indices."
@@ -599,9 +636,9 @@ class AgyAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun scrollNode(index: Int, forward: Boolean): Pair<Boolean, String> {
+    fun scrollNode(index: Int, forward: Boolean, displayId: Int = 0): Pair<Boolean, String> {
         val scrollable = if (index >= 0) {
-            val raw = lastTreeNodes.getOrNull(index)
+            val raw = lastTreeNodesByDisplay[displayId]?.getOrNull(index)
                 ?: return false to AppI18n.tr(
                     "无效控件编号 [$index]，请先执行 phone-ctl tree 获取最新编号",
                     "Invalid node index [$index]. Run phone-ctl tree first to get fresh indices."
@@ -610,7 +647,7 @@ class AgyAccessibilityService : AccessibilityService() {
             findAncestor(raw, maxDepth = 8) { it.isScrollable }
                 ?: findFirstNodeMatching(raw) { it.isScrollable }
         } else {
-            getRootsForDisplay(0, includeOverlay = false).firstNotNullOfOrNull { root ->
+            getRootsForDisplay(displayId, includeOverlay = false).firstNotNullOfOrNull { root ->
                 findFirstNodeMatching(root) { it.isScrollable }
             }
         } ?: return false to AppI18n.tr("未找到可滚动容器", "No scrollable container found")
@@ -631,8 +668,8 @@ class AgyAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun inputTextToNode(index: Int, text: String): Pair<Boolean, String> {
-        val raw = lastTreeNodes.getOrNull(index)
+    fun inputTextToNode(index: Int, text: String, displayId: Int = 0): Pair<Boolean, String> {
+        val raw = lastTreeNodesByDisplay[displayId]?.getOrNull(index)
             ?: return false to AppI18n.tr("无效控件编号 [$index]", "Invalid node index [$index]")
         runCatching { raw.refresh() }
         val target = if (raw.isEditable) {
@@ -674,6 +711,7 @@ class AgyAccessibilityService : AccessibilityService() {
         val latch = CountDownLatch(1)
         var completed = false
         val dispatchBlock = Runnable {
+            FloatingOverlayManager.markAutomatedTouch()
             val ok = runCatching {
                 dispatchGesture(
                     gesture,
@@ -721,14 +759,14 @@ class AgyAccessibilityService : AccessibilityService() {
         return dispatchStroke(path, durationMs)
     }
 
-    fun performKey(key: String): Pair<Boolean, String> {
+    fun performKey(key: String, displayId: Int = 0): Pair<Boolean, String> {
         return when (key.lowercase()) {
             "back" -> performGlobalAction(GLOBAL_ACTION_BACK) to "ok"
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME) to "ok"
             "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS) to "ok"
             "enter" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val roots = getRootsForDisplay(0)
+                    val roots = getRootsForDisplay(displayId)
                     for (root in roots) {
                         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                         if (focused != null && focused.isVisibleToUser &&
@@ -744,7 +782,7 @@ class AgyAccessibilityService : AccessibilityService() {
                 )
             }
             "del" -> {
-                for (target in findEditableTargets(0)) {
+                for (target in findEditableTargets(displayId)) {
                     val cur = target.text?.toString().orEmpty()
                     if (cur.isEmpty()) {
                         return true to "ok"
@@ -863,5 +901,8 @@ class AgyAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: AgyAccessibilityService? = null
             private set
+
+        @Volatile
+        var onMainDisplayPackageChanged: ((String) -> Unit)? = null
     }
 }
