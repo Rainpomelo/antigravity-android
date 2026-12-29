@@ -1,7 +1,14 @@
 package com.antigravity.mobile.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Message
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -82,6 +89,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -93,6 +101,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -3036,6 +3047,20 @@ fun MainScreen(vm: MainViewModel) {
             }
         }
 
+    state.inAppOnboardingUrl?.let { onboardingUrl ->
+        OnboardingWebViewDialog(
+            url = onboardingUrl,
+            onOpenInBrowser = {
+                vm.dismissInAppOnboarding()
+                vm.openExternalUrl(onboardingUrl)
+            },
+            onExternalUrl = { extUrl ->
+                vm.openExternalUrl(extUrl)
+            },
+            onDismiss = { vm.dismissInAppOnboarding() }
+        )
+    }
+
     inspectedSlashCommand?.let { cmd ->
         AgyCompactDialog(
             onDismissRequest = { inspectedSlashCommand = null },
@@ -3841,4 +3866,160 @@ private fun WorkspaceDialog(
             TextButton(onClick = onDismiss) { Text(trUi("取消", "Cancel"), color = c.textSecondary) }
         }
     )
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun OnboardingWebViewDialog(
+    url: String,
+    onOpenInBrowser: () -> Unit,
+    onExternalUrl: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = agyColors()
+    val context = LocalContext.current
+    val surfaceArgb = c.surface.toArgb()
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewHolder[0]?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.destroy()
+                }
+            }
+            webViewHolder[0] = null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnClickOutside = false
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(min = 380.dp, max = 560.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(c.surface)
+                .border(0.8.dp, c.border.copy(alpha = 0.5f), RoundedCornerShape(24.dp))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = trUi("Google 登录", "Google Sign-In"),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.textPrimary
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    TextButton(
+                        onClick = onOpenInBrowser,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = trUi("浏览器打开", "Open in Browser"),
+                            fontSize = 12.sp,
+                            color = c.accent
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = trUi("关闭", "Close"),
+                            tint = c.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = c.border.copy(alpha = 0.35f), thickness = 0.6.dp)
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                factory = {
+                    WebView(context).apply {
+                        webViewHolder[0] = this
+                        setBackgroundColor(surfaceArgb)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        @Suppress("DEPRECATION")
+                        settings.databaseEnabled = true
+                        settings.setSupportMultipleWindows(true)
+                        settings.javaScriptCanOpenWindowsAutomatically = true
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val target = request?.url ?: return false
+                                val targetStr = target.toString()
+                                val host = target.host?.lowercase().orEmpty()
+                                val scheme = target.scheme?.lowercase().orEmpty()
+                                if (host == "127.0.0.1" || host == "localhost") {
+                                    return false
+                                }
+                                if (scheme == "http" || scheme == "https") {
+                                    onExternalUrl(targetStr)
+                                    return true
+                                }
+                                return false
+                            }
+                        }
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: Message?
+                            ): Boolean {
+                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                val tempWv = WebView(context).apply {
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            v: WebView?,
+                                            req: WebResourceRequest?
+                                        ): Boolean {
+                                            val target = req?.url ?: return false
+                                            val scheme = target.scheme?.lowercase().orEmpty()
+                                            if (scheme == "http" || scheme == "https") {
+                                                onExternalUrl(target.toString())
+                                            }
+                                            runCatching { v?.destroy() }
+                                            return true
+                                        }
+                                    }
+                                }
+                                transport.webView = tempWv
+                                resultMsg.sendToTarget()
+                                return true
+                            }
+                        }
+                        loadUrl(url)
+                    }
+                },
+                update = { wv ->
+                    if (wv.url != url) {
+                        wv.loadUrl(url)
+                    }
+                }
+            )
+        }
+    }
 }

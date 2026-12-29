@@ -50,13 +50,68 @@ class AgyAccessibilityService : AccessibilityService() {
 
     private val uiEventSeq = AtomicLong(0L)
     private val lastUiEventUptimeMs = AtomicLong(0L)
+    private val vdFocusExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AgyVdFocus").apply { isDaemon = true }
+    }
+    private val vdFocusCheckScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastVdFocusEventPkg: String = ""
+    @Volatile
+    private var lastVdFocusEventDisplayId: Int = Display.DEFAULT_DISPLAY
+    @Volatile
+    private var armedVdId: Int = -1
+    @Volatile
+    private var vdHandoverArmed: Boolean = false
+    @Volatile
+    private var vdWasUnfocusedWhileArmed: Boolean = false
+    private val launcherPackages: Set<String> by lazy {
+        val set = linkedSetOf(
+            "com.miui.home",
+            "com.android.launcher3",
+            "com.google.android.apps.nexuslauncher",
+            "com.sec.android.app.launcher",
+            "com.oppo.launcher",
+            "com.bbk.launcher2",
+            "com.huawei.android.launcher",
+            "com.hihonor.android.launcher",
+            "com.oneplus.launcher",
+            "com.nothing.launcher"
+        )
+        runCatching {
+            val homeIntent = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_HOME)
+            packageManager.queryIntentActivities(homeIntent, 0).forEach { ri ->
+                val pkg = ri.activityInfo?.packageName
+                if (!pkg.isNullOrBlank()) set.add(pkg)
+            }
+        }
+        set
+    }
     private val uiEventMonitor = Object()
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val type = event.eventType
+        val vdFocusCb = onVdFocusTakeoverCandidate
+        if (vdFocusCb != null && activeVdDisplayIdProvider?.invoke()?.let { it > 0 } == true) {
+            val shouldCheck = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED && (
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+                        event.windowChanges == 0 ||
+                        (event.windowChanges and RELEVANT_WINDOW_CHANGES) != 0
+                    ))
+            if (shouldCheck) {
+                lastVdFocusEventPkg = event.packageName?.toString().orEmpty()
+                lastVdFocusEventDisplayId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { event.displayId }.getOrDefault(Display.DEFAULT_DISPLAY)
+                } else {
+                    Display.DEFAULT_DISPLAY
+                }
+                scheduleVdFocusCheck()
+            }
+        }
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg == "com.antigravity.mobile" || pkg == "com.android.systemui") return
-        val type = event.eventType
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) {
@@ -80,6 +135,115 @@ class AgyAccessibilityService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    fun isLauncherPackage(pkg: String): Boolean = pkg.isNotBlank() && pkg in launcherPackages
+
+    fun scheduleVdFocusCheck() {
+        if (vdFocusCheckScheduled.compareAndSet(false, true)) {
+            runCatching {
+                vdFocusExecutor.execute {
+                    vdFocusCheckScheduled.set(false)
+                    if (instance !== this) return@execute
+                    val cb = onVdFocusTakeoverCandidate ?: return@execute
+                    checkVdFocusTakeover(lastVdFocusEventPkg, lastVdFocusEventDisplayId, cb)
+                }
+            }.onFailure {
+                vdFocusCheckScheduled.set(false)
+            }
+        }
+    }
+
+    private fun checkVdFocusTakeover(
+        eventPkg: String,
+        eventDisplayId: Int,
+        cb: (Int, String, Boolean) -> Unit
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val vdId = activeVdDisplayIdProvider?.invoke() ?: -1
+        if (vdId <= 0) {
+            armedVdId = -1
+            vdHandoverArmed = false
+            vdWasUnfocusedWhileArmed = false
+            return
+        }
+        if (armedVdId != vdId) {
+            armedVdId = vdId
+            vdHandoverArmed = false
+            vdWasUnfocusedWhileArmed = false
+        }
+        val aiBusy = isVdAiBusyProvider?.invoke() == true
+        val allDisplays = runCatching { windowsOnAllDisplays }.getOrNull() ?: return
+        val vdWindows = allDisplays.get(vdId) ?: return
+        val vdHasApp = vdWindows.any { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val focusedVdWin = vdWindows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        }
+        val mainWindows = allDisplays.get(Display.DEFAULT_DISPLAY)
+        val focusedMainWin = mainWindows?.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        }
+
+        if (aiBusy) {
+            vdHandoverArmed = false
+            vdWasUnfocusedWhileArmed = false
+            return
+        }
+        if (focusedMainWin != null) {
+            val winTitle = runCatching { focusedMainWin.title?.toString().orEmpty() }.getOrDefault("")
+            val mainPkg = when {
+                AgyEngineService.isMainActivityForeground && (
+                    winTitle.equals("Antigravity", ignoreCase = true) ||
+                        (eventDisplayId == Display.DEFAULT_DISPLAY && eventPkg == "com.antigravity.mobile")
+                    ) -> "com.antigravity.mobile"
+                eventDisplayId == Display.DEFAULT_DISPLAY && eventPkg in launcherPackages -> eventPkg
+                else -> {
+                    val fromRoot = runCatching {
+                        val r = focusedMainWin.root
+                        try { r?.packageName?.toString().orEmpty() } finally { runCatching { r?.recycle() } }
+                    }.getOrDefault("")
+                    if (fromRoot.isNotEmpty()) {
+                        fromRoot
+                    } else if (eventDisplayId == Display.DEFAULT_DISPLAY) {
+                        eventPkg
+                    } else {
+                        ""
+                    }
+                }
+            }
+            if (mainPkg in launcherPackages && vdHasApp) {
+                vdHandoverArmed = true
+                vdWasUnfocusedWhileArmed = (focusedVdWin == null)
+            } else if (mainPkg.isNotEmpty()) {
+                vdHandoverArmed = false
+                vdWasUnfocusedWhileArmed = false
+            }
+            return
+        }
+        if (vdHandoverArmed && focusedVdWin != null) {
+            val needsDebounce = !vdWasUnfocusedWhileArmed
+            vdHandoverArmed = false
+            vdWasUnfocusedWhileArmed = false
+            val focusedPkg = runCatching {
+                val r = focusedVdWin.root
+                try { r?.packageName?.toString().orEmpty() } finally { runCatching { r?.recycle() } }
+            }.getOrDefault("")
+            runCatching { cb.invoke(vdId, focusedPkg, needsDebounce) }
+        }
+    }
+
+    fun isVdExclusivelyFocused(vdId: Int): Boolean {
+        if (vdId <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val allDisplays = runCatching { windowsOnAllDisplays }.getOrNull() ?: return false
+        val vdWindows = allDisplays.get(vdId) ?: return false
+        val vdFocused = vdWindows.any {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        }
+        if (!vdFocused) return false
+        val mainFocused = allDisplays.get(Display.DEFAULT_DISPLAY)?.any {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        } == true
+        return !mainFocused
     }
 
     fun currentUiEventSeq(): Long = uiEventSeq.get()
@@ -179,10 +343,8 @@ class AgyAccessibilityService : AccessibilityService() {
 
             if (!sawTransition) {
                 val seqAdvanced = uiEventSeq.get() > sinceSeq
-                val pkgChanged = prev.isNotEmpty() && runCatching {
-                    val curPkg = currentFocusPackage(displayId).orEmpty()
-                    curPkg.isNotEmpty() && curPkg != prev
-                }.getOrDefault(false)
+                val curPkg = runCatching { currentFocusPackage(displayId).orEmpty() }.getOrDefault("")
+                val pkgChanged = curPkg.isNotEmpty() && (prev.isEmpty() || curPkg != prev)
                 if (pkgChanged || (seqAdvanced && (prev.isEmpty() || (now - start) >= 700L))) {
                     sawTransition = true
                     continue
@@ -235,6 +397,7 @@ class AgyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        runCatching { vdFocusExecutor.shutdownNow() }
         ControlPointerOverlay.detach()
         floatingOverlay?.hideImmediate()
         floatingOverlay = null
@@ -894,6 +1057,11 @@ class AgyAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val MAX_TREE_NODES = 220
+        private const val RELEVANT_WINDOW_CHANGES =
+            AccessibilityEvent.WINDOWS_CHANGE_FOCUSED or
+                AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or
+                AccessibilityEvent.WINDOWS_CHANGE_ADDED or
+                AccessibilityEvent.WINDOWS_CHANGE_REMOVED
 
         private val _connectedFlow = MutableStateFlow(false)
         val connectedFlow: StateFlow<Boolean> = _connectedFlow.asStateFlow()
@@ -904,5 +1072,14 @@ class AgyAccessibilityService : AccessibilityService() {
 
         @Volatile
         var onMainDisplayPackageChanged: ((String) -> Unit)? = null
+
+        @Volatile
+        var activeVdDisplayIdProvider: (() -> Int)? = null
+
+        @Volatile
+        var isVdAiBusyProvider: (() -> Boolean)? = null
+
+        @Volatile
+        var onVdFocusTakeoverCandidate: ((displayId: Int, focusedPkg: String, needsDebounce: Boolean) -> Unit)? = null
     }
 }

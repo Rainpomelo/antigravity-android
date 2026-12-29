@@ -835,6 +835,39 @@ class AgyEngineService : Service() {
             }
         }
 
+        private const val AUTH_NOTIF_ID = 1005
+
+        fun postAuthContinueNotification(context: Context, url: String) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val openIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val pi = PendingIntent.getActivity(
+                    context,
+                    AUTH_NOTIF_ID,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = Notification.Builder(context, LIVE_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_gemini_star)
+                    .setContentTitle(AppI18n.tr("继续 Google 登录", "Continue Google Sign-In"))
+                    .setContentText(AppI18n.tr("点击打开浏览器完成账号授权", "Tap to open browser and finish signing in"))
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .build()
+                nm.notify(AUTH_NOTIF_ID, notif)
+            }
+        }
+
+        fun cancelAuthContinueNotification(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(AUTH_NOTIF_ID)
+            }
+        }
+
         fun stop(context: Context) {
             context.stopService(Intent(context, AgyEngineService::class.java))
         }

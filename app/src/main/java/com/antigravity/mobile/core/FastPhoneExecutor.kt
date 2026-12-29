@@ -191,6 +191,7 @@ object FastPhoneExecutor {
 
         var activeDisplayId = 0
         var vdJustStarted = false
+        var vdSessionAcquired = false
         var vdStateNote = ""
         if (background && prefs.executionMode == ExecutionMode.ROOT) {
             val hadExisting = server.hasActiveVirtualDisplay()
@@ -204,6 +205,8 @@ object FastPhoneExecutor {
             }
             activeDisplayId = did
             vdJustStarted = !hadExisting
+            server.beginVdAiSession()
+            vdSessionAcquired = true
         }
 
         val useDirectApiPref = prefs.fastControlUseDirectApi && resolveActiveApiKey(prefs).isNotBlank()
@@ -308,7 +311,8 @@ object FastPhoneExecutor {
                     statefulAcp = !usingDirect,
                     vdDisplayId = activeDisplayId,
                     vdMuted = muteVd,
-                    blankInitialVd = blankInitialVd
+                    blankInitialVd = blankInitialVd,
+                    recentMainAppHint = if (blankInitialVd) server.describeRecentMainAppForVdHint() else null
                 )
 
                 // 3. Call fast model
@@ -510,6 +514,9 @@ object FastPhoneExecutor {
             finalSummary = e.message ?: "执行异常"
         } finally {
             cancelRequested.set(false)
+            if (vdSessionAcquired) {
+                server.endVdAiSession(settleMs = 350L)
+            }
             if (activeDisplayId == 0) {
                 ControlPointerOverlay.dismissSoon(550L)
             } else {
@@ -798,7 +805,8 @@ object FastPhoneExecutor {
         statefulAcp: Boolean,
         vdDisplayId: Int = 0,
         vdMuted: Boolean = true,
-        blankInitialVd: Boolean = false
+        blankInitialVd: Boolean = false,
+        recentMainAppHint: String? = null
     ): String = buildString {
         if (statefulAcp && !isFirstStep) {
             appendLine("STEP: $stepIdx/$stepLimit | PERCEPTION: ${if (hasVision) "tree+image" else "tree"} | Use done_after/confirm_after on final action step. Output ONLY strict JSON:")
@@ -817,6 +825,12 @@ object FastPhoneExecutor {
         if (vdDisplayId > 0) {
             val extra = if (blankInitialVd) ", blank initial screen — start by calling open/shortcut/url" else ""
             appendLine("DISPLAY: background_virtual_display (id=$vdDisplayId, muted=$vdMuted$extra)")
+            if (blankInitialVd) {
+                appendLine("Note: open <app> on background VD automatically moves any existing live task of that app (from main screen foreground or background) into VD preserving its exact page and scroll position.")
+                if (!recentMainAppHint.isNullOrBlank()) {
+                    appendLine("RECENT_USER_APP: $recentMainAppHint (if GOAL continues work on that app without naming a different app, start with open <package>).")
+                }
+            }
         }
         appendLine("Rules: Chain consecutive deterministic steps in one turn (e.g. if both `删除` and `自定义表情` are visible, chain them). Do NOT re-click an already-selected [sel] tab (e.g. \"作品\" [sel]) — click the target item/video directly. In video/feed comment sections, if an \"emoji\"/\"表情\" icon is already visible on the bottom comment bar, click it directly (opens comment box + emoji panel in one step). For Taobao/JD/PDD/Meituan/Bilibili/Douyin/XHS/Zhihu searches, ALWAYS use `shortcut <app>_search <query>` + `wait-idle` in Step 1 instead of opening the home screen. NEVER return steps containing ONLY wait/wait-idle/wait-text without an action; chain click-text or the next action right after wait-text. NEVER use `wait 2000` or `wait 2500`; use `wait-idle` or `wait-text <label>`. SINGLE-TURN FINISH: whenever your `steps` array completes the goal, set status=\"done_after\"; whenever your `steps` array navigates right onto the pre-confirm screen (before send/pay/delete), set status=\"confirm_after\" — do NOT waste an extra turn just to return done/need_confirm! If the current screen already satisfies the goal, return status=\"done\" immediately. STICKERS/表情包: when goal asks for 表情包/贴纸/sticker/meme, do NOT pick classic text emojis ([赞]/[微笑]); switch to `自定义表情`/`图片表情`/sticker pack and stop there with `confirm_after` or `need_confirm`. NEVER tap payment/submit order/transfer/send message/post comment/delete/uninstall — stop right before it with `confirm_after` or `need_confirm`. Only set need_vision=true when the target element is genuinely missing or unlabeled in UI_TREE; if the target text or button already appears in UI_TREE, act directly without requesting a screenshot.")
         appendLine("GOAL: $goal")

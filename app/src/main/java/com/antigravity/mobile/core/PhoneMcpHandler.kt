@@ -116,7 +116,7 @@ class PhoneMcpHandler(
                         })
                         put("keep_vd_on_done", JSONObject().apply {
                             put("type", "boolean")
-                            put("description", "Root only: keep the background virtual display alive after DONE instead of auto-closing and unmuting (default false).")
+                            put("description", "Root only: keep the background virtual display alive after DONE instead of auto-closing and unmuting (default false; set true when finding/opening a seller, item, or page in background for the user to inspect afterwards).")
                         })
                     }
                 })
@@ -224,8 +224,12 @@ class PhoneMcpHandler(
                     put("properties", JSONObject().apply {
                         put("action", JSONObject().apply {
                             put("type", "string")
-                            put("enum", JSONArray().put("status").put("start").put("stop").put("to_front"))
-                            put("description", "status | start | stop | to_front")
+                            put("enum", JSONArray().put("status").put("start").put("stop").put("to_front").put("to_bg"))
+                            put("description", "status | start | stop | to_front | to_bg")
+                        })
+                        put("target", JSONObject().apply {
+                            put("type", "string")
+                            put("description", "For action=to_bg: app name or package to move from main screen/background into VD (optional; defaults to current main-screen app or last inspected VD app).")
                         })
                         put("mute", JSONObject().apply {
                             put("type", "boolean")
@@ -398,6 +402,12 @@ class PhoneMcpHandler(
                     val (okMove, msg) = server.moveVdToFront(stopVd = stopAfter)
                     textResult(if (okMove) msg else "ERROR: $msg", isError = !okMove)
                 }
+                "to_bg" -> {
+                    val target = args.optString("target", "").trim()
+                    val mute = args.optBoolean("mute", true)
+                    val (okMove, msg) = server.moveTargetToVd(target = target, muteVd = mute)
+                    textResult(if (okMove) msg else "ERROR: $msg", isError = !okMove)
+                }
                 else -> textResult("ERROR: Unknown phone_vd action: $action", isError = true)
             }
         }
@@ -563,6 +573,7 @@ class PhoneMcpHandler(
         var stepWasLaunch = false
         var stepWasSearchShortcut = false
         var needSyncVdMute = false
+        if (isVd) server.beginVdAiSession()
         try {
             for (rawStep in stepList) {
                 lastUiSeq = acc?.currentUiEventSeq() ?: lastUiSeq
@@ -789,6 +800,9 @@ class PhoneMcpHandler(
                 logLines.add(resLine)
             }
         } finally {
+            if (isVd) {
+                server.endVdAiSession(settleMs = 400L)
+            }
             if (ptActive && acc != null) {
                 acc.setOverlayPassthrough(false, false)
             }

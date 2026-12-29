@@ -64,6 +64,7 @@ data class MainUiState(
     val activeAccountId: String = "",
     val isAddingAccount: Boolean = false,
     val authUrl: String? = null,
+    val inAppOnboardingUrl: String? = null,
     val bannerMessage: String? = null,
     val lastErrorCode: String? = null,
     val hasPendingCrash: Boolean = false,
@@ -740,6 +741,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onUserStopRequested = {
             viewModelScope.launch { stopEngine() }
         }
+        PhoneControlServer.onLocalOnboardingUrl = { url ->
+            _uiState.update { it.copy(inAppOnboardingUrl = url, showSignInPrompt = false) }
+        }
+        PhoneControlServer.onExternalAuthUrl = { url ->
+            _uiState.update { it.copy(authUrl = url) }
+        }
         AgyEngineService.onTaskRemovedRequested = {
             shutdownForTaskRemoved()
         }
@@ -1224,6 +1231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             lastErrorCode = null,
                             suppressBootCapsule = false,
                             showSignInPrompt = false,
+                            inAppOnboardingUrl = null,
                             manuallyStopped = false
                         )
                     }
@@ -4008,6 +4016,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isAddingAccount = false,
                         authUrl = null,
+                        inAppOnboardingUrl = null,
                         activeAccountId = "",
                         sessions = emptyList(),
                         accountProfile = AccountProfile(),
@@ -4081,16 +4090,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         authUrl = null,
+                        inAppOnboardingUrl = null,
                         lastErrorCode = null,
                         showSignInPrompt = false,
                         isAddingAccount = false,
                         bannerMessage = AppI18n.tr("登录成功，正在初始化会话...", "Signed in. Initializing session...")
                     )
                 }
+                AgyEngineService.cancelAuthContinueNotification(getApplication())
                 _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("登录成功", "Signed in")) }
                 connectAndReady(force = true, forceQuotaRefresh = true)
             }.onFailure { e ->
                 if (e is kotlinx.coroutines.CancellationException) return@onFailure
+                AgyEngineService.cancelAuthContinueNotification(getApplication())
                 val raw = e.message.orEmpty()
                 val code = when {
                     raw.contains("Timed out", ignoreCase = true) -> "E_AUTH_TIMEOUT"
@@ -4099,6 +4111,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _uiState.update {
                     it.copy(
+                        inAppOnboardingUrl = null,
                         lastErrorCode = code,
                         bannerMessage = AppI18n.tr("登录未完成: ${e.message}", "Sign-in incomplete: ${e.message}")
                     )
@@ -4205,6 +4218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isAddingAccount = false,
                         authUrl = null,
+                        inAppOnboardingUrl = null,
                         lastErrorCode = null,
                         showSignInPrompt = false,
                         activeAccountId = "",
@@ -4213,10 +4227,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         bannerMessage = AppI18n.tr("登录成功，正在加载新账号...", "Signed in. Loading new account...")
                     )
                 }
+                AgyEngineService.cancelAuthContinueNotification(getApplication())
                 _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("已添加并切换到新账号", "Added and switched to new account")) }
                 connectAndReady(force = true, forceQuotaRefresh = true)
             }.onFailure { e ->
                 if (e is kotlinx.coroutines.CancellationException) return@onFailure
+                AgyEngineService.cancelAuthContinueNotification(getApplication())
                 pendingPrevAccountId = null
                 if (prevAccountId != null && client.restoreSavedAuthToken(prevAccountId)) {
                     val restoredMeta = prefs.savedAccounts.firstOrNull { it.id == prevAccountId }
@@ -4236,6 +4252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             activeAccountId = prevAccountId,
                             accountProfile = optimistic,
                             authUrl = null,
+                            inAppOnboardingUrl = null,
                             bannerMessage = null
                         )
                     }
@@ -4258,6 +4275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             isAddingAccount = false,
+                            inAppOnboardingUrl = null,
                             connectionState = ConnectionState.AUTH_REQUIRED,
                             lastErrorCode = code,
                             bannerMessage = AppI18n.tr("登录未完成: ${e.message}", "Sign-in incomplete: ${e.message}")
@@ -4423,9 +4441,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     messages = emptyList(),
                     accountProfile = AccountProfile(),
                     quotaSummary = QuotaSummary(),
+                    authUrl = null,
+                    inAppOnboardingUrl = null,
                     bannerMessage = null
                 )
             }
+            AgyEngineService.cancelAuthContinueNotification(getApplication())
             _settingsState.update {
                 it.copy(
                     feedbackMessage = AppI18n.tr(
@@ -4438,7 +4459,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun dismissInAppOnboarding() {
+        _uiState.update { it.copy(inAppOnboardingUrl = null) }
+    }
+
     fun openExternalUrl(url: String) {
+        if (PhoneControlServer.shouldSkipDuplicateExternalLaunch(url)) return
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -5531,6 +5557,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         FastPhoneExecutor.activeAcpClient = null
         AppSelfBridge.handler = null
+        PhoneControlServer.onLocalOnboardingUrl = null
+        PhoneControlServer.onExternalAuthUrl = null
         client.stop()
     }
 

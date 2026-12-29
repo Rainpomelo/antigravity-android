@@ -48,8 +48,7 @@ object RootVirtualDisplayDaemon {
     private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
 
     private val frameLock = Object()
-    @Volatile
-    private var latestBitmap: Bitmap? = null
+    private var latestImage: android.media.Image? = null
 
     @SuppressLint("PrivateApi")
     private fun obtainSystemContext(): Context {
@@ -132,33 +131,47 @@ object RootVirtualDisplayDaemon {
         maxW: Int,
         quality: Int
     ): String {
-        var copy: Bitmap? = null
+        val cropped: Bitmap
         val deadline = System.currentTimeMillis() + 1200L
-        while (System.currentTimeMillis() < deadline) {
-            synchronized(frameLock) {
-                val cur = latestBitmap
-                if (cur != null && !cur.isRecycled) {
-                    copy = cur.copy(Bitmap.Config.ARGB_8888, false)
-                }
-            }
-            if (copy != null) break
-            synchronized(frameLock) {
+        synchronized(frameLock) {
+            while (latestImage == null && System.currentTimeMillis() < deadline) {
                 val left = (deadline - System.currentTimeMillis()).coerceIn(1L, 60L)
                 runCatching { frameLock.wait(left) }
             }
+            val img = latestImage ?: error("no frame rendered yet on virtual display $displayId")
+            val plane = img.planes[0]
+            val buf = plane.buffer
+            buf.rewind()
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val rowPad = rowStride - pixelStride * width
+            val rawBmp = Bitmap.createBitmap(
+                width + rowPad / pixelStride,
+                height,
+                Bitmap.Config.ARGB_8888
+            )
+            rawBmp.copyPixelsFromBuffer(buf)
+            cropped = if (rawBmp.width != width || rawBmp.height != height) {
+                try {
+                    Bitmap.createBitmap(rawBmp, 0, 0, width, height)
+                } finally {
+                    rawBmp.recycle()
+                }
+            } else {
+                rawBmp
+            }
         }
-        val bmp = copy ?: error("no frame rendered yet on virtual display $displayId")
         val clampedW = maxW.coerceIn(240, 1200)
         val targetW = min(clampedW, width).coerceAtLeast(1)
         val targetH = ((height.toDouble() / width.toDouble()) * targetW).toInt().coerceAtLeast(1)
-        val scaled = if (bmp.width != targetW || bmp.height != targetH) {
+        val scaled = if (cropped.width != targetW || cropped.height != targetH) {
             try {
-                Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+                Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
             } finally {
-                if (bmp !== latestBitmap) bmp.recycle()
+                cropped.recycle()
             }
         } else {
-            bmp
+            cropped
         }
         val outFile = File(outPath)
         try {
@@ -173,10 +186,106 @@ object RootVirtualDisplayDaemon {
         return "OK path=${outFile.absolutePath} displayId=$displayId size=${width}x${height} image=${targetW}x${targetH}"
     }
 
+    @SuppressLint("PrivateApi")
+    private fun focusRootTask(taskId: Int): String {
+        val atmErr = runCatching {
+            val atmClass = Class.forName("android.app.ActivityTaskManager")
+            val svc = atmClass.getMethod("getService").invoke(null)
+                ?: error("ActivityTaskManager.getService() returned null")
+            val method = svc.javaClass.methods.firstOrNull {
+                (it.name == "setFocusedRootTask" || it.name == "setFocusedStack") &&
+                    it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == Int::class.javaPrimitiveType
+            } ?: error("setFocusedRootTask not found")
+            method.invoke(svc, taskId)
+            return "OK focused taskId=$taskId"
+        }.exceptionOrNull()?.let { it.cause?.message ?: it.message ?: it.javaClass.simpleName }
+
+        val amErr = runCatching {
+            val amClass = Class.forName("android.app.ActivityManager")
+            val svc = amClass.getMethod("getService").invoke(null)
+                ?: error("ActivityManager.getService() returned null")
+            val method = svc.javaClass.methods.firstOrNull {
+                it.name == "moveTaskToFront" && it.parameterTypes.size >= 4
+            } ?: error("moveTaskToFront not found")
+            val args = arrayOfNulls<Any?>(method.parameterTypes.size)
+            for (i in method.parameterTypes.indices) {
+                args[i] = when (method.parameterTypes[i]) {
+                    Int::class.javaPrimitiveType -> if (i == 1) taskId else 0
+                    Boolean::class.javaPrimitiveType -> false
+                    else -> null
+                }
+            }
+            // Typical signature: (IApplicationThread, String, int taskId, int flags, Bundle)
+            val taskIdx = method.parameterTypes.indexOfLast { it == Int::class.javaPrimitiveType }
+                .let { last -> if (method.parameterTypes.size == 5) 2 else last.coerceAtLeast(0) }
+            args[taskIdx] = taskId
+            method.invoke(svc, *args)
+            return "OK focused taskId=$taskId (moveTaskToFront)"
+        }.exceptionOrNull()?.let { it.cause?.message ?: it.message ?: it.javaClass.simpleName }
+
+        return "ERR focus failed taskId=$taskId atm=$atmErr am=$amErr"
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun listRootTasks(): List<String> {
+        return runCatching {
+            val atmClass = Class.forName("android.app.ActivityTaskManager")
+            val svc = atmClass.getMethod("getService").invoke(null)
+                ?: error("ActivityTaskManager.getService() returned null")
+            val method = svc.javaClass.methods.firstOrNull {
+                it.name == "getAllRootTaskInfos" && it.parameterTypes.isEmpty()
+            } ?: error("getAllRootTaskInfos not found")
+            val list = method.invoke(svc) as? List<*> ?: return@runCatching emptyList()
+            val out = mutableListOf<String>()
+            for (item in list) {
+                if (item == null) continue
+                val cls = item.javaClass
+                val taskId = runCatching { cls.getField("taskId").getInt(item) }.getOrDefault(-1)
+                val displayId = runCatching { cls.getField("displayId").getInt(item) }.getOrDefault(-1)
+                val visible = runCatching { cls.getField("visible").getBoolean(item) }.getOrDefault(false)
+                val topComp = runCatching {
+                    (cls.getField("topActivity").get(item) as? android.content.ComponentName)?.flattenToShortString()
+                }.getOrNull()
+                val baseComp = runCatching {
+                    (cls.getField("baseActivity").get(item) as? android.content.ComponentName)?.flattenToShortString()
+                }.getOrNull()
+                val intentComp = runCatching {
+                    (cls.getField("baseIntent").get(item) as? android.content.Intent)?.component?.flattenToShortString()
+                }.getOrNull()
+                val comp = (topComp ?: baseComp ?: intentComp).orEmpty().trim()
+                if (taskId <= 0 || displayId < 0 || comp.isBlank()) continue
+                out.add("TASK $taskId $displayId $visible $comp")
+            }
+            out
+        }.getOrElse { e ->
+            listOf("ERR listRootTasks: ${e.cause?.message ?: e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun moveRootTaskToDisplay(taskId: Int, displayId: Int): String {
+        return runCatching {
+            val atmClass = Class.forName("android.app.ActivityTaskManager")
+            val svc = atmClass.getMethod("getService").invoke(null)
+                ?: error("ActivityTaskManager.getService() returned null")
+            val method = svc.javaClass.methods.firstOrNull {
+                (it.name == "moveRootTaskToDisplay" || it.name == "moveStackToDisplay") &&
+                    it.parameterTypes.size == 2 &&
+                    it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType
+            } ?: error("moveRootTaskToDisplay not found")
+            method.invoke(svc, taskId, displayId)
+            "OK moved taskId=$taskId displayId=$displayId"
+        }.getOrElse { e ->
+            "ERR moveRootTaskToDisplay failed taskId=$taskId displayId=$displayId: ${e.cause?.message ?: e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
-        val width = (args.getOrNull(0)?.toIntOrNull() ?: 720).coerceIn(320, 1440)
-        val height = (args.getOrNull(1)?.toIntOrNull() ?: 1560).coerceIn(480, 3200)
+        val width = (args.getOrNull(0)?.toIntOrNull() ?: 720).coerceIn(320, 1800)
+        val height = (args.getOrNull(1)?.toIntOrNull() ?: 1560).coerceIn(480, 3800)
         val dpi = (args.getOrNull(2)?.toIntOrNull() ?: 320).coerceIn(120, 640)
 
         if (Looper.getMainLooper() == null) {
@@ -186,30 +295,13 @@ object RootVirtualDisplayDaemon {
 
         val frameThread = HandlerThread("AgyVdFrame").apply { start() }
         val frameHandler = Handler(frameThread.looper)
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         reader.setOnImageAvailableListener({ r ->
             val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-            try {
-                val plane = img.planes[0]
-                val rowStride = plane.rowStride
-                val pixelStride = plane.pixelStride
-                val rowPad = rowStride - pixelStride * width
-                val rawBmp = Bitmap.createBitmap(
-                    width + rowPad / pixelStride,
-                    height,
-                    Bitmap.Config.ARGB_8888
-                )
-                rawBmp.copyPixelsFromBuffer(plane.buffer)
-                val cropped = Bitmap.createBitmap(rawBmp, 0, 0, width, height)
-                rawBmp.recycle()
-                synchronized(frameLock) {
-                    latestBitmap?.recycle()
-                    latestBitmap = cropped
-                    frameLock.notifyAll()
-                }
-            } catch (_: Throwable) {
-            } finally {
-                img.close()
+            synchronized(frameLock) {
+                runCatching { latestImage?.close() }
+                latestImage = img
+                frameLock.notifyAll()
             }
         }, frameHandler)
 
@@ -283,6 +375,34 @@ object RootVirtualDisplayDaemon {
                             System.out.println(resp)
                             System.out.flush()
                         }
+                        trimmed.startsWith("FOCUS_TASK ") -> {
+                            val tid = trimmed.removePrefix("FOCUS_TASK ").trim().toIntOrNull()
+                            val resp = if (tid != null && tid > 0) focusRootTask(tid) else "ERR invalid taskId"
+                            System.out.println(resp)
+                            System.out.flush()
+                        }
+                        trimmed == "LIST_TASKS" -> {
+                            val lines = listRootTasks()
+                            if (lines.firstOrNull()?.startsWith("ERR ") == true) {
+                                System.out.println(lines.first())
+                            } else {
+                                for (l in lines) System.out.println(l)
+                                System.out.println("END")
+                            }
+                            System.out.flush()
+                        }
+                        trimmed.startsWith("MOVE_TASK ") -> {
+                            val parts = trimmed.split(Regex("\\s+"))
+                            val tid = parts.getOrNull(1)?.toIntOrNull()
+                            val did = parts.getOrNull(2)?.toIntOrNull()
+                            val resp = if (tid != null && tid > 0 && did != null && did >= 0) {
+                                moveRootTaskToDisplay(tid, did)
+                            } else {
+                                "ERR invalid MOVE_TASK args"
+                            }
+                            System.out.println(resp)
+                            System.out.flush()
+                        }
                         else -> {
                             System.out.println("ERR unknown command")
                             System.out.flush()
@@ -292,11 +412,11 @@ object RootVirtualDisplayDaemon {
             } finally {
                 runCatching { vd.release() }
                 runCatching { reader.setOnImageAvailableListener(null, null) }
-                runCatching { reader.close() }
                 synchronized(frameLock) {
-                    runCatching { latestBitmap?.recycle() }
-                    latestBitmap = null
+                    runCatching { latestImage?.close() }
+                    latestImage = null
                 }
+                runCatching { reader.close() }
                 runCatching { frameThread.quitSafely() }
                 runCatching { Looper.getMainLooper()?.quitSafely() }
                 exitProcess(0)
