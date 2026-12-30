@@ -5,22 +5,32 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.ActivityOptions
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect as AndroidRect
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.DrawableWrapper
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.ContextThemeWrapper
 import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface as AndroidSurface
+import android.view.ViewTreeObserver
+import android.view.Window
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
@@ -28,6 +38,7 @@ import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -37,6 +48,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -63,7 +75,9 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -80,6 +94,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -112,15 +127,18 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -154,21 +172,30 @@ import com.antigravity.mobile.MainActivity
 import com.antigravity.mobile.ui.components.AnimatedCaretTextField
 import com.antigravity.mobile.ui.components.AssistantMessageCard
 import com.antigravity.mobile.ui.components.GeminiSparkleIcon
+import com.antigravity.mobile.ui.components.HyperSoftGlassSurface
+import com.antigravity.mobile.ui.components.SoftGlassBackdropState
 import com.antigravity.mobile.ui.components.UserMessageBubble
 import com.antigravity.mobile.ui.components.appleSpringPress
+import com.antigravity.mobile.ui.components.rememberSoftGlassBackdropState
+import com.antigravity.mobile.ui.components.softGlassBackdropSource
+import com.antigravity.mobile.ui.components.softGlassBackdropSourceWithMask
 import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.AntigravityTheme
 import com.antigravity.mobile.ui.theme.agyColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.tan
@@ -188,19 +215,67 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var composeView: ComposeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var owner: OverlayLifecycleOwner? = null
+    private var activeDialog: Dialog? = null
+    private var activeBlurBgDrawable: GradientDrawable? = null
+    private var lastRequestedBlurPx: Int = 0
+    private var lastAppliedBlurPx: Int = 0
+    private val crossWindowBlurSupportedState = mutableStateOf(
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
+    )
+    private class WindowSwapState(
+        displayState: OverlayDisplayState,
+        expandUpward: Boolean,
+        fillWindowHeight: Boolean,
+        cardVisualWidthPx: Int,
+        cardCenterOffsetPx: Float
+    ) {
+        var displayState by mutableStateOf(displayState)
+        var expandUpward by mutableStateOf(expandUpward)
+        var fillWindowHeight by mutableStateOf(fillWindowHeight)
+        var cardVisualWidthPx by mutableIntStateOf(cardVisualWidthPx)
+        var cardCenterOffsetPx by mutableFloatStateOf(cardCenterOffsetPx)
+    }
+
+    private class MirrorState<T>(initial: T, private val onSet: (T) -> Unit) {
+        var value: T = initial
+            set(v) {
+                field = v
+                onSet(v)
+            }
+    }
+
+    private class MirrorIntState(initial: Int, private val onSet: (Int) -> Unit) {
+        var intValue: Int = initial
+            set(v) {
+                field = v
+                onSet(v)
+            }
+    }
+
+    private class MirrorFloatState(initial: Float, private val onSet: (Float) -> Unit) {
+        var floatValue: Float = initial
+            set(v) {
+                field = v
+                onSet(v)
+            }
+    }
+
+    private var activeSwapState: WindowSwapState? = null
     private var visibleState = mutableStateOf(false)
     private var keyboardModeState = mutableStateOf(false)
     private var keyboardFocusState = mutableStateOf(false)
     private var expandingToFullState = mutableStateOf(false)
     private var chatMaxHeightDpState = mutableFloatStateOf(260f)
-    private var overlayState = mutableStateOf(OverlayDisplayState.EXPANDED)
-    private var cardVisualWidthPxState = mutableIntStateOf(0)
+    private var overlayState = MirrorState(OverlayDisplayState.EXPANDED) { activeSwapState?.displayState = it }
+    private var cardVisualWidthPxState = MirrorIntState(0) { activeSwapState?.cardVisualWidthPx = it }
     private var expandedWidthPxState = mutableIntStateOf(0)
     private var expandedCornerDpState = mutableFloatStateOf(34f)
-    private var cardCenterOffsetPxState = mutableFloatStateOf(0f)
+    private var cardCenterOffsetPxState = MirrorFloatState(0f) { activeSwapState?.cardCenterOffsetPx = it }
     private var screenHeightPxState = mutableIntStateOf(2400)
-    private var expandUpwardState = mutableStateOf(false)
-    private var fillWindowHeightState = mutableStateOf(false)
+    private var expandUpwardState = MirrorState(false) { activeSwapState?.expandUpward = it }
+    private var fillWindowHeightState = MirrorState(false) { activeSwapState?.fillWindowHeight = it }
+    private var resizeLockedHeight = false
     private var draftTextState = mutableStateOf("")
     private val showAttachMenuState = mutableStateOf(false)
     private val actionSheetSessionState = mutableStateOf<SessionSummary?>(null)
@@ -253,6 +328,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private var activeCircleView: CircleExpandOverlayView? = null
     private var circleCleanupRunnable: Runnable? = null
     private var swapOldContainer: FrameLayout? = null
+    private var swapOldDialog: Dialog? = null
     private var swapOldOwner: OverlayLifecycleOwner? = null
     private var swapCleanupRunnable: Runnable? = null
     private var swapSeq = 0
@@ -367,17 +443,24 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             targetWindowWidthPx = cardWidth
             lastCardWidthPx = (cardWidth - inset * 2).coerceAtLeast(1)
 
+            crossWindowBlurSupportedState.value = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
+            val density = service.resources.displayMetrics.density
+            val initBlur = if (!startCollapsed && crossWindowBlurSupportedState.value) defaultCrossBlurPx() else 0
+            val initCorner = if (startCollapsed) 17f * density else expandedCornerDpState.floatValue * density
+
             val built = buildOverlayWindow(
                 widthPx = cardWidth,
                 x = startX,
                 y = startWindowY,
                 flags = BASE_FLAGS,
                 initialAlpha = 1f,
-                gravity = startGravity
+                gravity = startGravity,
+                initialCornerPx = initCorner
             )
 
             val added = runCatching {
-                wm.addView(built.container, built.params)
+                built.dialog.show()
                 true
             }.getOrDefault(false)
             if (!added) {
@@ -386,9 +469,13 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             }
 
             owner = built.owner
-            rootView = built.container
+            activeDialog = built.dialog
+            activeBlurBgDrawable = built.blurBgDrawable
+            activeSwapState = built.swapState
+            rootView = (built.dialog.window?.decorView as? FrameLayout) ?: built.container
             composeView = built.composeView
-            layoutParams = built.params
+            layoutParams = built.dialog.window?.attributes ?: built.params
+            attachBlurSyncAndApply(built, initBlur)
             isShowing = true
             isDismissing = false
             expandingToFullState.value = false
@@ -400,11 +487,79 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         }
     }
 
+    private fun defaultCrossBlurPx(): Int =
+        (22f * service.resources.displayMetrics.density).roundToInt()
+
+    private fun findBlurLayerDrawable(bg: Drawable?): Pair<LayerDrawable, Int>? = when (bg) {
+        is LayerDrawable -> {
+            var found: Pair<LayerDrawable, Int>? = null
+            for (i in 0 until bg.numberOfLayers) {
+                val child = bg.getDrawable(i)
+                if (child != null && child.javaClass.name.contains("BackgroundBlurDrawable")) {
+                    found = bg to i
+                    break
+                }
+            }
+            found
+        }
+        is DrawableWrapper -> findBlurLayerDrawable(bg.drawable)
+        else -> null
+    }
+
+    private fun attachBlurSyncAndApply(built: BuiltOverlayWindow, initialBlurPx: Int) {
+        val decor = built.dialog.window?.decorView
+        if (decor != null) {
+            val preDrawListener = ViewTreeObserver.OnPreDrawListener {
+                built.syncBlurBounds(false)
+                true
+            }
+            decor.viewTreeObserver.addOnPreDrawListener(preDrawListener)
+            decor.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: android.view.View) = Unit
+                override fun onViewDetachedFromWindow(v: android.view.View) {
+                    if (v.viewTreeObserver.isAlive) {
+                        v.viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+                    }
+                    v.removeOnAttachStateChangeListener(this)
+                }
+            })
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && initialBlurPx > 0 && crossWindowBlurSupportedState.value) {
+            val hideActive = passthroughDepth > 0 && (decor?.alpha ?: 1f) == 0f
+            val target = if (hideActive) 0 else initialBlurPx
+            runCatching { built.dialog.window?.setBackgroundBlurRadius(target) }
+            lastRequestedBlurPx = initialBlurPx
+            lastAppliedBlurPx = target
+            built.syncBlurBounds(false)
+        } else {
+            lastRequestedBlurPx = 0
+            lastAppliedBlurPx = 0
+        }
+    }
+
+    private fun applyWindowCrossBlur(blurRadiusPx: Int, cornerRadiusPx: Float) {
+        val safeBlur = blurRadiusPx.coerceAtLeast(0)
+        lastRequestedBlurPx = safeBlur
+        activeBlurBgDrawable?.cornerRadius = cornerRadiusPx.coerceAtLeast(0f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val hideActive = passthroughDepth > 0 && rootView?.alpha == 0f
+            val targetBlur = if (hideActive) 0 else safeBlur
+            if (targetBlur != lastAppliedBlurPx) {
+                runCatching { activeDialog?.window?.setBackgroundBlurRadius(targetBlur) }
+                lastAppliedBlurPx = targetBlur
+            }
+        }
+    }
+
     private data class BuiltOverlayWindow(
+        val dialog: Dialog,
+        val blurBgDrawable: GradientDrawable,
         val container: FrameLayout,
         val composeView: ComposeView,
         val params: WindowManager.LayoutParams,
-        val owner: OverlayLifecycleOwner
+        val owner: OverlayLifecycleOwner,
+        val swapState: WindowSwapState,
+        val syncBlurBounds: (forceInvalidate: Boolean) -> Unit
     )
 
     private fun buildOverlayWindow(
@@ -414,7 +569,9 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         flags: Int,
         initialAlpha: Float,
         gravity: Int = Gravity.TOP or Gravity.START,
-        heightPx: Int = WindowManager.LayoutParams.WRAP_CONTENT
+        heightPx: Int = WindowManager.LayoutParams.WRAP_CONTENT,
+        initialCardBounds: AndroidRect? = null,
+        initialCornerPx: Float = 0f
     ): BuiltOverlayWindow {
         val params = WindowManager.LayoutParams(
             widthPx,
@@ -430,19 +587,47 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             applyFullScreenWindowAttributes(this)
         }
 
+        val bootstrapBg = ColorDrawable(android.graphics.Color.TRANSPARENT)
+        var swappedToBlurBg = false
+        val blurBgDrawable = GradientDrawable().apply {
+            setColor(android.graphics.Color.TRANSPARENT)
+            cornerRadius = initialCornerPx.coerceAtLeast(0f)
+        }
+
+        val winCardBounds = AndroidRect().apply {
+            if (initialCardBounds != null) set(initialCardBounds)
+        }
+        var lastInsetL = -1
+        var lastInsetT = -1
+        var lastInsetR = -1
+        var lastInsetB = -1
+        var lastAlpha = -1
+        var lastBlurDrawableRef: Drawable? = null
+
         val lifecycleOwner = OverlayLifecycleOwner()
         lifecycleOwner.onCreate()
-        val container = object : FrameLayout(service) {
-            override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-                if (ev != null && (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_MOVE)) {
+        val container = FrameLayout(service).apply {
+            alpha = initialAlpha
+            clipChildren = false
+            clipToPadding = false
+            setViewTreeLifecycleOwner(lifecycleOwner)
+            setViewTreeViewModelStoreOwner(lifecycleOwner)
+            setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+        }
+
+        val dialog = object : Dialog(
+            ContextThemeWrapper(service, android.R.style.Theme_Translucent_NoTitleBar)
+        ) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_MOVE) {
                     lastTouchRawX = ev.rawX
                     lastTouchRawY = ev.rawY
                 }
                 return super.dispatchTouchEvent(ev)
             }
 
-            override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
-                if (event?.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     if (dismissActiveInCardPopup()) {
                         return true
                     }
@@ -454,8 +639,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 return super.dispatchKeyEvent(event)
             }
 
-            override fun onTouchEvent(event: MotionEvent?): Boolean {
-                if (event?.action == MotionEvent.ACTION_OUTSIDE) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.action == MotionEvent.ACTION_OUTSIDE) {
                     if (dismissActiveInCardPopup()) {
                         return true
                     }
@@ -466,18 +651,103 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     }
                     return true
                 }
-                // Swallow non-outside touches inside the overlay window bounds so they never leak to the app underneath
-                return if (event != null && event.action != MotionEvent.ACTION_OUTSIDE) true else super.onTouchEvent(event)
+                return true
             }
         }.apply {
-            alpha = initialAlpha
-            clipChildren = false
-            clipToPadding = false
-            setViewTreeLifecycleOwner(lifecycleOwner)
-            setViewTreeViewModelStoreOwner(lifecycleOwner)
-            setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            setCancelable(false)
+            setCanceledOnTouchOutside(false)
+            window?.let { win ->
+                win.requestFeature(Window.FEATURE_NO_TITLE)
+                win.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                win.setDimAmount(0f)
+                win.setWindowAnimations(0)
+                win.setBackgroundDrawable(bootstrapBg)
+                win.decorView.setPadding(0, 0, 0, 0)
+                win.decorView.alpha = initialAlpha
+                win.decorView.setViewTreeLifecycleOwner(lifecycleOwner)
+                win.decorView.setViewTreeViewModelStoreOwner(lifecycleOwner)
+                win.decorView.setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+                win.attributes = params
+                win.setLayout(params.width, params.height)
+            }
         }
 
+        fun syncWindowBlurBounds(decorView: android.view.View, forceInvalidate: Boolean) {
+            val dw = decorView.width
+            val dh = decorView.height
+            if (dw <= 0 || dh <= 0) return
+            // Two-step bootstrap swap: when DecorView creates ld1([BackgroundBlurDrawable, bootstrapBg]),
+            // View.setBackgroundDrawable wipes bootstrapBg.callback -> null. Swapping to blurBgDrawable now
+            // creates ld2([BackgroundBlurDrawable, blurBgDrawable]) and only clears ld1.callback, keeping
+            // blurBgDrawable.callback === ld2 permanently intact (100% public SDK, zero reflection).
+            if (!swappedToBlurBg && lastAppliedBlurPx > 0 && bootstrapBg.callback == null) {
+                swappedToBlurBg = true
+                runCatching { dialog.window?.setBackgroundDrawable(blurBgDrawable) }
+            }
+            val (ld, idx) = findBlurLayerDrawable(blurBgDrawable.callback as? Drawable)
+                ?: findBlurLayerDrawable(decorView.background)
+                ?: return
+            val blurDrawable = ld.getDrawable(idx) ?: return
+            val l: Int
+            val t: Int
+            val r: Int
+            val b: Int
+            val insetL: Int
+            val insetT: Int
+            val insetR: Int
+            val insetB: Int
+            val alpha: Int
+            if (winCardBounds.isEmpty || winCardBounds.width() <= 2 || winCardBounds.height() <= 2) {
+                l = 0; t = 0; r = 0; b = 0
+                insetL = dw; insetT = dh; insetR = 0; insetB = 0
+                alpha = 0
+            } else {
+                val cl = (winCardBounds.left + 1).coerceIn(0, dw)
+                val ct = (winCardBounds.top + 1).coerceIn(0, dh)
+                val cr = (winCardBounds.right - 1).coerceIn(cl, dw)
+                val cb = (winCardBounds.bottom - 1).coerceIn(ct, dh)
+                if (cr - cl <= 2 || cb - ct <= 2) {
+                    l = 0; t = 0; r = 0; b = 0
+                    insetL = dw; insetT = dh; insetR = 0; insetB = 0
+                    alpha = 0
+                } else {
+                    l = cl; t = ct; r = cr; b = cb
+                    insetL = l; insetT = t
+                    insetR = (dw - r).coerceAtLeast(0)
+                    insetB = (dh - b).coerceAtLeast(0)
+                    alpha = 255
+                }
+            }
+            val curBounds = blurDrawable.bounds
+            val newlyAttached = blurDrawable !== lastBlurDrawableRef
+            val changed = newlyAttached ||
+                lastInsetL != insetL || lastInsetT != insetT ||
+                lastInsetR != insetR || lastInsetB != insetB ||
+                lastAlpha != alpha ||
+                curBounds.left != l || curBounds.top != t ||
+                curBounds.right != r || curBounds.bottom != b
+            if (changed) {
+                lastBlurDrawableRef = blurDrawable
+                lastInsetL = insetL
+                lastInsetT = insetT
+                lastInsetR = insetR
+                lastInsetB = insetB
+                lastAlpha = alpha
+                blurDrawable.alpha = alpha
+                ld.setLayerInset(idx, insetL, insetT, insetR, insetB)
+                blurDrawable.setBounds(l, t, r, b)
+                decorView.invalidate()
+            }
+        }
+
+        val swapState = WindowSwapState(
+            displayState = overlayState.value,
+            expandUpward = expandUpwardState.value,
+            fillWindowHeight = fillWindowHeightState.value,
+            cardVisualWidthPx = cardVisualWidthPxState.intValue,
+            cardCenterOffsetPx = cardCenterOffsetPxState.floatValue
+        )
         val cv = ComposeView(service).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             setViewTreeLifecycleOwner(lifecycleOwner)
@@ -489,15 +759,16 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 val isKeyboardFocused by keyboardFocusState
                 val isExpandingToFull by expandingToFullState
                 val chatMaxHeightDp by chatMaxHeightDpState
-                val displayState by overlayState
-                val cardVisualWidthPx by cardVisualWidthPxState
+                val displayState = swapState.displayState
+                val cardVisualWidthPx = swapState.cardVisualWidthPx
                 val expandedWidthPx by expandedWidthPxState
                 val expandedCornerDp by expandedCornerDpState
-                val cardCenterOffsetPx by cardCenterOffsetPxState
+                val cardCenterOffsetPx = swapState.cardCenterOffsetPx
                 val screenHeightPxVal by screenHeightPxState
-                val expandUpward by expandUpwardState
-                val fillWindowHeight by fillWindowHeightState
+                val expandUpward = swapState.expandUpward
+                val fillWindowHeight = swapState.fillWindowHeight
                 val isResizing by isResizingState
+                val crossWindowBlurEnabled by crossWindowBlurSupportedState
                 FloatingOverlayCardRoot(
                     visible = isCardVisible,
                     displayState = displayState,
@@ -508,6 +779,14 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     expandedCornerDp = expandedCornerDp,
                     cardCenterOffsetPx = cardCenterOffsetPx,
                     maxRevealHeightPx = (screenHeightPxVal - cardInsetPx() * 2).coerceAtLeast(1),
+                    crossWindowBlurEnabled = crossWindowBlurEnabled,
+                    onUpdateCrossBlur = { blurPx, cornerPx -> applyWindowCrossBlur(blurPx, cornerPx) },
+                    onCardBoundsChanged = { left, top, right, bottom, cornerPx ->
+                        winCardBounds.set(left, top, right, bottom)
+                        val maxCorner = minOf((right - left).coerceAtLeast(0), (bottom - top).coerceAtLeast(0)) * 0.5f
+                        blurBgDrawable.cornerRadius = cornerPx.coerceIn(0f, maxCorner)
+                        dialog.window?.decorView?.let { syncWindowBlurBounds(it, forceInvalidate = true) }
+                    },
                     draftTextState = draftTextState,
                     showAttachMenuState = showAttachMenuState,
                     actionSheetSessionState = actionSheetSessionState,
@@ -558,18 +837,45 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 )
             }
         }
-        container.addView(
-            cv,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
+        val cvLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            if (heightPx == WindowManager.LayoutParams.WRAP_CONTENT) {
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            } else {
+                FrameLayout.LayoutParams.MATCH_PARENT
+            }
+        )
+        container.addView(cv, cvLp)
+        dialog.setContentView(
+            container,
+            android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 if (heightPx == WindowManager.LayoutParams.WRAP_CONTENT) {
-                    FrameLayout.LayoutParams.WRAP_CONTENT
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT
                 } else {
-                    FrameLayout.LayoutParams.MATCH_PARENT
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
                 }
             )
         )
-        return BuiltOverlayWindow(container, cv, params, lifecycleOwner)
+        return BuiltOverlayWindow(
+            dialog = dialog,
+            blurBgDrawable = blurBgDrawable,
+            container = container,
+            composeView = cv,
+            params = params,
+            owner = lifecycleOwner,
+            swapState = swapState,
+            syncBlurBounds = { forceInvalidate ->
+                dialog.window?.decorView?.let { syncWindowBlurBounds(it, forceInvalidate) }
+            }
+        )
+    }
+
+    fun hideIfCollapsed(): Boolean {
+        if (!isShowing || isDismissing) return false
+        if (overlayState.value != OverlayDisplayState.COLLAPSED_PILL) return false
+        hideAnimated()
+        return true
     }
 
     fun hideAnimated(afterHide: (() -> Unit)? = null) {
@@ -622,7 +928,13 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 if (enable) {
                     passthroughDepth++
                     params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                    if (hideVisual) view.alpha = 0f
+                    if (hideVisual) {
+                        view.alpha = 0f
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lastAppliedBlurPx != 0) {
+                            runCatching { activeDialog?.window?.setBackgroundBlurRadius(0) }
+                            lastAppliedBlurPx = 0
+                        }
+                    }
                     runCatching { wm.updateViewLayout(view, params) }
                     schedulePassthroughSafetyRestore()
                     applied = true
@@ -632,6 +944,10 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                         clearPassthroughSafetyRestore()
                         params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                         view.alpha = 1f
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lastAppliedBlurPx != lastRequestedBlurPx) {
+                            runCatching { activeDialog?.window?.setBackgroundBlurRadius(lastRequestedBlurPx) }
+                            lastAppliedBlurPx = lastRequestedBlurPx
+                        }
                         runCatching { wm.updateViewLayout(view, params) }
                     }
                     applied = true
@@ -656,6 +972,10 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             if (view != null && params != null) {
                 params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 view.alpha = 1f
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lastAppliedBlurPx != lastRequestedBlurPx) {
+                    runCatching { activeDialog?.window?.setBackgroundBlurRadius(lastRequestedBlurPx) }
+                    lastAppliedBlurPx = lastRequestedBlurPx
+                }
                 runCatching { wm.updateViewLayout(view, params) }
             }
         }
@@ -684,6 +1004,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         lastHeaderTapUptimeMs = 0L
         lastExpandStartUptimeMs = 0L
         isResizingState.value = false
+        resizeLockedHeight = false
         expandUpwardState.value = false
         fillWindowHeightState.value = false
         targetWindowGravity = Gravity.TOP or Gravity.START
@@ -694,14 +1015,19 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         keyboardFocusState.value = false
         expandingToFullState.value = false
         visibleState.value = false
-        val view = rootView
+        val dlg = activeDialog
         val lo = owner
+        activeDialog = null
+        activeBlurBgDrawable = null
+        activeSwapState = null
         rootView = null
         composeView = null
         layoutParams = null
         owner = null
-        if (view != null) {
-            runCatching { wm.removeViewImmediate(view) }
+        lastRequestedBlurPx = 0
+        lastAppliedBlurPx = 0
+        if (dlg != null) {
+            runCatching { dlg.dismiss() }
         }
         lo?.onDestroy()
         val curOv = LiveTaskStateHolder.overlayVisibility.value
@@ -779,12 +1105,13 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         swapSeq++
         swapCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
         swapCleanupRunnable = null
-        val old = swapOldContainer
+        val oldDlg = swapOldDialog
         val oldLo = swapOldOwner
+        swapOldDialog = null
         swapOldContainer = null
         swapOldOwner = null
-        if (old != null) {
-            runCatching { wm.removeViewImmediate(old) }
+        if (oldDlg != null) {
+            runCatching { oldDlg.dismiss() }
         }
         oldLo?.onDestroy()
     }
@@ -802,15 +1129,25 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         targetGravity: Int = targetWindowGravity,
         targetY: Int = if ((targetGravity and Gravity.BOTTOM) == Gravity.BOTTOM) targetWindowBottomMarginPx else targetWindowY,
         targetH: Int = WindowManager.LayoutParams.WRAP_CONTENT,
+        overlapVsync: Boolean = true,
+        initialBlurRadiusPx: Int = 0,
+        initialCardBounds: AndroidRect? = null,
+        initialCornerPx: Float = 0f,
         beforeSwap: (() -> Unit)? = null,
         afterLatched: () -> Unit
     ) {
         cancelPendingSwap()
         val oldContainer = rootView ?: return
+        val oldDialog = activeDialog
         val oldParams = layoutParams ?: return
         val oldOwner = owner
+        val oldSwapState = activeSwapState
         val wasHiddenVisual = passthroughDepth > 0 && oldContainer.alpha == 0f
 
+        // Detach activeSwapState BEFORE freezing old window and calling beforeSwap so the still-tall
+        // old window never receives new expandUpward/fillWindowHeight/width values and flashes the pill upward.
+        activeSwapState = null
+        oldOwner?.onFreeze()
         beforeSwap?.invoke()
         val built = buildOverlayWindow(
             widthPx = targetW,
@@ -819,14 +1156,24 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             flags = oldParams.flags,
             initialAlpha = if (wasHiddenVisual) 0f else 1f,
             gravity = targetGravity,
-            heightPx = targetH
+            heightPx = targetH,
+            initialCardBounds = initialCardBounds,
+            initialCornerPx = initialCornerPx
         )
         val newAdded = runCatching {
-            wm.addView(built.container, built.params)
+            built.dialog.show()
             true
         }.getOrDefault(false)
         if (!newAdded) {
             built.owner.onDestroy()
+            activeSwapState = oldSwapState
+            oldSwapState?.let { s ->
+                s.displayState = overlayState.value
+                s.expandUpward = expandUpwardState.value
+                s.fillWindowHeight = fillWindowHeightState.value
+                s.cardVisualWidthPx = cardVisualWidthPxState.intValue
+                s.cardCenterOffsetPx = cardCenterOffsetPxState.floatValue
+            }
             oldParams.gravity = targetGravity
             oldParams.width = targetW
             oldParams.height = targetH
@@ -854,10 +1201,14 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         }
 
         built.owner.onResume()
-        rootView = built.container
+        activeDialog = built.dialog
+        activeBlurBgDrawable = built.blurBgDrawable
+        activeSwapState = built.swapState
+        rootView = (built.dialog.window?.decorView as? FrameLayout) ?: built.container
         composeView = built.composeView
-        layoutParams = built.params
+        layoutParams = built.dialog.window?.attributes ?: built.params
         owner = built.owner
+        attachBlurSyncAndApply(built, initialBlurRadiusPx)
         targetWindowGravity = targetGravity
         targetWindowX = targetX
         if ((targetGravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
@@ -866,6 +1217,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             targetWindowY = targetY
         }
         targetWindowWidthPx = targetW
+        swapOldDialog = oldDialog
         swapOldContainer = oldContainer
         swapOldOwner = oldOwner
 
@@ -876,12 +1228,13 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 finished = true
                 swapCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
                 swapCleanupRunnable = null
-                val stale = swapOldContainer
+                val staleDlg = swapOldDialog
                 val staleLo = swapOldOwner
+                swapOldDialog = null
                 swapOldContainer = null
                 swapOldOwner = null
-                if (stale != null) {
-                    runCatching { wm.removeViewImmediate(stale) }
+                if (staleDlg != null) {
+                    runCatching { staleDlg.dismiss() }
                 }
                 staleLo?.onDestroy()
                 if (isShowing && !isDismissing) {
@@ -900,9 +1253,13 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 commitHooked = true
                 val afterSubmitted = {
                     if (!finished && mySeq == swapSeq) {
-                        // Wait 1 extra vsync after RenderThread submits the buffer so SurfaceFlinger
-                        // has latched the new window before we drop the old one underneath.
-                        built.container.postOnAnimation { finishSwap() }
+                        if (overlapVsync) {
+                            // Wait 1 extra vsync after RenderThread submits the buffer so SurfaceFlinger
+                            // has latched the new window before we drop the old one underneath.
+                            built.container.postOnAnimation { finishSwap() }
+                        } else {
+                            finishSwap()
+                        }
                     }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && built.container.viewTreeObserver.isAlive) {
@@ -1001,11 +1358,14 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val inset = cardInsetPx()
         cancelCollapseShrink()
         cancelExpandSettle()
+        resizeLockedHeight = false
 
         val snapNow = LiveTaskStateHolder.state.value
         val hasSessionNow = snapNow.messages.isNotEmpty() || snapNow.isLoadingSession
 
         if (next == OverlayDisplayState.COLLAPSED_PILL) {
+            // Keep cross-window blur live during collapse morph so it shrinks in sync with the card
+            // until the pill finishes turning opaque #0A0A0A and shrinkCollapsedWindowNow() swaps to a 0-blur window.
             // Lock window height during collapse morph so WMS never runs per-frame relayouts (zero jank).
             val curWinH = view.height.takeIf { it > 0 } ?: (lastCardHeightPx + inset * 2)
             if (params.height == WindowManager.LayoutParams.WRAP_CONTENT && curWinH > collapsedWindowHeightPx() + 16) {
@@ -1077,6 +1437,15 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             isMorphing = true
             lastExpandStartUptimeMs = SystemClock.uptimeMillis()
 
+            val initBlur = if (crossWindowBlurSupportedState.value) defaultCrossBlurPx() else 0
+            val initCorner = 17f * service.resources.displayMetrics.density
+            val pillW = compactCapsuleWidthPx()
+            val pillLeft = ((targetW - pillW) * 0.5f + centerDelta).roundToInt() + inset
+            val pillRight = pillLeft + (pillW - inset * 2).coerceAtLeast(1)
+            val pillTop = if (upward) (morphWindowH - pillH + inset) else inset
+            val pillBottom = pillTop + (pillH - inset * 2).coerceAtLeast(1)
+            val initPillBounds = AndroidRect(pillLeft, pillTop, pillRight, pillBottom)
+
             val scheduleSettle = {
                 val mySettleSeq = ++expandSettleSeq
                 val settle = Runnable {
@@ -1085,34 +1454,26 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     if (overlayState.value != OverlayDisplayState.EXPANDED || isDragging || isResizingState.value) return@Runnable
                     val curView = rootView ?: return@Runnable
                     val curParams = layoutParams ?: return@Runnable
-                    val actualH = (lastCardHeightPx + inset * 2).coerceAtLeast(pillH)
+                    val actualH = lastCardHeightPx.coerceAtLeast(pillH)
                     lastExpandedHeightByMode[hasSessionNow] = actualH
-                    if (kotlin.math.abs(actualH - curParams.height) <= 6) {
-                        fillWindowHeightState.value = false
-                        composeView?.layoutParams = FrameLayout.LayoutParams(
-                            FrameLayout.LayoutParams.MATCH_PARENT,
-                            FrameLayout.LayoutParams.WRAP_CONTENT
-                        )
-                        curParams.height = WindowManager.LayoutParams.WRAP_CONTENT
-                        runCatching { wm.updateViewLayout(curView, curParams) }
-                        publishBounds()
+                    // With PRIVATE_FLAG_NO_MOVE_ANIMATION active, in-place WRAP_CONTENT settle is atomic
+                    // and avoids recreating Dialog/ComposeView/BackgroundBlurDrawable (zero flash).
+                    fillWindowHeightState.value = false
+                    composeView?.layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    curParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    val dlgWin = activeDialog?.window
+                    if (dlgWin != null) {
+                        dlgWin.setLayout(curParams.width, WindowManager.LayoutParams.WRAP_CONTENT)
                     } else {
-                        performDirectWindowSwap(
-                            targetW = curParams.width,
-                            targetX = curParams.x,
-                            targetGravity = curParams.gravity,
-                            targetY = curParams.y,
-                            targetH = WindowManager.LayoutParams.WRAP_CONTENT,
-                            beforeSwap = {
-                                fillWindowHeightState.value = false
-                            }
-                        ) {
-                            publishBounds()
-                        }
+                        runCatching { wm.updateViewLayout(curView, curParams) }
                     }
+                    publishBounds()
                 }
                 expandSettleRunnable = settle
-                mainHandler.postDelayed(settle, 275L)
+                mainHandler.postDelayed(settle, 255L)
             }
 
             val beginExpandAnim = {
@@ -1132,6 +1493,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                 expandUpwardState.value == upward &&
                 fillWindowHeightState.value
             if (alreadyMatches) {
+                if (initBlur > 0) applyWindowCrossBlur(initBlur, initCorner)
                 beginExpandAnim()
             } else {
                 performDirectWindowSwap(
@@ -1140,6 +1502,9 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
                     targetGravity = nextGravity,
                     targetY = nextWindowY,
                     targetH = morphWindowH,
+                    initialBlurRadiusPx = initBlur,
+                    initialCardBounds = initPillBounds,
+                    initialCornerPx = initCorner,
                     beforeSwap = {
                         expandUpwardState.value = upward
                         fillWindowHeightState.value = true
@@ -1170,6 +1535,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             lastExpandedHeightByMode.clear()
             isDragging = false
             isMorphing = false
+            resizeLockedHeight = false
             fillWindowHeightState.value = false
             cardCenterOffsetPxState.floatValue = 0f
             cancelPendingSwap()
@@ -1380,7 +1746,37 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         val params = layoutParams ?: return
         cancelExpandSettle()
         isMorphing = false
-        if (fillWindowHeightState.value) {
+        val isVerticalResize = edge == OverlayResizeEdge.TOP ||
+            edge == OverlayResizeEdge.TOP_LEFT ||
+            edge == OverlayResizeEdge.TOP_RIGHT ||
+            edge == OverlayResizeEdge.BOTTOM ||
+            edge == OverlayResizeEdge.BOTTOM_LEFT ||
+            edge == OverlayResizeEdge.BOTTOM_RIGHT
+        if (isVerticalResize) {
+            val inset = cardInsetPx()
+            val curH = rootView?.height?.takeIf { it > 0 } ?: (lastCardHeightPx + inset * 2)
+            val maxResizeH = if (expandUpwardState.value) {
+                (screenHeightPx - targetWindowBottomMarginPx).coerceAtLeast(curH)
+            } else {
+                (screenHeightPx - targetWindowY.coerceAtLeast(0)).coerceAtLeast(curH)
+            }
+            resizeLockedHeight = true
+            fillWindowHeightState.value = true
+            if (params.height != maxResizeH) {
+                composeView?.layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                params.height = maxResizeH
+                val dlgWin = activeDialog?.window
+                if (dlgWin != null) {
+                    dlgWin.setLayout(params.width, maxResizeH)
+                } else {
+                    rootView?.let { runCatching { wm.updateViewLayout(it, params) } }
+                }
+            }
+        } else if (fillWindowHeightState.value) {
+            resizeLockedHeight = false
             fillWindowHeightState.value = false
             composeView?.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1476,6 +1872,8 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     }
 
     private fun endResize() {
+        val wasLockedHeight = resizeLockedHeight
+        resizeLockedHeight = false
         isResizingState.value = false
         lastExpandedHeightByMode.clear()
         val params = layoutParams ?: return
@@ -1483,6 +1881,21 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         expandedWindowWidthPx = params.width
         expandedWidthPxState.intValue = params.width
         prefs.setOverlaySize(isLandscape, params.width, chatMaxHeightDpState.floatValue.roundToInt())
+        if (wasLockedHeight && isShowing && !isDismissing && overlayState.value == OverlayDisplayState.EXPANDED) {
+            fillWindowHeightState.value = false
+            composeView?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
+            val dlgWin = activeDialog?.window
+            if (dlgWin != null) {
+                dlgWin.setLayout(params.width, WindowManager.LayoutParams.WRAP_CONTENT)
+            } else {
+                rootView?.let { runCatching { wm.updateViewLayout(it, params) } }
+            }
+            publishBounds()
+        }
     }
 
     private data class OverlayGeometry(
@@ -1845,6 +2258,11 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             params.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
         }
+        // Suppress WMS startMoveAnimation() so bottom-anchored vertical resize/settle never bounces.
+        runCatching {
+            val f = WindowManager.LayoutParams::class.java.getField("privateFlags")
+            f.setInt(params, f.getInt(params) or 0x00000040)
+        }
     }
 
     private fun getStatusBarHeightPx(): Int {
@@ -1871,10 +2289,20 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             registry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
 
+        fun onFreeze() {
+            if (registry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                registry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+            }
+            if (registry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            }
+        }
+
         fun onDestroy() {
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+            onFreeze()
+            if (registry.currentState.isAtLeast(Lifecycle.State.CREATED)) {
+                registry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+            }
             store.clear()
         }
     }
@@ -2057,6 +2485,460 @@ private fun rememberSparklePulse(active: Boolean): Pair<Float, Float> {
     return scale to alpha
 }
 
+private fun liveVoicePalette(phase: LiveVoicePhase, isMuted: Boolean): Pair<Color, Color> = when {
+    isMuted -> Color(0xFFB86670) to Color(0xFF8A5A64)
+    phase == LiveVoicePhase.SPEAKING -> Color(0xFF3CE0A3) to Color(0xFF47C8F5)
+    phase == LiveVoicePhase.THINKING || phase == LiveVoicePhase.CONNECTING -> Color(0xFFFFB547) to Color(0xFFFFD480)
+    else -> Color(0xFF56A8FF) to Color(0xFF8CD3FF)
+}
+
+@Composable
+private fun LiveCapsuleAmbientGlowLayer(
+    active: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val fadeAlphaState = animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = 260, easing = AgyMotion.StrongEaseOut),
+        label = "liveGlowFade"
+    )
+    if (!active && fadeAlphaState.value <= 0.005f) return
+
+    val statusFlow = remember {
+        LiveVoiceSessionManager.state.map { it.phase to it.isMuted }.distinctUntilChanged()
+    }
+    val statusPair by statusFlow.collectAsStateWithLifecycle(
+        initialValue = LiveVoiceSessionManager.state.value.let { it.phase to it.isMuted }
+    )
+    val (phase, isMuted) = statusPair
+    val (targetPrimary, targetSecondary) = liveVoicePalette(phase, isMuted)
+    val primaryColorState = animateColorAsState(
+        targetValue = targetPrimary,
+        animationSpec = tween(durationMillis = 360, easing = AgyMotion.StrongEaseOut),
+        label = "liveGlowPrimary"
+    )
+    val secondaryColorState = animateColorAsState(
+        targetValue = targetSecondary,
+        animationSpec = tween(durationMillis = 360, easing = AgyMotion.StrongEaseOut),
+        label = "liveGlowSecondary"
+    )
+
+    val timeSecState = remember { mutableFloatStateOf(0f) }
+    val smoothAmpState = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { ns ->
+                val dt = if (lastNs == 0L) 0.016f else ((ns - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNs = ns
+                timeSecState.floatValue += dt
+                val snap = LiveVoiceSessionManager.state.value
+                val rawAmp = when {
+                    !snap.isActive || snap.isMuted -> 0f
+                    snap.phase == LiveVoicePhase.SPEAKING -> snap.aiAmplitude.coerceIn(0f, 1f)
+                    else -> snap.userAmplitude.coerceIn(0f, 1f)
+                }
+                val cur = smoothAmpState.floatValue
+                val rate = if (rawAmp > cur) 18f else 7.5f
+                smoothAmpState.floatValue = cur + (rawAmp - cur) * (1f - exp(-dt * rate))
+            }
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val fade = fadeAlphaState.value
+        if (w <= 2f || h <= 2f || fade <= 0.005f) return@Canvas
+
+        val t = timeSecState.floatValue
+        val amp = smoothAmpState.floatValue.coerceIn(0f, 1f)
+        val boostedAmp = amp.pow(0.62f)
+        val breath = 0.5f - 0.5f * cos(t * 2.1f)
+        val isThinking = phase == LiveVoicePhase.THINKING || phase == LiveVoicePhase.CONNECTING
+        val primary = primaryColorState.value
+        val secondary = secondaryColorState.value
+
+        val driftX = sin(t * 1.15f) * 2.2.dp.toPx()
+        val driftY = cos(t * 0.85f) * 1.4.dp.toPx()
+
+        val mainAlpha = when {
+            isMuted -> 0.16f * fade
+            isThinking -> (0.25f + 0.13f * breath) * fade
+            else -> ((0.24f + 0.06f * breath + 0.30f * boostedAmp) * fade).coerceIn(0f, 0.58f)
+        }
+
+        // 1. Right-side primary diffused bloom anchored behind the voiceprint
+        val r1 = h * (1.28f + 0.38f * boostedAmp + 0.10f * breath)
+        drawCircle(
+            brush = Brush.radialGradient(
+                0.0f to primary.copy(alpha = mainAlpha),
+                0.36f to primary.copy(alpha = mainAlpha * 0.52f),
+                0.70f to primary.copy(alpha = mainAlpha * 0.13f),
+                1.0f to Color.Transparent,
+                center = Offset(w * 0.79f + driftX, h * 0.54f + driftY),
+                radius = r1
+            ),
+            radius = r1,
+            center = Offset(w * 0.79f + driftX, h * 0.54f + driftY)
+        )
+
+        // 2. Secondary complementary mist drifting beneath center-right
+        val r2 = h * (1.12f + 0.24f * boostedAmp)
+        val secAlpha = mainAlpha * 0.52f
+        val c2 = Offset(w * 0.64f - driftX * 0.7f, h * 0.74f)
+        drawCircle(
+            brush = Brush.radialGradient(
+                0.0f to secondary.copy(alpha = secAlpha),
+                0.36f to secondary.copy(alpha = secAlpha * 0.52f),
+                0.70f to secondary.copy(alpha = secAlpha * 0.13f),
+                1.0f to Color.Transparent,
+                center = c2,
+                radius = r2
+            ),
+            radius = r2,
+            center = c2
+        )
+
+        // 3. Subtle lower inner caustic reflection under waveform
+        if (!isMuted) {
+            val r3 = h * 0.74f
+            val c3Color = lerp(primary, Color.White, 0.32f)
+            val c3Alpha = mainAlpha * 0.42f
+            val c3 = Offset(w * 0.78f, h * 1.06f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0.0f to c3Color.copy(alpha = c3Alpha),
+                    0.36f to c3Color.copy(alpha = c3Alpha * 0.52f),
+                    0.70f to c3Color.copy(alpha = c3Alpha * 0.13f),
+                    1.0f to Color.Transparent,
+                    center = c3,
+                    radius = r3
+                ),
+                radius = r3,
+                center = c3
+            )
+        }
+
+        // 4. Whisper-soft catchlight under the left Gemini sparkle
+        val r4 = h * 0.86f
+        val c4Alpha = (if (isMuted) 0.05f else (0.08f + 0.05f * breath + 0.08f * boostedAmp)) * fade
+        val c4 = Offset(w * 0.19f, h * 0.52f)
+        drawCircle(
+            brush = Brush.radialGradient(
+                0.0f to primary.copy(alpha = c4Alpha),
+                0.36f to primary.copy(alpha = c4Alpha * 0.52f),
+                0.70f to primary.copy(alpha = c4Alpha * 0.13f),
+                1.0f to Color.Transparent,
+                center = c4,
+                radius = r4
+            ),
+            radius = r4,
+            center = c4
+        )
+    }
+}
+
+@Composable
+private fun LiveCapsuleVoiceprintCanvas(
+    modifier: Modifier = Modifier
+) {
+    val statusFlow = remember {
+        LiveVoiceSessionManager.state.map { it.phase to it.isMuted }.distinctUntilChanged()
+    }
+    val statusPair by statusFlow.collectAsStateWithLifecycle(
+        initialValue = LiveVoiceSessionManager.state.value.let { it.phase to it.isMuted }
+    )
+    val (phase, isMuted) = statusPair
+    val (targetPrimary, targetSecondary) = liveVoicePalette(phase, isMuted)
+    val primaryColorState = animateColorAsState(
+        targetValue = targetPrimary,
+        animationSpec = tween(durationMillis = 320, easing = AgyMotion.StrongEaseOut),
+        label = "liveBarPrimary"
+    )
+    val secondaryColorState = animateColorAsState(
+        targetValue = targetSecondary,
+        animationSpec = tween(durationMillis = 320, easing = AgyMotion.StrongEaseOut),
+        label = "liveBarSecondary"
+    )
+
+    val weights = remember { floatArrayOf(0.46f, 0.82f, 1.0f, 0.82f, 0.46f) }
+    val offsets = remember { floatArrayOf(0f, 0.85f, 1.70f, 2.55f, 3.40f) }
+    val barHeightsDp = remember { floatArrayOf(3.4f, 3.8f, 4.2f, 3.8f, 3.4f) }
+    val frameTick = remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        var lastNs = 0L
+        var timeSec = 0f
+        while (true) {
+            withFrameNanos { ns ->
+                val dt = if (lastNs == 0L) 0.016f else ((ns - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNs = ns
+                timeSec += dt
+                val snap = LiveVoiceSessionManager.state.value
+                val curMuted = snap.isMuted
+                val curThinking = snap.phase == LiveVoicePhase.THINKING || snap.phase == LiveVoicePhase.CONNECTING
+                val rawAmp = when {
+                    !snap.isActive || curMuted -> 0f
+                    snap.phase == LiveVoicePhase.SPEAKING -> snap.aiAmplitude.coerceIn(0f, 1f)
+                    else -> snap.userAmplitude.coerceIn(0f, 1f)
+                }
+                val boosted = rawAmp.pow(0.62f)
+                for (i in 0..4) {
+                    val targetDp = when {
+                        curMuted -> 3.0f
+                        curThinking -> {
+                            val w = (0.5f - 0.5f * cos(timeSec * 5.6f + offsets[i])).coerceIn(0f, 1f)
+                            val curved = w * w
+                            3.4f + (12.5f - 3.4f) * curved * (0.72f + 0.28f * weights[i])
+                        }
+                        else -> {
+                            val idleBreath = 3.2f + 1.6f * (0.5f - 0.5f * cos(timeSec * 3.8f + offsets[i])) * weights[i]
+                            val voiceMod = 0.78f + 0.22f * sin(timeSec * 6.2f + offsets[i])
+                            val excursion = (14.8f * weights[i] - idleBreath).coerceAtLeast(0f) * boosted * voiceMod
+                            (idleBreath + excursion).coerceIn(3.0f, 14.8f)
+                        }
+                    }
+                    val cur = barHeightsDp[i]
+                    val rate = if (targetDp > cur) 22f else 10f
+                    barHeightsDp[i] = cur + (targetDp - cur) * (1f - exp(-dt * rate))
+                }
+                frameTick.intValue++
+            }
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        // Read frameTick solely inside DrawScope so recomposition/layout never run per frame
+        frameTick.intValue
+        val barW = 2.1.dp.toPx()
+        val gap = 2.0.dp.toPx()
+        val totalW = barW * 5f + gap * 4f
+        val startX = (size.width - totalW) * 0.5f
+        val centerY = size.height * 0.5f
+        val barColor = if (isMuted) primaryColorState.value.copy(alpha = 0.65f) else primaryColorState.value
+        val topColor = if (isMuted) secondaryColorState.value.copy(alpha = 0.65f) else lerp(barColor, Color.White, 0.26f)
+        val radius = CornerRadius(barW * 0.5f, barW * 0.5f)
+        val fillBrush = Brush.verticalGradient(
+            colors = listOf(topColor, barColor),
+            startY = 0f,
+            endY = size.height
+        )
+        for (i in 0..4) {
+            val hPx = barHeightsDp[i].dp.toPx().coerceIn(barW, size.height)
+            val x = startX + i * (barW + gap)
+            drawRoundRect(
+                brush = fillBrush,
+                topLeft = Offset(x, centerY - hPx * 0.5f),
+                size = Size(barW, hPx),
+                cornerRadius = radius
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveCapsuleSparkle(
+    isPill: Boolean,
+    isLiveVoiceActive: Boolean,
+    isRunning: Boolean,
+    sparklePulseScale: Float,
+    sparklePulseAlpha: Float,
+    modifier: Modifier = Modifier
+) {
+    val liveMode = isPill && isLiveVoiceActive
+    val scaleState = remember { mutableFloatStateOf(1f) }
+    val alphaState = remember { mutableFloatStateOf(1f) }
+    if (liveMode) {
+        val mutedFlow = remember {
+            LiveVoiceSessionManager.state.map { it.isMuted }.distinctUntilChanged()
+        }
+        val isMuted by mutedFlow.collectAsStateWithLifecycle(
+            initialValue = LiveVoiceSessionManager.state.value.isMuted
+        )
+        LaunchedEffect(isMuted) {
+            var lastNs = 0L
+            var t = 0f
+            var smoothAmp = 0f
+            while (true) {
+                withFrameNanos { ns ->
+                    val dt = if (lastNs == 0L) 0.016f else ((ns - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                    lastNs = ns
+                    t += dt
+                    val snap = LiveVoiceSessionManager.state.value
+                    val rawAmp = when {
+                        !snap.isActive || snap.isMuted -> 0f
+                        snap.phase == LiveVoicePhase.SPEAKING -> snap.aiAmplitude.coerceIn(0f, 1f)
+                        else -> snap.userAmplitude.coerceIn(0f, 1f)
+                    }
+                    val rate = if (rawAmp > smoothAmp) 16f else 7f
+                    smoothAmp += (rawAmp - smoothAmp) * (1f - exp(-dt * rate))
+                    val breath = 0.5f - 0.5f * cos(t * 2.1f)
+                    if (isMuted) {
+                        scaleState.floatValue = 0.96f
+                        alphaState.floatValue = 0.55f
+                    } else {
+                        scaleState.floatValue = 1f + 0.035f * breath + 0.065f * smoothAmp
+                        alphaState.floatValue = 0.90f + 0.10f * breath
+                    }
+                }
+            }
+        }
+    }
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                if (liveMode) {
+                    val s = scaleState.floatValue
+                    scaleX = s
+                    scaleY = s
+                    alpha = alphaState.floatValue
+                } else if (isRunning) {
+                    scaleX = sparklePulseScale
+                    scaleY = sparklePulseScale
+                    alpha = sparklePulseAlpha
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        GeminiSparkleIcon(size = if (isPill) 17.5.dp else 16.dp)
+    }
+}
+
+@Composable
+private fun OverlayLiveVoiceBar(
+    isDark: Boolean,
+    isEn: Boolean,
+    overlayGlassBackdrop: SoftGlassBackdropState,
+    serviceContext: Context
+) {
+    val c = agyColors()
+    val liveVoice by LiveVoiceSessionManager.state.collectAsStateWithLifecycle()
+    var overlayVoiceSec by remember(liveVoice.startedAtMs) { mutableIntStateOf(0) }
+    LaunchedEffect(liveVoice.isActive, liveVoice.startedAtMs) {
+        while (liveVoice.isActive && liveVoice.startedAtMs > 0L) {
+            overlayVoiceSec = ((System.currentTimeMillis() - liveVoice.startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+            delay(1000L)
+        }
+    }
+    val lvDotColor = liveVoicePalette(liveVoice.phase, liveVoice.isMuted).first
+    val lvAmp = if (liveVoice.phase == LiveVoicePhase.SPEAKING) liveVoice.aiAmplitude else liveVoice.userAmplitude
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        HyperSoftGlassSurface(
+            backdrop = overlayGlassBackdrop,
+            isDark = isDark,
+            baseBg = c.surface,
+            shape = CircleShape,
+            cornerRadiusDp = 19.dp,
+            blurRadiusDp = 7.5.dp,
+            accentTint = if (liveVoice.isMuted) c.red else null,
+            accentStrength = if (liveVoice.isMuted) 0.24f else 0f,
+            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+            showAmbientShadow = false,
+            transparentBackdrop = true,
+            lensRefraction = 0.18f,
+            onClick = { LiveVoiceSessionManager.toggleMute() },
+            modifier = Modifier.size(38.dp)
+        ) {
+            Icon(
+                imageVector = if (liveVoice.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                contentDescription = if (liveVoice.isMuted) trUi("取消静音", "Unmute") else trUi("静音", "Mute"),
+                tint = if (liveVoice.isMuted) c.red else c.textPrimary,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        HyperSoftGlassSurface(
+            backdrop = overlayGlassBackdrop,
+            isDark = isDark,
+            baseBg = c.surface,
+            shape = RoundedCornerShape(999.dp),
+            cornerRadiusDp = 19.dp,
+            blurRadiusDp = 7.5.dp,
+            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+            accentTint = null,
+            accentStrength = 0f,
+            showAmbientShadow = false,
+            transparentBackdrop = true,
+            lensRefraction = 0.18f,
+            onClick = { AgyEngineService.requestFocusLiveVoiceSession() },
+            modifier = Modifier
+                .weight(1f)
+                .height(38.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                VoiceAmplitudeWaveform(
+                    amplitude = lvAmp,
+                    tint = lvDotColor
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = liveVoice.phaseLabel(isEn),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "%02d:%02d".format(overlayVoiceSec / 60, overlayVoiceSec % 60),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = c.textMuted,
+                    maxLines = 1
+                )
+            }
+        }
+        HyperSoftGlassSurface(
+            backdrop = overlayGlassBackdrop,
+            isDark = isDark,
+            baseBg = c.surface,
+            shape = CircleShape,
+            cornerRadiusDp = 19.dp,
+            blurRadiusDp = 7.5.dp,
+            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+            showAmbientShadow = false,
+            transparentBackdrop = true,
+            lensRefraction = 0.18f,
+            onClick = { LiveVoiceSessionManager.toggleSpeaker() },
+            modifier = Modifier.size(38.dp)
+        ) {
+            Icon(
+                imageVector = if (liveVoice.isSpeakerOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.PhoneInTalk,
+                contentDescription = if (liveVoice.isSpeakerOn) trUi("扬声器", "Speaker") else trUi("听筒", "Earpiece"),
+                tint = c.textPrimary,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFEA4335))
+                .clickable { AgyEngineService.requestStopLiveVoiceFromOverlay(serviceContext) },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Rounded.CallEnd,
+                contentDescription = trUi("挂断", "Hang up"),
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
 @Composable
 private fun CapsuleStatusIndicator(
     isRunning: Boolean,
@@ -2064,23 +2946,25 @@ private fun CapsuleStatusIndicator(
     accentColor: Color,
     idleColor: Color,
     doneColor: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isLiveVoice: Boolean = false
 ) {
     val stateKey = when {
+        isLiveVoice -> 3
         isRunning -> 1
         showDoneCheck -> 2
         else -> 0
     }
     val energy by animateFloatAsState(
-        targetValue = if (isRunning) 1f else 0f,
+        targetValue = if (isRunning && !isLiveVoice) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
         label = "capsuleWaveEnergy"
     )
-    val phase = rememberCapsuleWavePhase(active = isRunning || energy > 0.01f)
+    val phase = rememberCapsuleWavePhase(active = !isLiveVoice && (isRunning || energy > 0.01f))
 
     AnimatedContent(
         targetState = stateKey,
-        modifier = modifier.size(width = 18.dp, height = 16.dp),
+        modifier = modifier.size(width = 19.dp, height = 16.dp),
         transitionSpec = {
             (scaleIn(
                 initialScale = 0.65f,
@@ -2093,7 +2977,9 @@ private fun CapsuleStatusIndicator(
         },
         label = "capsuleStatusSwap"
     ) { mode ->
-        if (mode == 2) {
+        if (mode == 3) {
+            LiveCapsuleVoiceprintCanvas(modifier = Modifier.fillMaxSize())
+        } else if (mode == 2) {
             var started by remember { mutableStateOf(false) }
             LaunchedEffect(Unit) { started = true }
             val drawP by animateFloatAsState(
@@ -2386,6 +3272,9 @@ private fun FloatingOverlayCardRoot(
     expandedCornerDp: Float,
     cardCenterOffsetPx: Float,
     maxRevealHeightPx: Int,
+    crossWindowBlurEnabled: Boolean,
+    onUpdateCrossBlur: (blurRadiusPx: Int, cornerRadiusPx: Float) -> Unit,
+    onCardBoundsChanged: (left: Int, top: Int, right: Int, bottom: Int, cornerPx: Float) -> Unit,
     draftTextState: MutableState<String>,
     showAttachMenuState: MutableState<Boolean>,
     actionSheetSessionState: MutableState<SessionSummary?>,
@@ -2425,6 +3314,10 @@ private fun FloatingOverlayCardRoot(
     val isRecording by AudioCaptureHelper.isRecording.collectAsStateWithLifecycle()
     val elapsedMs by AudioCaptureHelper.elapsedMs.collectAsStateWithLifecycle()
     val amplitude by AudioCaptureHelper.amplitude.collectAsStateWithLifecycle()
+    val isLiveVoiceActive by remember {
+        LiveVoiceSessionManager.state.map { it.isActive }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = LiveVoiceSessionManager.state.value.isActive)
+    val isEn = isAppEn()
     val themeMode = prefs.themeMode
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -2498,6 +3391,20 @@ private fun FloatingOverlayCardRoot(
         }
     }
 
+    val isUserDraggingList by listState.interactionSource.collectIsDraggedAsState()
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
+
+    val isOverlaySmoothActive = snap.isRunning || isLiveVoiceActive
+    var overlaySmoothTail by remember { mutableStateOf(false) }
+    LaunchedEffect(isOverlaySmoothActive) {
+        if (isOverlaySmoothActive) {
+            overlaySmoothTail = true
+        } else {
+            delay(550L)
+            overlaySmoothTail = false
+        }
+    }
+
     // Re-evaluate auto-follow after a user scroll/fling settles, without falsely pausing on content growth
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }
@@ -2509,15 +3416,62 @@ private fun FloatingOverlayCardRoot(
                     followBottom = atBottom
                     val total = listState.layoutInfo.totalItemsCount
                     if (atBottom && total > 0 && listState.canScrollForward) {
-                        listState.scrollToItem(total - 1, Int.MAX_VALUE)
+                        isProgrammaticScroll = true
+                        try {
+                            listState.scrollToItem(total - 1, Int.MAX_VALUE)
+                        } finally {
+                            isProgrammaticScroll = false
+                        }
                     }
                 }
             }
     }
 
-    // Keep pinned to the bottom whenever content grows (new items, streaming text, expanding tool cards)
-    LaunchedEffect(listState, isExpanded, hasActiveSession) {
-        if (!isExpanded || !hasActiveSession) return@LaunchedEffect
+    // Smooth exponential bottom glide during streaming / live voice (plus brief drain tail)
+    LaunchedEffect(listState, isExpanded, hasActiveSession, followBottom, isOverlaySmoothActive, overlaySmoothTail) {
+        if (!isExpanded || !hasActiveSession || !followBottom) return@LaunchedEffect
+        if (!isOverlaySmoothActive && !overlaySmoothTail) return@LaunchedEffect
+        var lastFrameNs = 0L
+        while (true) {
+            var dtSec = 0.016f
+            withFrameNanos { ns ->
+                if (lastFrameNs != 0L) {
+                    dtSec = ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                }
+                lastFrameNs = ns
+            }
+            if (isUserDraggingList || !followBottom) continue
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total <= 0) continue
+            val lastVis = info.visibleItemsInfo.lastOrNull() ?: continue
+            if (lastVis.index >= total - 1) {
+                val overflowPx = (lastVis.offset + lastVis.size - info.viewportEndOffset).toFloat()
+                if (overflowPx > 0.75f) {
+                    val factor = 1f - kotlin.math.exp(-14f * dtSec)
+                    val step = maxOf(1.5f, overflowPx * factor).coerceAtMost(overflowPx)
+                    isProgrammaticScroll = true
+                    try {
+                        listState.scrollBy(step)
+                    } finally {
+                        isProgrammaticScroll = false
+                    }
+                }
+            } else {
+                val step = maxOf(24f, info.viewportSize.height * 0.28f * (dtSec / 0.016f))
+                isProgrammaticScroll = true
+                try {
+                    listState.scrollBy(step)
+                } finally {
+                    isProgrammaticScroll = false
+                }
+            }
+        }
+    }
+
+    // Keep pinned to the bottom for non-streaming jumps (expanding card, tool cards toggling, etc.)
+    LaunchedEffect(listState, isExpanded, hasActiveSession, isOverlaySmoothActive, overlaySmoothTail) {
+        if (!isExpanded || !hasActiveSession || isOverlaySmoothActive || overlaySmoothTail) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo
             val lastVis = info.visibleItemsInfo.lastOrNull()
@@ -2526,8 +3480,13 @@ private fun FloatingOverlayCardRoot(
         }
             .distinctUntilChanged()
             .collect { (total, canScrollFwd, _) ->
-                if (followBottom && !listState.isScrollInProgress && total > 0 && canScrollFwd) {
-                    listState.scrollToItem(total - 1, Int.MAX_VALUE)
+                if (followBottom && !listState.isScrollInProgress && !isProgrammaticScroll && total > 0 && canScrollFwd) {
+                    isProgrammaticScroll = true
+                    try {
+                        listState.scrollToItem(total - 1, Int.MAX_VALUE)
+                    } finally {
+                        isProgrammaticScroll = false
+                    }
                 }
             }
     }
@@ -2570,8 +3529,15 @@ private fun FloatingOverlayCardRoot(
             followBottom = true
         }
         val total = listState.layoutInfo.totalItemsCount
-        if (isExpanded && total > 0 && followBottom && !listState.isScrollInProgress) {
-            listState.scrollToItem(total - 1, Int.MAX_VALUE)
+        if (isExpanded && total > 0 && followBottom && !listState.isScrollInProgress &&
+            (userSentNew || (!isOverlaySmoothActive && !overlaySmoothTail))
+        ) {
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToItem(total - 1, Int.MAX_VALUE)
+            } finally {
+                isProgrammaticScroll = false
+            }
         }
     }
     LaunchedEffect(snap.overlayFeedback) {
@@ -2591,6 +3557,14 @@ private fun FloatingOverlayCardRoot(
     }
 
     fun startVoice() {
+        if (LiveVoiceSessionManager.state.value.isActive) {
+            android.widget.Toast.makeText(
+                serviceContext,
+                AppI18n.tr("请先挂断实时语音", "Hang up live voice first"),
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         if (!AudioCaptureHelper.hasRecordPermission(serviceContext)) {
             onRequestMicPermission()
             return
@@ -2641,12 +3615,12 @@ private fun FloatingOverlayCardRoot(
         val targetWidthDp = with(density) { cardVisualWidthPx.coerceAtLeast(1).toDp() }
         val animatedWidthDpRaw by animateDpAsState(
             targetValue = targetWidthDp,
-            animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
+            animationSpec = if (isResizing) snap() else tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardWidth"
         )
         val animatedCenterOffsetPxRaw by animateFloatAsState(
             targetValue = cardCenterOffsetPx,
-            animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
+            animationSpec = if (isResizing) snap() else tween(durationMillis = morphDurationMs, easing = crispEase),
             label = "overlayCardCenterOffset"
         )
         val effectiveWidthDp = if (isResizing) targetWidthDp else animatedWidthDpRaw
@@ -2755,14 +3729,48 @@ private fun FloatingOverlayCardRoot(
             val cardShape = remember(animatedCornerDp, animatedCornerSmoothing) {
                 SmoothRoundedCornerShape(animatedCornerDp, animatedCornerSmoothing)
             }
+            val overlayGlassBackdrop = rememberSoftGlassBackdropState()
+            val wantsCrossBlur = crossWindowBlurEnabled && visible && !isExpandingToFull &&
+                (isExpanded || fillWindowHeight || morphProgress > 0.005f)
+            val targetCrossBlurPx = if (wantsCrossBlur) with(density) { 22.dp.toPx().roundToInt() } else 0
+            LaunchedEffect(targetCrossBlurPx, animatedCornerDp, isPill) {
+                val cornerPx = with(density) { (animatedCornerDp.toPx() * if (isPill) 1f else 1.02f) }
+                onUpdateCrossBlur(targetCrossBlurPx, cornerPx)
+            }
+            val animatedOuterPadDp by animateDpAsState(
+                targetValue = if (isPill) 2.dp else 0.dp,
+                animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
+                label = "overlayOuterPad"
+            )
+            val cardBaseColor by androidx.compose.animation.animateColorAsState(
+                targetValue = if (isPill && isDark) Color(0xFF0A0A0A) else c.surface,
+                animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
+                label = "overlayCardBaseColor"
+            )
+            val cardSurfaceAlpha by animateFloatAsState(
+                targetValue = when {
+                    isPill -> 1f
+                    crossWindowBlurEnabled -> if (isDark) 0.76f else 0.82f
+                    else -> if (isDark) 0.94f else 0.96f
+                },
+                animationSpec = tween(durationMillis = morphDurationMs, easing = crispEase),
+                label = "overlayCardSurfaceAlpha"
+            )
+            val cardFillColor = cardBaseColor.copy(alpha = cardSurfaceAlpha)
+            val resizeBorderAlpha by animateFloatAsState(
+                targetValue = if (activeResizeEdge != null && !isPill) 1f else 0f,
+                animationSpec = tween(durationMillis = 140, easing = AgyMotion.StrongEaseOut),
+                label = "overlayResizeBorderAlpha"
+            )
             Surface(
                 shape = cardShape,
-                color = c.surface.copy(alpha = if (isDark) 0.96f else 0.98f),
+                color = cardFillColor,
                 shadowElevation = 0.dp,
-                border = BorderStroke(
-                    width = if (activeResizeEdge != null && !isPill) 1.2.dp else 0.8.dp,
-                    color = if (activeResizeEdge != null && !isPill) c.accent.copy(alpha = 0.55f) else c.borderStrong
-                ),
+                border = if (resizeBorderAlpha > 0.01f && !isPill) {
+                    BorderStroke(1.2.dp, c.accent.copy(alpha = 0.55f * resizeBorderAlpha))
+                } else {
+                    null
+                },
                 modifier = Modifier
                     .then(
                         if (cardVisualWidthPx > 0) Modifier.width(effectiveWidthDp) else Modifier.fillMaxWidth()
@@ -2771,8 +3779,17 @@ private fun FloatingOverlayCardRoot(
                         translationX = effectiveCenterOffsetPx
                         alpha = if (isExpandingToFull) 0.99f else 1f
                     }
-                    .padding(horizontal = 2.dp, vertical = 2.dp)
+                    .padding(animatedOuterPadDp)
                     .onGloballyPositioned { coords ->
+                        val b = coords.boundsInWindow()
+                        val cornerPx = with(density) { (animatedCornerDp.toPx() * if (isPill) 1f else 1.02f) }
+                        onCardBoundsChanged(
+                            ceil(b.left).toInt(),
+                            ceil(b.top).toInt(),
+                            floor(b.right).toInt(),
+                            floor(b.bottom).toInt(),
+                            cornerPx
+                        )
                         onCardMeasured(coords.size.width, coords.size.height)
                     }
             ) {
@@ -2794,6 +3811,44 @@ private fun FloatingOverlayCardRoot(
                         .fillMaxWidth()
                         .drawWithContent {
                             drawContent()
+                            // Subtle 0.65dp 135-degree hairline specular rim on the outer glass card
+                            val w = size.width
+                            val h = size.height
+                            if (w > 4f && h > 4f && resizeBorderAlpha < 0.99f) {
+                                val rimW = 0.65.dp.toPx()
+                                val inset = rimW * 0.5f
+                                val rad = (animatedCornerDp.toPx() - inset).coerceIn(0f, minOf(w, h) * 0.5f)
+                                val rimFade = (1f - resizeBorderAlpha).coerceIn(0f, 1f)
+                                if (rimFade > 0.01f) {
+                                    val rimColors = if (isPill) {
+                                        val cEdge = if (isDark) Color.White.copy(alpha = 0.10f * rimFade) else Color.Black.copy(alpha = 0.08f * rimFade)
+                                        listOf(cEdge, cEdge)
+                                    } else if (isDark) {
+                                        listOf(
+                                            Color.White.copy(alpha = 0.20f * rimFade),
+                                            Color.White.copy(alpha = 0.04f * rimFade),
+                                            Color.White.copy(alpha = 0.10f * rimFade)
+                                        )
+                                    } else {
+                                        listOf(
+                                            Color.White.copy(alpha = 0.82f * rimFade),
+                                            Color(0x309EB0C8).copy(alpha = 0.19f * rimFade),
+                                            Color.White.copy(alpha = 0.50f * rimFade)
+                                        )
+                                    }
+                                    drawRoundRect(
+                                        brush = Brush.linearGradient(
+                                            colors = rimColors,
+                                            start = Offset.Zero,
+                                            end = Offset(w, h)
+                                        ),
+                                        topLeft = Offset(inset, inset),
+                                        size = Size((w - rimW).coerceAtLeast(1f), (h - rimW).coerceAtLeast(1f)),
+                                        cornerRadius = CornerRadius(rad, rad),
+                                        style = Stroke(width = rimW)
+                                    )
+                                }
+                            }
                             val p = holdCloseProgress.coerceIn(0f, 1f)
                             if (p > 0.001f) {
                                 val strokePx = 2.2.dp.toPx()
@@ -2925,21 +3980,16 @@ private fun FloatingOverlayCardRoot(
                                 )
                             }
                     ) {
-                        Box(
+                        LiveCapsuleSparkle(
+                            isPill = isPill,
+                            isLiveVoiceActive = isLiveVoiceActive,
+                            isRunning = snap.isRunning,
+                            sparklePulseScale = sparklePulseScale,
+                            sparklePulseAlpha = sparklePulseAlpha,
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
                                 .padding(start = if (isPill) 0.dp else 2.dp)
-                                .graphicsLayer {
-                                    if (snap.isRunning) {
-                                        scaleX = sparklePulseScale
-                                        scaleY = sparklePulseScale
-                                        alpha = sparklePulseAlpha
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            GeminiSparkleIcon(size = if (isPill) 17.5.dp else 16.dp)
-                        }
+                        )
                         androidx.compose.animation.AnimatedVisibility(
                             visible = isPill,
                             enter = fadeIn(tween(140)),
@@ -2947,11 +3997,12 @@ private fun FloatingOverlayCardRoot(
                             modifier = Modifier.align(Alignment.CenterEnd)
                         ) {
                             CapsuleStatusIndicator(
-                                isRunning = snap.isRunning,
-                                showDoneCheck = showDoneCheck,
+                                isRunning = snap.isRunning || isLiveVoiceActive,
+                                showDoneCheck = showDoneCheck && !isLiveVoiceActive,
                                 accentColor = c.accent,
                                 idleColor = c.textSecondary.copy(alpha = 0.52f),
-                                doneColor = c.green
+                                doneColor = c.green,
+                                isLiveVoice = isLiveVoiceActive
                             )
                         }
                         androidx.compose.animation.AnimatedVisibility(
@@ -2960,12 +4011,27 @@ private fun FloatingOverlayCardRoot(
                             exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.78f, animationSpec = tween(120)),
                             modifier = Modifier.align(Alignment.CenterEnd)
                         ) {
-                            OverlayIconBtn(
-                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                                desc = trUi("退出会话", "Exit session"),
-                                tint = c.textSecondary,
-                                onClick = onExitSession
-                            )
+                            HyperSoftGlassSurface(
+                                backdrop = overlayGlassBackdrop,
+                                isDark = isDark,
+                                baseBg = c.surface,
+                                shape = CircleShape,
+                                cornerRadiusDp = 15.dp,
+                                blurRadiusDp = 7.5.dp,
+                                bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                showAmbientShadow = false,
+                                transparentBackdrop = true,
+                                lensRefraction = 0.18f,
+                                onClick = onExitSession,
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = trUi("退出会话", "Exit session"),
+                                    tint = c.textPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3014,6 +4080,18 @@ private fun FloatingOverlayCardRoot(
                             } else {
                                 chatMaxHeightDp.dp
                             }
+                            var bottomDeckHeightPx by remember { mutableIntStateOf(0) }
+                            val bottomDeckHeightDp = if (bottomDeckHeightPx > 0) {
+                                with(density) { bottomDeckHeightPx.toDp() }
+                            } else {
+                                50.dp
+                            }
+                            var cachedChatMessages by remember { mutableStateOf(snap.messages) }
+                            if (snap.messages.isNotEmpty()) {
+                                cachedChatMessages = snap.messages
+                            }
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                            Box(modifier = Modifier.fillMaxWidth()) {
                             AnimatedContent(
                                 targetState = bodyPageState,
                                 transitionSpec = {
@@ -3043,15 +4121,12 @@ private fun FloatingOverlayCardRoot(
                                             animationSpec = tween(160, easing = AgyMotion.StrongEaseOut),
                                             label = "chat_top_fade"
                                         )
-                                        val bottomFadeAlpha by animateFloatAsState(
-                                            targetValue = if (listState.canScrollForward) 1f else 0f,
-                                            animationSpec = tween(160, easing = AgyMotion.StrongEaseOut),
-                                            label = "chat_bottom_fade"
-                                        )
+                                        val displayMessages = if (snap.messages.isNotEmpty()) snap.messages else cachedChatMessages
+                                        val lastAssistantId = displayMessages.lastOrNull { it is ChatMessage.AssistantMessage }?.id
                                         LazyColumn(
                                             state = listState,
                                             verticalArrangement = Arrangement.spacedBy(10.dp),
-                                            contentPadding = PaddingValues(top = 6.dp, bottom = 8.dp),
+                                            contentPadding = PaddingValues(top = 6.dp, bottom = bottomDeckHeightDp + 16.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = 84.dp, max = chatMaxHeightDp.dp)
@@ -3061,29 +4136,35 @@ private fun FloatingOverlayCardRoot(
                                                     }
                                                 }
                                                 .nestedScroll(followScrollConnection)
-                                                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                                .drawWithContent {
-                                                    drawContent()
-                                                    val h = size.height.coerceAtLeast(1f)
-                                                    val topFrac = (20.dp.toPx() / h).coerceIn(0f, 0.3f)
-                                                    val botFrac = (24.dp.toPx() / h).coerceIn(0f, 0.3f)
-                                                    val edgeTop = Color.Black.copy(alpha = 1f - 0.88f * topFadeAlpha)
-                                                    val edgeBot = Color.Black.copy(alpha = 1f - 0.90f * bottomFadeAlpha)
-                                                    drawRect(
-                                                        brush = Brush.verticalGradient(
-                                                            0f to edgeTop,
-                                                            topFrac to Color.Black,
-                                                            (1f - botFrac) to Color.Black,
-                                                            1f to edgeBot
-                                                        ),
-                                                        blendMode = BlendMode.DstIn
-                                                    )
-                                                }
+                                                .then(
+                                                    if (pageState == bodyPageState) {
+                                                        Modifier.softGlassBackdropSourceWithMask(overlayGlassBackdrop) {
+                                                            val h = size.height.coerceAtLeast(1f)
+                                                            val topFrac = (18.dp.toPx() / h).coerceIn(0f, 0.25f)
+                                                            val deckPx = if (bottomDeckHeightPx > 0) bottomDeckHeightPx.toFloat() else 46.dp.toPx()
+                                                            val fadeStart = ((h - deckPx - 14.dp.toPx()) / h).coerceIn(topFrac + 0.05f, 0.94f)
+                                                            val fadeEnd = ((h - deckPx + 4.dp.toPx()) / h).coerceIn(fadeStart, 1f)
+                                                            val edgeTop = Color.Black.copy(alpha = 1f - 0.88f * topFadeAlpha)
+                                                            drawRect(
+                                                                brush = Brush.verticalGradient(
+                                                                    0f to edgeTop,
+                                                                    topFrac to Color.Black,
+                                                                    fadeStart to Color.Black,
+                                                                    fadeEnd to Color.Transparent,
+                                                                    1f to Color.Transparent
+                                                                ),
+                                                                blendMode = BlendMode.DstIn
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Modifier
+                                                    }
+                                                )
                                                 .pointerInput(Unit) {
                                                     // Keep touch sequence attached inside the card body even on sparse gaps
                                                 }
                                         ) {
-                                            items(snap.messages, key = { it.id }) { msg ->
+                                            items(displayMessages, key = { it.id }) { msg ->
                                                 when (msg) {
                                                     is ChatMessage.UserMessage -> UserMessageBubble(msg = msg)
                                                     is ChatMessage.AssistantMessage -> AssistantMessageCard(
@@ -3094,7 +4175,8 @@ private fun FloatingOverlayCardRoot(
                                                         autoExpandThinking = snap.autoExpandThinking,
                                                         showActionRow = false,
                                                         executionMode = snap.executionMode,
-                                                        sessionId = snap.currentSessionId
+                                                        sessionId = snap.currentSessionId,
+                                                        isLiveStreamingVoice = isLiveVoiceActive && msg.id == lastAssistantId
                                                     )
                                                 }
                                             }
@@ -3107,7 +4189,8 @@ private fun FloatingOverlayCardRoot(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(lockedLoadingHeightDp),
+                                                .height(lockedLoadingHeightDp)
+                                                .padding(bottom = bottomDeckHeightDp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.Center
                                         ) {
@@ -3180,36 +4263,37 @@ private fun FloatingOverlayCardRoot(
                                                     animationSpec = tween(160, easing = AgyMotion.StrongEaseOut),
                                                     label = "picker_top_fade"
                                                 )
-                                                val pickerBotFade by animateFloatAsState(
-                                                    targetValue = if (sessionPickerListState.canScrollForward) 1f else 0f,
-                                                    animationSpec = tween(160, easing = AgyMotion.StrongEaseOut),
-                                                    label = "picker_bottom_fade"
-                                                )
                                                 LazyColumn(
                                                     state = sessionPickerListState,
                                                     verticalArrangement = Arrangement.spacedBy(0.dp),
-                                                    contentPadding = PaddingValues(top = 2.dp, bottom = 4.dp),
+                                                    contentPadding = PaddingValues(top = 2.dp, bottom = bottomDeckHeightDp + 16.dp),
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .weight(1f, fill = false)
-                                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                                        .drawWithContent {
-                                                            drawContent()
-                                                            val h = size.height.coerceAtLeast(1f)
-                                                            val topFrac = (18.dp.toPx() / h).coerceIn(0f, 0.3f)
-                                                            val botFrac = (22.dp.toPx() / h).coerceIn(0f, 0.3f)
-                                                            val edgeTop = Color.Black.copy(alpha = 1f - 0.88f * pickerTopFade)
-                                                            val edgeBot = Color.Black.copy(alpha = 1f - 0.90f * pickerBotFade)
-                                                            drawRect(
-                                                                brush = Brush.verticalGradient(
-                                                                    0f to edgeTop,
-                                                                    topFrac to Color.Black,
-                                                                    (1f - botFrac) to Color.Black,
-                                                                    1f to edgeBot
-                                                                ),
-                                                                blendMode = BlendMode.DstIn
-                                                            )
-                                                        }
+                                                        .then(
+                                                            if (pageState == bodyPageState) {
+                                                                Modifier.softGlassBackdropSourceWithMask(overlayGlassBackdrop) {
+                                                                    val h = size.height.coerceAtLeast(1f)
+                                                                    val topFrac = (18.dp.toPx() / h).coerceIn(0f, 0.25f)
+                                                                    val deckPx = if (bottomDeckHeightPx > 0) bottomDeckHeightPx.toFloat() else 46.dp.toPx()
+                                                                    val fadeStart = ((h - deckPx - 14.dp.toPx()) / h).coerceIn(topFrac + 0.05f, 0.94f)
+                                                                    val fadeEnd = ((h - deckPx + 4.dp.toPx()) / h).coerceIn(fadeStart, 1f)
+                                                                    val edgeTop = Color.Black.copy(alpha = 1f - 0.88f * pickerTopFade)
+                                                                    drawRect(
+                                                                        brush = Brush.verticalGradient(
+                                                                            0f to edgeTop,
+                                                                            topFrac to Color.Black,
+                                                                            fadeStart to Color.Black,
+                                                                            fadeEnd to Color.Transparent,
+                                                                            1f to Color.Transparent
+                                                                        ),
+                                                                        blendMode = BlendMode.DstIn
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                Modifier
+                                                            }
+                                                        )
                                                 ) {
                                                     items(snap.sessions, key = { it.sessionId }) { session ->
                                                         val dirName = session.cwd.trimEnd('/').substringAfterLast('/')
@@ -3294,7 +4378,14 @@ private fun FloatingOverlayCardRoot(
                                     }
                                 }
                             }
-                    // Lower deck (attachments, attach menu, bottom action bar) shares the unified reveal above.
+                            }
+                            // Floating Liquid Glass bottom deck over scrolling chat/session backdrop
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .onSizeChanged { bottomDeckHeightPx = it.height }
+                            ) {
                     // Only show the rare non-Gemini voice warning; no mic/send status text rows.
                     if (isNonGemini) {
                         Spacer(Modifier.height(8.dp))
@@ -3400,53 +4491,80 @@ private fun FloatingOverlayCardRoot(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.padding(horizontal = 2.dp)
                             ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(c.surfaceElevated)
-                                    .border(0.7.dp, c.border, RoundedCornerShape(12.dp))
-                                    .appleSpringPress(pressedScale = 0.94f) {
-                                        showAttachMenu = false
-                                        onPickMedia("image")
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            HyperSoftGlassSurface(
+                                backdrop = overlayGlassBackdrop,
+                                isDark = isDark,
+                                baseBg = c.surface,
+                                shape = RoundedCornerShape(13.dp),
+                                cornerRadiusDp = 13.dp,
+                                blurRadiusDp = 7.5.dp,
+                                bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                showAmbientShadow = false,
+                                transparentBackdrop = true,
+                                lensRefraction = 0.18f,
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickMedia("image")
+                                }
                             ) {
-                                Icon(Icons.Rounded.Image, contentDescription = trUi("图片", "Image"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                                Text(trUi("图片", "Image"), fontSize = 12.5.sp, color = c.textPrimary)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Image, contentDescription = trUi("图片", "Image"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                                    Text(trUi("图片", "Image"), fontSize = 12.5.sp, color = c.textPrimary)
+                                }
                             }
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(c.surfaceElevated)
-                                    .border(0.7.dp, c.border, RoundedCornerShape(12.dp))
-                                    .appleSpringPress(pressedScale = 0.94f) {
-                                        showAttachMenu = false
-                                        onPickMedia("video")
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            HyperSoftGlassSurface(
+                                backdrop = overlayGlassBackdrop,
+                                isDark = isDark,
+                                baseBg = c.surface,
+                                shape = RoundedCornerShape(13.dp),
+                                cornerRadiusDp = 13.dp,
+                                blurRadiusDp = 7.5.dp,
+                                bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                showAmbientShadow = false,
+                                transparentBackdrop = true,
+                                lensRefraction = 0.18f,
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickMedia("video")
+                                }
                             ) {
-                                Icon(Icons.Rounded.Videocam, contentDescription = trUi("视频", "Video"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                                Text(trUi("视频", "Video"), fontSize = 12.5.sp, color = c.textPrimary)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Videocam, contentDescription = trUi("视频", "Video"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                                    Text(trUi("视频", "Video"), fontSize = 12.5.sp, color = c.textPrimary)
+                                }
                             }
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(c.surfaceElevated)
-                                    .border(0.7.dp, c.border, RoundedCornerShape(12.dp))
-                                    .appleSpringPress(pressedScale = 0.94f) {
-                                        showAttachMenu = false
-                                        onPickMedia("file")
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            HyperSoftGlassSurface(
+                                backdrop = overlayGlassBackdrop,
+                                isDark = isDark,
+                                baseBg = c.surface,
+                                shape = RoundedCornerShape(13.dp),
+                                cornerRadiusDp = 13.dp,
+                                blurRadiusDp = 7.5.dp,
+                                bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                showAmbientShadow = false,
+                                transparentBackdrop = true,
+                                lensRefraction = 0.18f,
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickMedia("file")
+                                }
                             ) {
-                                Icon(Icons.Rounded.AttachFile, contentDescription = trUi("文件", "File"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                                Text(trUi("文件", "File"), fontSize = 12.5.sp, color = c.textPrimary)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.AttachFile, contentDescription = trUi("文件", "File"), tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                                    Text(trUi("文件", "File"), fontSize = 12.5.sp, color = c.textPrimary)
+                                }
                             }
                         }
                         }
@@ -3464,20 +4582,54 @@ private fun FloatingOverlayCardRoot(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        AnimatedContent(
+                            targetState = isLiveVoiceActive,
+                            modifier = Modifier.fillMaxWidth(),
+                            transitionSpec = {
+                                (fadeIn(tween(160)) + scaleIn(
+                                    initialScale = 0.94f,
+                                    animationSpec = spring(dampingRatio = 0.76f, stiffness = 420f)
+                                )) togetherWith (fadeOut(tween(110)) + scaleOut(
+                                    targetScale = 0.95f,
+                                    animationSpec = tween(110)
+                                )) using SizeTransform(clip = false)
+                            },
+                            label = "overlayLiveVoiceBarSwitch"
+                        ) { voiceActive ->
+                        if (voiceActive) {
+                            OverlayLiveVoiceBar(
+                                isDark = isDark,
+                                isEn = isEn,
+                                overlayGlassBackdrop = overlayGlassBackdrop,
+                                serviceContext = serviceContext
+                            )
+                        } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                         if (keyboardMode || !isRecording) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(if (showAttachMenu) c.accentContainer else c.surfaceElevated)
-                                    .border(0.8.dp, if (showAttachMenu) c.accent.copy(alpha = 0.5f) else c.border, RoundedCornerShape(999.dp))
-                                    .appleSpringPress(pressedScale = 0.88f) { showAttachMenu = !showAttachMenu },
-                                contentAlignment = Alignment.Center
+                            HyperSoftGlassSurface(
+                                backdrop = overlayGlassBackdrop,
+                                isDark = isDark,
+                                baseBg = c.surface,
+                                shape = CircleShape,
+                                cornerRadiusDp = 19.dp,
+                                blurRadiusDp = 7.5.dp,
+                                bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                accentTint = if (showAttachMenu) c.accent else null,
+                                accentStrength = if (showAttachMenu) 0.22f else 0f,
+                                showAmbientShadow = false,
+                                transparentBackdrop = true,
+                                lensRefraction = 0.18f,
+                                onClick = { showAttachMenu = !showAttachMenu },
+                                modifier = Modifier.size(38.dp)
                             ) {
                                 Icon(
                                     Icons.Rounded.Add,
                                     contentDescription = trUi("添加图片、视频或文件", "Add image, video, or file"),
-                                    tint = if (showAttachMenu) c.onAccentContainer else c.textSecondary,
+                                    tint = if (showAttachMenu) c.accent else c.textPrimary,
                                     modifier = Modifier
                                         .size(19.dp)
                                         .graphicsLayer { rotationZ = plusRotation }
@@ -3513,33 +4665,46 @@ private fun FloatingOverlayCardRoot(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(CircleShape)
-                                            .background(c.surfaceElevated)
-                                            .border(0.8.dp, c.border, RoundedCornerShape(999.dp))
-                                            .clickable { onKeyboardModeChange(false) },
-                                        contentAlignment = Alignment.Center
+                                    HyperSoftGlassSurface(
+                                        backdrop = overlayGlassBackdrop,
+                                        isDark = isDark,
+                                        baseBg = c.surface,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 19.dp,
+                                        blurRadiusDp = 7.5.dp,
+                                        bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                        showAmbientShadow = false,
+                                        transparentBackdrop = true,
+                                        lensRefraction = 0.18f,
+                                        onClick = { onKeyboardModeChange(false) },
+                                        modifier = Modifier.size(38.dp)
                                     ) {
                                         Icon(
                                             Icons.Rounded.Mic,
                                             contentDescription = trUi("切回语音", "Switch to voice"),
-                                            tint = c.textSecondary,
+                                            tint = c.textPrimary,
                                             modifier = Modifier.size(17.dp)
                                         )
                                     }
-                                    Row(
+                                    HyperSoftGlassSurface(
+                                        backdrop = overlayGlassBackdrop,
+                                        isDark = isDark,
+                                        baseBg = c.surface,
+                                        shape = RoundedCornerShape(20.dp),
+                                        cornerRadiusDp = 20.dp,
+                                        blurRadiusDp = 7.5.dp,
+                                        highlightGlow = if (keyboardFocused) 0.78f else 0f,
+                                        bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                        showAmbientShadow = false,
+                                        transparentBackdrop = true,
+                                        lensRefraction = 0.18f,
                                         modifier = Modifier
                                             .weight(1f)
                                             .heightIn(min = 38.dp, max = 96.dp)
-                                            .clip(RoundedCornerShape(20.dp))
-                                            .background(c.surfaceElevated)
-                                            .border(
-                                                0.9.dp,
-                                                if (keyboardFocused) c.accent.copy(alpha = 0.55f) else c.border,
-                                                RoundedCornerShape(20.dp)
-                                            )
+                                    ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
                                             .padding(horizontal = 12.dp, vertical = 9.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
@@ -3597,6 +4762,7 @@ private fun FloatingOverlayCardRoot(
                                             }
                                         }
                                     }
+                                    }
                                     val canSend = draftText.isNotBlank() ||
                                         snap.attachedImages.isNotEmpty() ||
                                         snap.attachedFiles.isNotEmpty()
@@ -3622,32 +4788,14 @@ private fun FloatingOverlayCardRoot(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    val voiceBg by androidx.compose.animation.animateColorAsState(
-                                        targetValue = when {
-                                            isRecording && dragCancelVoice -> c.redBg
-                                            isRecording -> c.accentContainer
-                                            else -> c.surfaceElevated
-                                        },
-                                        animationSpec = tween(160),
-                                        label = "voiceBg"
-                                    )
                                     val voiceTint by androidx.compose.animation.animateColorAsState(
                                         targetValue = when {
                                             isRecording && dragCancelVoice -> c.red
-                                            isRecording -> c.onAccentContainer
+                                            isRecording -> c.accent
                                             else -> c.textPrimary
                                         },
                                         animationSpec = tween(160),
                                         label = "voiceTint"
-                                    )
-                                    val voiceBorder by androidx.compose.animation.animateColorAsState(
-                                        targetValue = when {
-                                            isRecording && dragCancelVoice -> c.red.copy(alpha = 0.6f)
-                                            isRecording -> c.accent
-                                            else -> c.border
-                                        },
-                                        animationSpec = tween(160),
-                                        label = "voiceBorder"
                                     )
 
                                     if (snap.voiceTriggerMode == VoiceTriggerMode.HOLD_TO_TALK) {
@@ -3657,13 +4805,26 @@ private fun FloatingOverlayCardRoot(
                                             dragCancelVoice -> 2
                                             else -> 1
                                         }
-                                        Box(
+                                        HyperSoftGlassSurface(
+                                            backdrop = overlayGlassBackdrop,
+                                            isDark = isDark,
+                                            baseBg = c.surface,
+                                            shape = RoundedCornerShape(999.dp),
+                                            cornerRadiusDp = 19.dp,
+                                            blurRadiusDp = 7.5.dp,
+                                            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                            accentTint = when {
+                                                isRecording && dragCancelVoice -> c.red
+                                                isRecording -> c.accent
+                                                else -> null
+                                            },
+                                            accentStrength = if (isRecording) 0.24f else 0f,
+                                            showAmbientShadow = false,
+                                            transparentBackdrop = true,
+                                            lensRefraction = 0.18f,
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(38.dp)
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(voiceBg)
-                                                .border(0.9.dp, voiceBorder, RoundedCornerShape(999.dp))
                                                 .pointerInput(Unit) {
                                                     awaitEachGesture {
                                                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -3777,17 +4938,29 @@ private fun FloatingOverlayCardRoot(
                                                 Icon(Icons.Rounded.Close, contentDescription = trUi("取消录音", "Cancel recording"), tint = c.red, modifier = Modifier.size(18.dp))
                                             }
                                         }
-                                        Box(
+                                        HyperSoftGlassSurface(
+                                            backdrop = overlayGlassBackdrop,
+                                            isDark = isDark,
+                                            baseBg = c.surface,
+                                            shape = RoundedCornerShape(999.dp),
+                                            cornerRadiusDp = 19.dp,
+                                            blurRadiusDp = 7.5.dp,
+                                            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                            accentTint = when {
+                                                isRecording && dragCancelVoice -> c.red
+                                                isRecording -> c.accent
+                                                else -> null
+                                            },
+                                            accentStrength = if (isRecording) 0.24f else 0f,
+                                            showAmbientShadow = false,
+                                            transparentBackdrop = true,
+                                            lensRefraction = 0.18f,
+                                            onClick = {
+                                                if (isRecording) finishAndSendVoice() else startVoice()
+                                            },
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(38.dp)
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(voiceBg)
-                                                .border(0.9.dp, voiceBorder, RoundedCornerShape(999.dp))
-                                                .clickable {
-                                                    if (isRecording) finishAndSendVoice() else startVoice()
-                                                },
-                                            contentAlignment = Alignment.Center
                                         ) {
                                             AnimatedContent(
                                                 targetState = isRecording,
@@ -3854,16 +5027,48 @@ private fun FloatingOverlayCardRoot(
                                     }
 
                                     if (!isRecording) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(38.dp)
-                                                .clip(CircleShape)
-                                                .background(c.surfaceElevated)
-                                                .border(0.8.dp, c.border, RoundedCornerShape(999.dp))
-                                                .clickable { onKeyboardModeChange(true) },
-                                            contentAlignment = Alignment.Center
+                                        HyperSoftGlassSurface(
+                                            backdrop = overlayGlassBackdrop,
+                                            isDark = isDark,
+                                            baseBg = c.surface,
+                                            shape = CircleShape,
+                                            cornerRadiusDp = 19.dp,
+                                            blurRadiusDp = 7.5.dp,
+                                            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                            showAmbientShadow = false,
+                                            transparentBackdrop = true,
+                                            lensRefraction = 0.18f,
+                                            onClick = {
+                                                if (!AudioCaptureHelper.hasRecordPermission(serviceContext)) {
+                                                    onRequestMicPermission()
+                                                } else {
+                                                    AgyEngineService.requestStartLiveVoiceFromOverlay(serviceContext)
+                                                }
+                                            },
+                                            modifier = Modifier.size(38.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Keyboard, contentDescription = trUi("切到键盘输入", "Switch to keyboard"), tint = c.textSecondary, modifier = Modifier.size(17.dp))
+                                            Icon(
+                                                Icons.Rounded.GraphicEq,
+                                                contentDescription = trUi("实时语音", "Live voice"),
+                                                tint = c.textPrimary,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                        HyperSoftGlassSurface(
+                                            backdrop = overlayGlassBackdrop,
+                                            isDark = isDark,
+                                            baseBg = c.surface,
+                                            shape = CircleShape,
+                                            cornerRadiusDp = 19.dp,
+                                            blurRadiusDp = 7.5.dp,
+                                            bodyVeilBoost = if (isDark) 0.14f else 0.16f,
+                                            showAmbientShadow = false,
+                                            transparentBackdrop = true,
+                                            lensRefraction = 0.18f,
+                                            onClick = { onKeyboardModeChange(true) },
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Keyboard, contentDescription = trUi("切到键盘输入", "Switch to keyboard"), tint = c.textPrimary, modifier = Modifier.size(17.dp))
                                         }
                                     }
                                 }
@@ -3882,13 +5087,22 @@ private fun FloatingOverlayCardRoot(
                                 Icon(Icons.Rounded.Stop, contentDescription = trUi("停止", "Stop"), tint = c.red, modifier = Modifier.size(18.dp))
                             }
                         }
+                        }
+                        }
+                        }
                     }
+                            }
+                            }
                             if (expandUpward) Spacer(Modifier.height(6.dp))
                         }
                         }
                     }
                 }
 
+                LiveCapsuleAmbientGlowLayer(
+                    active = isPill && isLiveVoiceActive,
+                    modifier = Modifier.matchParentSize()
+                )
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4475,34 +5689,5 @@ private fun FloatingOverlayCardRoot(
             }
         }
     }
-    }
-}
-
-@Composable
-private fun OverlayIconBtn(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    desc: String,
-    tint: Color,
-    rotationDeg: Float = 0f,
-    buttonSize: androidx.compose.ui.unit.Dp = 28.dp,
-    iconSize: androidx.compose.ui.unit.Dp = 16.dp,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = modifier
-            .size(buttonSize)
-            .clip(CircleShape)
-            .appleSpringPress(pressedScale = 0.82f, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = desc,
-            tint = tint,
-            modifier = Modifier
-                .size(iconSize)
-                .graphicsLayer { rotationZ = rotationDeg }
-        )
     }
 }

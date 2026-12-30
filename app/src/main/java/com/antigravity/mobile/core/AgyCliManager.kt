@@ -520,6 +520,11 @@ class AgyCliManager(private val context: Context) {
                         )
                     } else null
                 }
+                .filterNot { item ->
+                    item.name == "phone" &&
+                        item.target.startsWith("http://127.0.0.1:") &&
+                        item.target.endsWith("/mcp")
+                }
                 .toList()
         }
 
@@ -935,14 +940,7 @@ class AgyCliManager(private val context: Context) {
         val firstToolHint: String = ""
     )
 
-    private fun unwrapJsonQuoted(raw: String): String {
-        val s = raw.trim()
-        if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
-            return runCatching { org.json.JSONArray("[$s]").optString(0, s) }
-                .getOrDefault(s.substring(1, s.length - 1))
-        }
-        return s
-    }
+    private fun unwrapJsonQuoted(raw: String): String = unwrapJsonQuotedCompat(raw)
 
     private fun extractToolCallAnchor(toolCalls: org.json.JSONArray): Pair<String, String> {
         val tc = toolCalls.optJSONObject(0) ?: return "" to ""
@@ -1045,13 +1043,7 @@ class AgyCliManager(private val context: Context) {
         return target.absolutePath
     }
 
-    private fun parseIsoTimestampMs(raw: String): Long? {
-        val s = raw.trim()
-        if (s.isEmpty()) return null
-        return runCatching { java.time.Instant.parse(s).toEpochMilli() }
-            .recoverCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }
-            .getOrNull()
-    }
+    private fun parseIsoTimestampMs(raw: String): Long? = parseIsoTimestampMsCompat(raw)
 
     suspend fun stageFileForPreview(
         mode: ExecutionMode,
@@ -1118,6 +1110,139 @@ class AgyCliManager(private val context: Context) {
         val lastModel: String?,
         val subagents: List<SubagentRef> = emptyList()
     )
+
+    suspend fun listVoiceChatSessions(
+        mode: ExecutionMode,
+        fallbackCwd: String
+    ): List<SessionSummary> = withContext(Dispatchers.IO) {
+        val rawById = LinkedHashMap<String, String>()
+        val idRegex = Regex("""^[A-Za-z0-9_-]{4,80}$""")
+        runCatching {
+            if (mode == ExecutionMode.NORMAL) {
+                val dir = File(homePath(mode), ".gemini/antigravity-cli/voice_chats")
+                if (!dir.isDirectory) return@withContext emptyList()
+                dir.listFiles()?.forEach { f ->
+                    if (!f.isFile || !f.name.endsWith(".json") || f.length() <= 10L) return@forEach
+                    val id = f.name.removeSuffix(".json")
+                    if (!idRegex.matches(id)) return@forEach
+                    runCatching { f.readText(Charsets.UTF_8) }.getOrNull()?.let { rawById[id] = it }
+                }
+            } else {
+                val dir = "${homePath(mode)}/.gemini/antigravity-cli/voice_chats"
+                val dl = "$"
+                val script = buildString {
+                    append("if [ -d ").append(shellEscape(dir)).append(" ]; then ")
+                    append("for f in ").append(shellEscape(dir)).append("/*.json; do ")
+                    append("[ -f \"${dl}f\" ] || continue; ")
+                    append("sz=${dl}(wc -c < \"${dl}f\" 2>/dev/null || echo 0); ")
+                    append("[ \"${dl}sz\" -gt 10 ] || continue; ")
+                    append("base=${dl}(basename \"${dl}f\" .json); ")
+                    append("printf '<<<VCFILE:%s>>>\\n' \"${dl}base\"; ")
+                    append("cat \"${dl}f\"; ")
+                    append("printf '\\n<<<VCEND>>>\\n'; ")
+                    append("done; fi")
+                }
+                val proc = ProcessBuilder("/system/bin/su", "-c", script).start()
+                val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                if (!proc.waitFor(8, TimeUnit.SECONDS)) proc.destroyForcibly()
+                var pos = 0
+                val startTag = "<<<VCFILE:"
+                val endTag = "<<<VCEND>>>"
+                while (true) {
+                    val s = out.indexOf(startTag, pos)
+                    if (s < 0) break
+                    val idEnd = out.indexOf(">>>", s + startTag.length)
+                    if (idEnd < 0) break
+                    val id = out.substring(s + startTag.length, idEnd).trim()
+                    val bodyStart = idEnd + 3
+                    val e = out.indexOf(endTag, bodyStart)
+                    if (e < 0) break
+                    if (idRegex.matches(id)) {
+                        rawById[id] = out.substring(bodyStart, e).trim()
+                    }
+                    pos = e + endTag.length
+                }
+            }
+        }
+        val safeCwd = fallbackCwd.ifBlank { "/sdcard" }
+        buildList {
+            for ((id, raw) in rawById) {
+                val trimmed = raw.trim()
+                if (!trimmed.startsWith("{")) continue
+                val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+                val chats = root.optJSONArray("chats") ?: continue
+                var summaryTitle = ""
+                var firstUserText = ""
+                var firstVoiceText = ""
+                var latestIso = ""
+                var lineCount = 0
+                for (i in 0 until chats.length()) {
+                    val cObj = chats.optJSONObject(i) ?: continue
+                    val sm = cObj.optString("summary", "").trim()
+                    if (summaryTitle.isEmpty() && sm.isNotEmpty()) summaryTitle = sm
+                    val stoppedAt = cObj.optString("stoppedAt", "").trim()
+                    val startedAt = cObj.optString("startedAt", "").trim()
+                    if (stoppedAt.isNotEmpty() && stoppedAt > latestIso) latestIso = stoppedAt
+                    else if (startedAt.isNotEmpty() && startedAt > latestIso) latestIso = startedAt
+                    val lines = cObj.optJSONArray("lines") ?: continue
+                    for (j in 0 until lines.length()) {
+                        val ln = lines.optJSONObject(j) ?: continue
+                        val role = ln.optString("role", "").trim()
+                        val text = ln.optString("text", "").trim()
+                        val tIso = ln.optString("time", "").trim()
+                        if (tIso.isNotEmpty() && tIso > latestIso) latestIso = tIso
+                        if (text.isEmpty()) continue
+                        if (role.equals("ROLE_USER", ignoreCase = true)) {
+                            lineCount++
+                            if (firstUserText.isEmpty()) firstUserText = text
+                        } else if (role.equals("ROLE_VOICE", ignoreCase = true)) {
+                            lineCount++
+                            if (firstVoiceText.isEmpty()) firstVoiceText = text
+                        }
+                    }
+                }
+                if (lineCount == 0) continue
+                val rawTitle = summaryTitle.ifBlank { firstUserText.ifBlank { firstVoiceText } }
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .take(36)
+                    .ifBlank { AppI18n.tr("实时语音", "Live voice") }
+                add(
+                    SessionSummary(
+                        sessionId = id,
+                        title = rawTitle,
+                        cwd = safeCwd,
+                        updatedAt = latestIso.ifBlank { null }
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun loadVoiceChatLines(
+        mode: ExecutionMode,
+        sessionId: String
+    ): List<LiveVoiceTranscriptLine> = withContext(Dispatchers.IO) {
+        val cleanId = sessionId.trim()
+        if (!Regex("^[A-Za-z0-9_-]{4,80}$").matches(cleanId)) return@withContext emptyList()
+        val raw = runCatching {
+            readTextFile(mode, ".gemini/antigravity-cli/voice_chats/$cleanId.json")
+        }.getOrDefault("")
+        LiveVoiceSessionManager.parseVoiceChatJson(raw, includeHandoff = true)
+    }
+
+    suspend fun loadTranscriptHandoffTurns(
+        mode: ExecutionMode,
+        sessionId: String
+    ): List<Pair<ChatMessage.UserMessage, ChatMessage.AssistantMessage>> = withContext(Dispatchers.IO) {
+        val cleanId = sessionId.trim()
+        if (!Regex("^[A-Za-z0-9_-]{4,80}$").matches(cleanId)) return@withContext emptyList()
+        val raw = runCatching {
+            readTextFile(mode, ".gemini/antigravity-cli/brain/$cleanId/.system_generated/logs/transcript.jsonl")
+        }.getOrDefault("")
+        if (raw.isBlank()) return@withContext emptyList()
+        parseTranscriptHandoffTurns(raw)
+    }
 
     suspend fun loadSessionTranscriptMeta(
         mode: ExecutionMode,
@@ -1262,6 +1387,7 @@ class AgyCliManager(private val context: Context) {
             } else {
                 content.trim()
             }
+            val isVoiceHandoff = reqText.contains("<voice_instructions>") || reqText.contains("<talker_agent_context>")
 
             val mediaArr = obj.optJSONArray("media")
             val imgs = mutableListOf<ByteArray>()
@@ -1283,6 +1409,7 @@ class AgyCliManager(private val context: Context) {
                         continue
                     }
                     if (looksLikeAudio) {
+                        if (isVoiceHandoff) continue
                         val playable = stageAudioForPlayback(mode, uri, ext.ifBlank { "wav" })
                         val durMs = if (playable.isNotEmpty() && (ext == "wav" || mime.contains("wav"))) {
                             readWavDurationMs(File(playable))
@@ -1351,4 +1478,234 @@ class AgyCliManager(private val context: Context) {
         finalizeCurrentTurn()
         SessionTranscriptMeta(turns = turns, lastModel = lastModel, subagents = subagents)
     }
+}
+
+private val TRANSCRIPT_CREATED_AT_REGEX = Regex("""^Created At:\s*(\S+)""", RegexOption.MULTILINE)
+private val TRANSCRIPT_COMPLETED_AT_REGEX = Regex("""^Completed At:\s*(\S+)""", RegexOption.MULTILINE)
+private val TRANSCRIPT_LEADING_META_REGEX = Regex("""^(?:(?:Created|Completed) At:\s*\S+\r?\n)+""")
+
+internal fun unwrapJsonQuotedCompat(raw: String): String {
+    val s = raw.trim()
+    if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+        return runCatching { JSONArray("[$s]").optString(0, s) }
+            .getOrDefault(s.substring(1, s.length - 1))
+    }
+    return s
+}
+
+internal fun parseIsoTimestampMsCompat(raw: String): Long? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    return runCatching { java.time.Instant.parse(s).toEpochMilli() }
+        .recoverCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }
+        .getOrNull()
+}
+
+private fun mapTranscriptToolCall(rawName: String, argsObj: JSONObject?): Triple<String, String, String> {
+    return when (rawName) {
+        "call_mcp_tool" -> {
+            val serverName = argsObj?.optString("ServerName", "")?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            val toolName = argsObj?.optString("ToolName", "")?.let(::unwrapJsonQuotedCompat)?.trim().ifNullOrBlank(rawName)
+            val rawArgs = argsObj?.optString("Arguments", "")?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            val innerJson = runCatching { JSONObject(rawArgs) }.getOrNull()
+            val detail = when {
+                innerJson == null -> ""
+                innerJson.optString("goal", "").isNotBlank() -> innerJson.optString("goal", "").trim()
+                innerJson.optJSONArray("steps") != null -> {
+                    val arr = innerJson.optJSONArray("steps")!!
+                    (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf(String::isNotBlank) }
+                        .joinToString(", ")
+                }
+                innerJson.optString("query", "").isNotBlank() -> innerJson.optString("query", "").trim()
+                innerJson.optString("text", "").isNotBlank() -> innerJson.optString("text", "").trim()
+                else -> ""
+            }
+            val labelBase = if (serverName.isNotEmpty() && !toolName.startsWith(serverName, ignoreCase = true)) {
+                "$serverName.$toolName"
+            } else toolName
+            val title = if (detail.isNotEmpty()) "$labelBase: ${detail.take(48)}" else labelBase
+            Triple("mcp", title, rawArgs.ifBlank { argsObj?.toString().orEmpty() })
+        }
+        "search_web" -> {
+            val query = argsObj?.optString("query", "")?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            Triple("search", query.ifBlank { rawName }, argsObj?.toString().orEmpty())
+        }
+        "run_command" -> {
+            val summary = argsObj?.optString("toolSummary", "")?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            val cmd = argsObj?.optString("CommandLine", "")?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            Triple("execute", summary.ifBlank { cmd.take(48).ifBlank { rawName } }, argsObj?.toString().orEmpty())
+        }
+        "read_file", "view_file" -> {
+            val path = argsObj?.let { it.optString("Path", "").ifBlank { it.optString("AbsolutePath", "") } }
+                ?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            Triple("read", path.ifBlank { rawName }, argsObj?.toString().orEmpty())
+        }
+        "edit_file", "write_file" -> {
+            val path = argsObj?.let { it.optString("Path", "").ifBlank { it.optString("TargetFile", "") } }
+                ?.let(::unwrapJsonQuotedCompat)?.trim().orEmpty()
+            Triple("edit", path.ifBlank { rawName }, argsObj?.toString().orEmpty())
+        }
+        else -> {
+            val lower = rawName.lowercase()
+            val kind = when {
+                lower.contains("fetch") || lower.contains("open_link") -> "fetch"
+                lower.contains("search") -> "search"
+                else -> "other"
+            }
+            Triple(kind, rawName.ifBlank { "tool" }, argsObj?.toString().orEmpty())
+        }
+    }
+}
+
+private fun String?.ifNullOrBlank(fallback: String): String =
+    if (this.isNullOrBlank()) fallback else this
+
+internal fun parseTranscriptHandoffTurns(
+    rawJsonl: String
+): List<Pair<ChatMessage.UserMessage, ChatMessage.AssistantMessage>> {
+    if (rawJsonl.isBlank()) return emptyList()
+    val result = mutableListOf<Pair<ChatMessage.UserMessage, ChatMessage.AssistantMessage>>()
+    var curUser: ChatMessage.UserMessage? = null
+    var curStartMs = 0L
+    val curBlocks = mutableListOf<AssistantBlock>()
+    val pendingToolQueue = ArrayDeque<Int>()
+    var pendingThoughtIdx = -1
+    var pendingThoughtStartMs = 0L
+    var curStepSeq = 0
+
+    fun backfillPendingThought(endMs: Long) {
+        if (pendingThoughtIdx in curBlocks.indices && pendingThoughtStartMs > 0L && endMs > pendingThoughtStartMs) {
+            val prev = curBlocks[pendingThoughtIdx]
+            if (prev is AssistantBlock.ThoughtBlock && prev.durationMs <= 0L) {
+                curBlocks[pendingThoughtIdx] = prev.copy(durationMs = endMs - pendingThoughtStartMs)
+            }
+            pendingThoughtIdx = -1
+            pendingThoughtStartMs = 0L
+        }
+    }
+
+    fun flushCurrentTurn() {
+        val u = curUser
+        if (u != null && curBlocks.isNotEmpty()) {
+            result.add(
+                u to ChatMessage.AssistantMessage(
+                    id = "disk_ha_${u.id.removePrefix("disk_hu_")}",
+                    blocks = curBlocks.toList(),
+                    isStreaming = false,
+                    startedAtMs = curStartMs,
+                    timestamp = curStartMs
+                )
+            )
+        }
+        curUser = null
+        curStartMs = 0L
+        curBlocks.clear()
+        pendingToolQueue.clear()
+        pendingThoughtIdx = -1
+        pendingThoughtStartMs = 0L
+    }
+
+    rawJsonl.lineSequence().forEach { line ->
+        val trimmed = line.trim()
+        if (trimmed.isEmpty() || !trimmed.startsWith("{")) return@forEach
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@forEach
+        val entryType = obj.optString("type")
+        val entryMs = parseIsoTimestampMsCompat(obj.optString("created_at", "")) ?: 0L
+        val stepIdx = if (obj.has("step_index")) obj.optInt("step_index", curStepSeq) else curStepSeq
+        curStepSeq++
+
+        when (entryType) {
+            "USER_INPUT" -> {
+                flushCurrentTurn()
+                val content = obj.optString("content", "")
+                val reqStart = content.indexOf("<USER_REQUEST>")
+                val reqEnd = content.indexOf("</USER_REQUEST>")
+                val reqText = if (reqStart >= 0 && reqEnd > reqStart) {
+                    content.substring(reqStart + "<USER_REQUEST>".length, reqEnd).trim()
+                } else {
+                    content.trim()
+                }
+                val isVoiceHandoff = reqText.contains("<talker_agent_context>") ||
+                    reqText.contains("<voice_instructions>")
+                if (isVoiceHandoff) {
+                    curUser = ChatMessage.UserMessage(
+                        id = "disk_hu_$stepIdx",
+                        text = reqText,
+                        timestamp = entryMs
+                    )
+                    curStartMs = entryMs
+                }
+            }
+            "PLANNER_RESPONSE" -> {
+                if (curUser == null) return@forEach
+                val thinking = obj.optString("thinking", "").trim()
+                val toolCalls = obj.optJSONArray("tool_calls")
+                val replyContent = obj.optString("content", "").trim()
+                if (thinking.isNotEmpty()) {
+                    backfillPendingThought(entryMs)
+                    curBlocks.add(
+                        AssistantBlock.ThoughtBlock(
+                            text = thinking,
+                            startedAtMs = entryMs,
+                            durationMs = 0L
+                        )
+                    )
+                    pendingThoughtIdx = curBlocks.lastIndex
+                    pendingThoughtStartMs = entryMs
+                } else if (replyContent.isNotEmpty() || (toolCalls != null && toolCalls.length() > 0)) {
+                    backfillPendingThought(entryMs)
+                }
+                if (toolCalls != null && toolCalls.length() > 0) {
+                    for (ci in 0 until toolCalls.length()) {
+                        val tcObj = toolCalls.optJSONObject(ci) ?: continue
+                        val rawName = tcObj.optString("name", "").trim()
+                        val argsObj = tcObj.optJSONObject("args")
+                        val (kind, title, inputJson) = mapTranscriptToolCall(rawName, argsObj)
+                        curBlocks.add(
+                            AssistantBlock.ToolCallBlock(
+                                toolCallId = "disk_tc_${stepIdx}_$ci",
+                                title = title,
+                                kind = kind,
+                                status = "completed",
+                                input = inputJson,
+                                startedAtMs = entryMs
+                            )
+                        )
+                        pendingToolQueue.addLast(curBlocks.lastIndex)
+                    }
+                }
+                if (replyContent.isNotEmpty()) {
+                    curBlocks.add(AssistantBlock.TextBlock(replyContent))
+                }
+            }
+            "GENERIC" -> {
+                if (curUser == null) return@forEach
+                val rawOut = obj.optString("content", "")
+                val createdHeaderMs = TRANSCRIPT_CREATED_AT_REGEX.find(rawOut)
+                    ?.groupValues?.getOrNull(1)?.let(::parseIsoTimestampMsCompat)
+                val completedHeaderMs = TRANSCRIPT_COMPLETED_AT_REGEX.find(rawOut)
+                    ?.groupValues?.getOrNull(1)?.let(::parseIsoTimestampMsCompat)
+                val toolStartMs = createdHeaderMs ?: entryMs
+                backfillPendingThought(if (toolStartMs > pendingThoughtStartMs) toolStartMs else entryMs)
+                val durMs = if (completedHeaderMs != null && toolStartMs > 0L && completedHeaderMs >= toolStartMs) {
+                    completedHeaderMs - toolStartMs
+                } else 0L
+                val strippedOut = rawOut.replace(TRANSCRIPT_LEADING_META_REGEX, "").trim()
+                val cappedOut = if (strippedOut.length > 4000) strippedOut.take(4000) else strippedOut
+                if (pendingToolQueue.isNotEmpty()) {
+                    val tIdx = pendingToolQueue.removeFirst()
+                    val prev = curBlocks.getOrNull(tIdx)
+                    if (prev is AssistantBlock.ToolCallBlock) {
+                        curBlocks[tIdx] = prev.copy(
+                            output = cappedOut,
+                            durationMs = durMs,
+                            startedAtMs = if (toolStartMs > 0L) toolStartMs else prev.startedAtMs
+                        )
+                    }
+                }
+            }
+        }
+    }
+    flushCurrentTurn()
+    return result
 }

@@ -322,11 +322,17 @@ class PhoneControlServer(
                 }
             }
             val staleMuted = AppPrefs(context).vdMutedPackages
-            if (staleMuted.isNotEmpty() && !hasActiveVirtualDisplay()) {
+            val hasStaleMuted = staleMuted.isNotEmpty() && !hasActiveVirtualDisplay()
+            if (hasStaleMuted) {
                 synchronized(vdMuteLock) {
                     vdMutedPackages.addAll(staleMuted)
                 }
-                workerPool?.execute { unmuteAllVdPackages() }
+            }
+            workerPool?.execute {
+                if (hasStaleMuted) {
+                    unmuteAllVdPackages()
+                }
+                healBrokenDefaultAudioOps()
             }
             Log.i(TAG, "PhoneControlServer started on 127.0.0.1:${ss.localPort}")
         }.onFailure { e ->
@@ -918,7 +924,7 @@ class PhoneControlServer(
                         markVdAiBusy(1200L)
                         mutePackageForVdIfEnabled(pkg, force = true)
                     } else {
-                        unmutePackageFromVd(pkg)
+                        unmutePackageFromVd(pkg, force = true)
                     }
                     val json = JSONObject().apply {
                         put("ok", true)
@@ -1297,7 +1303,7 @@ class PhoneControlServer(
         }
     }
 
-    internal fun unmutePackageFromVd(pkg: String) {
+    internal fun unmutePackageFromVd(pkg: String, force: Boolean = false) {
         val clean = pkg.trim()
         if (!isMuteablePackage(clean)) return
         val shouldRestore = synchronized(vdMuteLock) {
@@ -1309,10 +1315,10 @@ class PhoneControlServer(
                 true
             } else false
         }
-        if (!shouldRestore) return
+        if (!shouldRestore && !force) return
         val qPkg = shellQuote(clean)
         val (rc, out) = runSuCmd(
-            "/system/bin/cmd appops set $qPkg PLAY_AUDIO default; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS default"
+            "/system/bin/cmd appops set $qPkg PLAY_AUDIO allow; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS allow"
         )
         Log.i(TAG, "Unmuted VD package $clean (rc=$rc)${if (out.isNotBlank()) " out=$out" else ""}")
     }
@@ -1329,10 +1335,29 @@ class PhoneControlServer(
         if (toRestore.isEmpty()) return
         val cmd = toRestore.joinToString("; ") { pkg ->
             val qPkg = shellQuote(pkg)
-            "/system/bin/cmd appops set $qPkg PLAY_AUDIO default; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS default"
+            "/system/bin/cmd appops set $qPkg PLAY_AUDIO allow; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS allow"
         }
         val (rc, out) = runSuCmd(cmd)
         Log.i(TAG, "Unmuted all VD packages (${toRestore.size}, rc=$rc)${if (out.isNotBlank()) " out=$out" else ""}")
+    }
+
+    private fun healBrokenDefaultAudioOps() {
+        if (AppPrefs(context).executionMode != ExecutionMode.ROOT) return
+        val (rcQuery, outQuery) = runSuCmd("/system/bin/cmd appops query-op PLAY_AUDIO default")
+        if (rcQuery != 0 || outQuery.isBlank()) return
+        val currentlyMuted = synchronized(vdMuteLock) { vdMutedPackages.toSet() }
+        val toHeal = outQuery.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && isMuteablePackage(it) && it !in currentlyMuted }
+            .distinct()
+            .toList()
+        if (toHeal.isEmpty()) return
+        val cmd = toHeal.joinToString("; ") { pkg ->
+            val qPkg = shellQuote(pkg)
+            "/system/bin/cmd appops set $qPkg PLAY_AUDIO allow; /system/bin/cmd appops set $qPkg TAKE_AUDIO_FOCUS allow"
+        }
+        val (rcHeal, outHeal) = runSuCmd(cmd)
+        Log.i(TAG, "Healed PLAY_AUDIO/TAKE_AUDIO_FOCUS from default -> allow (${toHeal.size} pkgs, rc=$rcHeal)${if (outHeal.isNotBlank()) " out=$outHeal" else ""}")
     }
 
     internal fun syncActiveVdPackageMute() {

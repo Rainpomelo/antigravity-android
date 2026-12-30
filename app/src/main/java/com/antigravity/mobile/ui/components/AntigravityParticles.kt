@@ -8,12 +8,15 @@ import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES30
+import android.os.SystemClock
 import android.util.Log
 import android.view.TextureView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -136,11 +139,13 @@ fun AntigravityParticlesLayer(
     config: ParticleBackgroundConfig,
     alpha: Float,
     touchController: ParticleTouchController,
+    onFrameUpdated: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val renderer = remember { ParticleGlEngine() }
     val resolvedColors = resolveParticleColors(isDark, config)
+    val currentOnFrameUpdated by rememberUpdatedState(onFrameUpdated)
 
     SideEffect {
         renderer.updateParams(
@@ -165,6 +170,7 @@ fun AntigravityParticlesLayer(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             renderer.stop()
+            currentOnFrameUpdated?.invoke()
         }
     }
 
@@ -175,6 +181,13 @@ fun AntigravityParticlesLayer(
             renderer.setDisplayDensity(density)
             TextureView(ctx).apply {
                 isOpaque = false
+                var lastNotifyUptimeMs = 0L
+                var pendingPost = false
+                val notifyRunnable = Runnable {
+                    pendingPost = false
+                    lastNotifyUptimeMs = SystemClock.uptimeMillis()
+                    currentOnFrameUpdated?.invoke()
+                }
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
                         renderer.start(surface, width, height)
@@ -185,11 +198,22 @@ fun AntigravityParticlesLayer(
                     }
 
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                        removeCallbacks(notifyRunnable)
+                        pendingPost = false
                         renderer.stop()
                         return true
                     }
 
-                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                        if (currentOnFrameUpdated == null || pendingPost) return
+                        val elapsed = SystemClock.uptimeMillis() - lastNotifyUptimeMs
+                        pendingPost = true
+                        if (elapsed >= 16L) {
+                            postOnAnimation(notifyRunnable)
+                        } else {
+                            postDelayed(notifyRunnable, 16L - elapsed)
+                        }
+                    }
                 }
             }
         }

@@ -2,6 +2,8 @@ package com.antigravity.mobile.ui
 
 import android.Manifest
 import android.app.Activity
+import android.graphics.RenderEffect as PlatformRenderEffect
+import android.graphics.Shader
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -18,11 +20,13 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -34,6 +38,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -55,18 +60,33 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -111,6 +131,9 @@ import com.antigravity.mobile.ui.theme.agySwitchColors
 import com.antigravity.mobile.ui.theme.resolveCustomAgyColors
 import com.antigravity.mobile.ui.theme.resolvePresetLabel
 
+private val LocalSettingsTopPadding = compositionLocalOf { 0.dp }
+private val LocalSettingsBottomPadding = compositionLocalOf { 0.dp }
+
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
@@ -139,6 +162,9 @@ fun SettingsScreen(
     onTogglePreferBackgroundVd: (Boolean) -> Unit = {},
     onFastControlModelChange: (String) -> Unit = {},
     onFastControlDirectApiModelChange: (String) -> Unit = {},
+    onToggleLiveVoiceFullDuplex: (Boolean) -> Unit = {},
+    onLiveVoiceSpeakerChange: (String) -> Unit = {},
+    onToggleLiveVoicePrewarm: (Boolean) -> Unit = {},
     onTestFastControlLatency: (String, Boolean, String, (FastPhoneExecutor.LatencyTestResult) -> Unit) -> Unit = { _, _, _, _ -> },
     onOpenCapsulePositionCalibrator: () -> Unit = {},
     onToggleShowContextIndicator: (Boolean) -> Unit,
@@ -266,238 +292,73 @@ fun SettingsScreen(
     var showRawJsonDialog by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var devicePermRefreshTick by remember { mutableIntStateOf(0) }
 
-    Scaffold(
-        containerColor = c.bg,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            Column(modifier = Modifier.background(c.bg).statusBarsPadding()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        val backInteraction = remember { MutableInteractionSource() }
-                        IconButton(
-                            onClick = requestBack,
-                            interactionSource = backInteraction,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .applePressScale(backInteraction, pressedScale = 0.86f)
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trUi("返回", "Back"), tint = c.textPrimary, modifier = Modifier.size(19.dp))
-                        }
-                        Text(trUi("设置", "Settings"), fontSize = 17.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                        val isRoot = uiState.mode == ExecutionMode.ROOT
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(c.accentContainer)
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = if (isRoot) "ROOT" else trUi("普通", "Standard"),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = c.onAccentContainer
-                            )
-                        }
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val refreshInteraction = remember { MutableInteractionSource() }
-                        var refreshSpinTrigger by remember { mutableIntStateOf(0) }
-                        val refreshAngle = remember { Animatable(0f) }
-                        LaunchedEffect(settingsState.isLoading, refreshSpinTrigger) {
-                            if (settingsState.isLoading || refreshSpinTrigger > 0) {
-                                do {
-                                    refreshAngle.snapTo(refreshAngle.value % 360f)
-                                    val target = 360f
-                                    val remainingFraction = ((target - refreshAngle.value) / 360f).coerceIn(0.15f, 1f)
-                                    val easing = if (settingsState.isLoading) LinearEasing else FastOutSlowInEasing
-                                    val dur = ((if (settingsState.isLoading) 650 else 560) * remainingFraction).toInt().coerceAtLeast(180)
-                                    refreshAngle.animateTo(
-                                        targetValue = target,
-                                        animationSpec = tween(durationMillis = dur, easing = easing)
-                                    )
-                                    refreshAngle.snapTo(0f)
-                                } while (settingsState.isLoading)
-                                refreshSpinTrigger = 0
-                            }
-                        }
-                        IconButton(
-                            onClick = {
-                                refreshSpinTrigger++
-                                devicePermRefreshTick++
-                                onRefreshAll()
-                            },
-                            interactionSource = refreshInteraction,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .applePressScale(refreshInteraction, pressedScale = 0.86f)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Refresh,
-                                contentDescription = trUi("刷新", "Refresh"),
-                                tint = c.textSecondary,
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .graphicsLayer { rotationZ = refreshAngle.value }
-                            )
-                        }
-                        val saveEnabled = hasUnsavedEngineChanges && !isSaveBusy
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(
-                                    when {
-                                        isSaveBusy -> c.accent.copy(alpha = 0.72f)
-                                        hasUnsavedEngineChanges -> c.accent
-                                        else -> c.surfaceElevated
-                                    }
-                                )
-                                .then(
-                                    if (!isSaveBusy && !hasUnsavedEngineChanges) {
-                                        Modifier.border(0.6.dp, c.border, RoundedCornerShape(999.dp))
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .appleSpringPress(pressedScale = 0.92f, enabled = saveEnabled) {
-                                    onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            when {
-                                isSaveBusy -> {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(11.dp),
-                                        strokeWidth = 1.6.dp,
-                                        color = c.onAccent
-                                    )
-                                    Text(trUi("重启中", "Restarting"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
-                                }
-                                hasUnsavedEngineChanges -> {
-                                    Text(trUi("保存并重启", "Save & Restart"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent)
-                                }
-                                else -> {
-                                    Text(trUi("已同步", "Synced"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textMuted)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Compact FilterChip tab bar
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    itemsIndexed(tabs) { idx, title ->
-                        val active = selectedTab == idx
-                        val chipBg by animateColorAsState(
-                            targetValue = if (active) c.accentContainer else c.surfaceElevated,
-                            animationSpec = tween(180),
-                            label = "settingsChipBg"
-                        )
-                        val chipText by animateColorAsState(
-                            targetValue = if (active) c.onAccentContainer else c.textSecondary,
-                            animationSpec = tween(180),
-                            label = "settingsChipText"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(chipBg)
-                                .appleSpringPress(pressedScale = 0.92f) { selectedTab = idx }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = title,
-                                fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = chipText
-                            )
-                        }
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = hasUnsavedEngineChanges && !isSaveBusy,
-                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
-                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(c.accentContainer.copy(alpha = 0.55f))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.RestartAlt,
-                            contentDescription = null,
-                            tint = c.accent,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = trUi("有待生效的引擎配置，点右上角「保存并重启」后生效", "Pending engine changes — tap Save & Restart to apply"),
-                            fontSize = 11.5.sp,
-                            color = c.onAccentContainer
-                        )
-                    }
-                }
-
-                HorizontalDivider(thickness = 0.6.dp, color = c.border)
-            }
+    val density = LocalDensity.current
+    val settingsBackdropLayer = rememberGraphicsLayer()
+    var headerHeightPx by remember { mutableIntStateOf(0) }
+    val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val headerHeightDp = if (headerHeightPx > 0) with(density) { headerHeightPx.toDp() } else (statusTopDp + 96.dp)
+    val headerBlurPx = with(density) { 18.dp.toPx() }
+    val headerBlurEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        remember(headerBlurPx) {
+            PlatformRenderEffect.createBlurEffect(headerBlurPx, headerBlurPx, Shader.TileMode.CLAMP)
+                .asComposeRenderEffect()
         }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .navigationBarsPadding()
+    } else null
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+    ) {
+        val sessionModelChoices = remember(uiState.configOptions) {
+            uiState.configOptions.firstOrNull {
+                it.category == "model" || it.id.contains("model", ignoreCase = true)
+            }?.choices.orEmpty()
+        }
+        CompositionLocalProvider(
+            LocalSettingsTopPadding provides (headerHeightDp + 10.dp),
+            LocalSettingsBottomPadding provides (navBottomDp + 24.dp)
         ) {
-            val sessionModelChoices = remember(uiState.configOptions) {
-                uiState.configOptions.firstOrNull {
-                    it.category == "model" || it.id.contains("model", ignoreCase = true)
-                }?.choices.orEmpty()
-            }
-            AnimatedContent(
-                targetState = selectedTab,
-                transitionSpec = {
-                    val dir = if (targetState > initialState) 1 else -1
-                    (slideInHorizontally(AgyMotion.AppleTabOffsetSpring) { it * dir / 3 } +
-                        scaleIn(initialScale = 0.97f, animationSpec = AgyMotion.AppleTabScaleSpring) +
-                        fadeIn(tween(160))) togetherWith
-                        (slideOutHorizontally(AgyMotion.AppleTabOffsetSpring) { -it * dir / 5 } +
-                            fadeOut(tween(120))) using SizeTransform(clip = false)
-                },
-                label = "settingsTabTransition"
-            ) { tab ->
-                when (tab) {
-                    0 -> GeneralTab(
-                        draft = draft,
-                        onDraftChange = { draft = it },
-                        proxyUrl = draftProxy,
-                        onProxyChange = { draftProxy = it },
-                        apiKey = draftApiKey,
-                        onApiKeyChange = { draftApiKey = it },
-                        savedApiKeys = uiState.savedApiKeys,
-                        onAddApiKey = onAddApiKey,
-                        onDeleteApiKey = onDeleteApiKey,
-                        openApiKeyTrigger = pendingOpenApiKey,
-                        onConsumeOpenApiKey = { pendingOpenApiKey = false },
-                        themeMode = draftTheme,
-                        onThemeChange = {
-                            draftTheme = it
-                            onThemeChangeImmediate(it)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        settingsBackdropLayer.record {
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(settingsBackdropLayer)
+                    }
+            ) {
+                AnimatedContent(
+                    targetState = selectedTab,
+                    transitionSpec = {
+                        val dir = if (targetState > initialState) 1 else -1
+                        (slideInHorizontally(AgyMotion.AppleTabOffsetSpring) { it * dir / 3 } +
+                            scaleIn(initialScale = 0.97f, animationSpec = AgyMotion.AppleTabScaleSpring) +
+                            fadeIn(tween(160))) togetherWith
+                            (slideOutHorizontally(AgyMotion.AppleTabOffsetSpring) { -it * dir / 5 } +
+                                fadeOut(tween(120))) using SizeTransform(clip = false)
+                    },
+                    label = "settingsTabTransition"
+                ) { tab ->
+                    when (tab) {
+                        0 -> GeneralTab(
+                            draft = draft,
+                            onDraftChange = { draft = it },
+                            proxyUrl = draftProxy,
+                            onProxyChange = { draftProxy = it },
+                            apiKey = draftApiKey,
+                            onApiKeyChange = { draftApiKey = it },
+                            savedApiKeys = uiState.savedApiKeys,
+                            onAddApiKey = onAddApiKey,
+                            onDeleteApiKey = onDeleteApiKey,
+                            openApiKeyTrigger = pendingOpenApiKey,
+                            onConsumeOpenApiKey = { pendingOpenApiKey = false },
+                            themeMode = draftTheme,
+                            onThemeChange = {
+                                draftTheme = it
+                                onThemeChangeImmediate(it)
                         },
                         currentLanguage = appLanguage,
                         onAppLanguageChange = onAppLanguageChange,
@@ -517,6 +378,12 @@ fun SettingsScreen(
                         onFastControlModelChange = onFastControlModelChange,
                         fastControlDirectApiModel = uiState.fastControlDirectApiModel,
                         onFastControlDirectApiModelChange = onFastControlDirectApiModelChange,
+                        liveVoiceFullDuplex = uiState.liveVoiceFullDuplex,
+                        onToggleLiveVoiceFullDuplex = onToggleLiveVoiceFullDuplex,
+                        liveVoiceSpeaker = uiState.liveVoiceSpeaker,
+                        onLiveVoiceSpeakerChange = onLiveVoiceSpeakerChange,
+                        liveVoicePrewarm = uiState.liveVoicePrewarm,
+                        onToggleLiveVoicePrewarm = onToggleLiveVoicePrewarm,
                         onTestFastControlLatency = onTestFastControlLatency,
                         capsuleAnchorVersion = uiState.capsuleAnchorVersion,
                         onOpenCapsulePositionCalibrator = onOpenCapsulePositionCalibrator,
@@ -620,6 +487,323 @@ fun SettingsScreen(
                 }
             }
         }
+        }
+
+        // Floating frosted-glass top header with minimal typography tabs + spring sliding bar
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .onSizeChanged { headerHeightPx = it.height }
+        ) {
+            if (headerBlurEffect != null) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .graphicsLayer {
+                            renderEffect = headerBlurEffect
+                            clip = true
+                        }
+                        .drawBehind {
+                            drawLayer(settingsBackdropLayer)
+                        }
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        c.bg.copy(
+                            alpha = if (headerBlurEffect != null) {
+                                if (c.isDark) 0.78f else 0.84f
+                            } else {
+                                0.96f
+                            }
+                        )
+                    )
+            )
+            Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val backInteraction = remember { MutableInteractionSource() }
+                        val iconPillBg = if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
+                        val iconPillBorder = if (c.isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.07f)
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(iconPillBg)
+                                .border(0.5.dp, iconPillBorder, CircleShape)
+                                .applePressScale(backInteraction, pressedScale = 0.88f)
+                                .clickable(
+                                    interactionSource = backInteraction,
+                                    indication = null,
+                                    onClick = requestBack
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trUi("返回", "Back"), tint = c.textPrimary, modifier = Modifier.size(18.dp))
+                        }
+                        Text(
+                            trUi("设置", "Settings"),
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.2).sp,
+                            color = c.textPrimary
+                        )
+                        val isRoot = uiState.mode == ExecutionMode.ROOT
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(c.accent.copy(alpha = 0.14f))
+                                .border(0.5.dp, c.accent.copy(alpha = 0.26f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 7.5.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (isRoot) "ROOT" else trUi("普通", "Standard"),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.accent
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val refreshInteraction = remember { MutableInteractionSource() }
+                        var refreshSpinTrigger by remember { mutableIntStateOf(0) }
+                        val refreshAngle = remember { Animatable(0f) }
+                        LaunchedEffect(settingsState.isLoading, refreshSpinTrigger) {
+                            if (settingsState.isLoading || refreshSpinTrigger > 0) {
+                                do {
+                                    refreshAngle.snapTo(refreshAngle.value % 360f)
+                                    val target = 360f
+                                    val remainingFraction = ((target - refreshAngle.value) / 360f).coerceIn(0.15f, 1f)
+                                    val easing = if (settingsState.isLoading) LinearEasing else FastOutSlowInEasing
+                                    val dur = ((if (settingsState.isLoading) 650 else 560) * remainingFraction).toInt().coerceAtLeast(180)
+                                    refreshAngle.animateTo(
+                                        targetValue = target,
+                                        animationSpec = tween(durationMillis = dur, easing = easing)
+                                    )
+                                    refreshAngle.snapTo(0f)
+                                } while (settingsState.isLoading)
+                                refreshSpinTrigger = 0
+                            }
+                        }
+                        val iconPillBg = if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
+                        val iconPillBorder = if (c.isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.07f)
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(iconPillBg)
+                                .border(0.5.dp, iconPillBorder, CircleShape)
+                                .applePressScale(refreshInteraction, pressedScale = 0.88f)
+                                .clickable(
+                                    interactionSource = refreshInteraction,
+                                    indication = null
+                                ) {
+                                    refreshSpinTrigger++
+                                    devicePermRefreshTick++
+                                    onRefreshAll()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = trUi("刷新", "Refresh"),
+                                tint = c.textSecondary,
+                                modifier = Modifier
+                                    .size(17.dp)
+                                    .graphicsLayer { rotationZ = refreshAngle.value }
+                            )
+                        }
+                        AnimatedVisibility(
+                            visible = hasUnsavedEngineChanges || isSaveBusy,
+                            enter = fadeIn(tween(160)) + scaleIn(AgyMotion.SpringSnappy, initialScale = 0.82f) + expandHorizontally(AgyMotion.AppleExpandSizeSpring),
+                            exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.86f) + shrinkHorizontally(AgyMotion.AppleExpandSizeSpring)
+                        ) {
+                            val saveEnabled = hasUnsavedEngineChanges && !isSaveBusy
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (isSaveBusy) c.accent.copy(alpha = 0.72f) else c.accent)
+                                    .appleSpringPress(pressedScale = 0.92f, enabled = saveEnabled) {
+                                        onSaveGeneralAndSecurity(draft, draftAutoApprove, draftProxy, draftApiKey, draftTheme, draftAgent)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (isSaveBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(11.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = c.onAccent
+                                    )
+                                    Text(trUi("重启中", "Restarting"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent, maxLines = 1)
+                                } else {
+                                    Text(trUi("保存并重启", "Save & Restart"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onAccent, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Minimal typography tab strip with spring sliding indicator + horizontal edge fade
+                val tabScrollState = rememberScrollState()
+                val tabBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+                var stripViewportWidthPx by remember { mutableIntStateOf(0) }
+                val activeBounds = tabBounds[selectedTab]
+                LaunchedEffect(selectedTab, activeBounds, stripViewportWidthPx) {
+                    val b = activeBounds ?: return@LaunchedEffect
+                    if (stripViewportWidthPx <= 0) return@LaunchedEffect
+                    val target = (b.first + b.second * 0.5f - stripViewportWidthPx * 0.5f).roundToInt()
+                        .coerceIn(0, tabScrollState.maxValue)
+                    tabScrollState.animateScrollTo(target, tween(280, easing = FastOutSlowInEasing))
+                }
+                val barInsetPx = with(density) { 10.dp.toPx() }
+                val targetIndX = activeBounds?.let { it.first + barInsetPx } ?: 0f
+                val targetIndW = activeBounds?.let { (it.second - barInsetPx * 2f).coerceAtLeast(with(density) { 14.dp.toPx() }) } ?: 0f
+                val indX by animateFloatAsState(
+                    targetValue = targetIndX,
+                    animationSpec = spring(dampingRatio = 0.74f, stiffness = 380f),
+                    label = "settingsTabIndX"
+                )
+                val indW by animateFloatAsState(
+                    targetValue = targetIndW,
+                    animationSpec = spring(dampingRatio = 0.74f, stiffness = 380f),
+                    label = "settingsTabIndW"
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { stripViewportWidthPx = it.width }
+                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                        .drawWithContent {
+                            drawContent()
+                            val fadePx = 22.dp.toPx()
+                            val showLeft = tabScrollState.value > 2
+                            val showRight = tabScrollState.value < tabScrollState.maxValue - 2
+                            if (showLeft && size.width > fadePx) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(Color.Transparent, Color.Black),
+                                        startX = 0f,
+                                        endX = fadePx
+                                    ),
+                                    blendMode = BlendMode.DstIn
+                                )
+                            }
+                            if (showRight && size.width > fadePx) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(Color.Black, Color.Transparent),
+                                        startX = size.width - fadePx,
+                                        endX = size.width
+                                    ),
+                                    blendMode = BlendMode.DstIn
+                                )
+                            }
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(tabScrollState)
+                            .padding(horizontal = 12.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            tabs.forEachIndexed { idx, title ->
+                                val active = selectedTab == idx
+                                val textColor by animateColorAsState(
+                                    targetValue = if (active) c.textPrimary else c.textMuted,
+                                    animationSpec = tween(180),
+                                    label = "settingsTabTextColor"
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .onGloballyPositioned { coords ->
+                                            tabBounds[idx] = coords.positionInParent().x to coords.size.width.toFloat()
+                                        }
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .appleSpringPress(pressedScale = 0.94f) { selectedTab = idx }
+                                        .padding(horizontal = 11.dp, vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        text = title,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = textColor,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                        if (indW > 1f) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .offset { IntOffset(indX.roundToInt(), 0) }
+                                    .width(with(density) { indW.toDp() })
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.textPrimary)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = hasUnsavedEngineChanges && !isSaveBusy,
+                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
+                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.accent.copy(alpha = 0.12f))
+                            .padding(horizontal = 16.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = null,
+                            tint = c.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = trUi("有待生效的引擎配置，点右上角「保存并重启」后生效", "Pending engine changes — tap Save & Restart to apply"),
+                            fontSize = 11.5.sp,
+                            color = c.textPrimary
+                        )
+                    }
+                }
+
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = if (c.isDark) Color.White.copy(alpha = 0.08f) else c.border.copy(alpha = 0.65f)
+                )
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+        )
     }
 
     showRawJsonDialog?.let { (isConfig, initialText) ->
@@ -697,21 +881,26 @@ private fun GroupHeader(title: String) {
     val c = agyColors()
     Text(
         text = title,
-        fontSize = 11.5.sp,
+        fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
-        color = c.accent,
-        modifier = Modifier.padding(start = 4.dp, bottom = 5.dp)
+        letterSpacing = 0.2.sp,
+        color = c.textMuted,
+        modifier = Modifier.padding(start = 12.dp, bottom = 7.dp)
     )
 }
 
 @Composable
 private fun GroupedCard(content: @Composable ColumnScope.() -> Unit) {
     val c = agyColors()
+    val cardShape = RoundedCornerShape(20.dp)
+    val cardBg = if (c.isDark) c.surfaceElevated.copy(alpha = 0.84f) else c.surface
+    val cardBorder = if (c.isDark) Color.White.copy(alpha = 0.08f) else c.border.copy(alpha = 0.72f)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(c.surfaceElevated),
+            .clip(cardShape)
+            .background(cardBg)
+            .border(0.6.dp, cardBorder, cardShape),
         content = content
     )
 }
@@ -735,21 +924,27 @@ private fun SettingValueRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.5.dp),
+            .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
             Text(
                 text = title,
-                fontSize = 13.5.sp,
+                fontSize = 14.5.sp,
                 color = if (danger) c.red else c.textPrimary
             )
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, fontSize = 11.sp, lineHeight = 14.5.sp, color = c.textMuted)
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (valueText.isNotBlank()) {
                 AnimatedContent(
                     targetState = valueText,
@@ -761,18 +956,18 @@ private fun SettingValueRow(
                 ) { txt ->
                     Text(
                         text = txt,
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                         color = c.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 130.dp)
+                        modifier = Modifier.widthIn(max = 172.dp)
                     )
                 }
             }
             Icon(
                 Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = c.textMuted,
+                tint = c.textMuted.copy(alpha = 0.65f),
                 modifier = Modifier
                     .size(16.dp)
                     .graphicsLayer { rotationZ = rot }
@@ -787,42 +982,46 @@ private fun CompactSwitch(
     onCheckedChange: (Boolean) -> Unit
 ) {
     val c = agyColors()
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val trackW = 44.dp
+    val trackH = 25.dp
+    val thumbH = 19.dp
+    val pad = 3.dp
+    val thumbW by animateDpAsState(
+        targetValue = if (isPressed) 23.dp else thumbH,
+        animationSpec = spring(dampingRatio = 0.66f, stiffness = 520f),
+        label = "compactSwitchThumbW"
+    )
     val trackColor by animateColorAsState(
-        targetValue = if (checked) c.accent else c.surfaceSubtle,
-        animationSpec = tween(160),
+        targetValue = if (checked) c.accent else if (c.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.14f),
+        animationSpec = tween(180),
         label = "compactSwitchTrack"
     )
-    val thumbColor by animateColorAsState(
-        targetValue = if (checked) c.onAccent else c.textMuted,
-        animationSpec = tween(160),
-        label = "compactSwitchThumb"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (checked) c.accent else c.borderStrong,
-        animationSpec = tween(160),
-        label = "compactSwitchBorder"
-    )
     val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 20.dp else 3.dp,
+        targetValue = if (checked) (trackW - pad - thumbW) else pad,
         animationSpec = AgyMotion.AppleSegmentSpring,
         label = "compactSwitchThumbOffset"
     )
     Box(
         modifier = Modifier
-            .width(38.dp)
-            .height(21.dp)
+            .width(trackW)
+            .height(trackH)
             .clip(RoundedCornerShape(999.dp))
             .background(trackColor)
-            .border(0.75.dp, borderColor, RoundedCornerShape(999.dp))
-            .clickable { onCheckedChange(!checked) },
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset)
-                .size(15.dp)
-                .clip(CircleShape)
-                .background(thumbColor)
+                .width(thumbW)
+                .height(thumbH)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.White)
         )
     }
 }
@@ -839,14 +1038,20 @@ private fun SettingToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 11.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(title, fontSize = 13.5.sp, color = c.textPrimary)
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontSize = 14.5.sp, color = c.textPrimary)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, fontSize = 11.sp, lineHeight = 14.5.sp, color = c.textMuted)
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
             }
         }
         CompactSwitch(checked = checked, onCheckedChange = onCheckedChange)
@@ -855,7 +1060,12 @@ private fun SettingToggleRow(
 
 @Composable
 private fun Hairline() {
-    HorizontalDivider(thickness = 0.5.dp, color = agyColors().border.copy(alpha = 0.6f), modifier = Modifier.padding(horizontal = 12.dp))
+    val c = agyColors()
+    HorizontalDivider(
+        thickness = 0.5.dp,
+        color = if (c.isDark) Color.White.copy(alpha = 0.065f) else c.border.copy(alpha = 0.55f),
+        modifier = Modifier.padding(horizontal = 16.dp)
+    )
 }
 
 @Composable
@@ -985,11 +1195,12 @@ private fun GhostActionPill(text: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(c.accentContainer)
+            .background(c.accent.copy(alpha = 0.14f))
+            .border(0.5.dp, c.accent.copy(alpha = 0.24f), RoundedCornerShape(999.dp))
             .appleSpringPress(pressedScale = 0.92f, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        AnimatedEllipsisText(text = text, fontSize = 12.sp, color = c.onAccentContainer, fontWeight = FontWeight.Medium)
+        AnimatedEllipsisText(text = text, fontSize = 12.sp, color = c.accent, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -1028,6 +1239,12 @@ private fun GeneralTab(
     onFastControlModelChange: (String) -> Unit,
     fastControlDirectApiModel: String,
     onFastControlDirectApiModelChange: (String) -> Unit,
+    liveVoiceFullDuplex: Boolean,
+    onToggleLiveVoiceFullDuplex: (Boolean) -> Unit,
+    liveVoiceSpeaker: String,
+    onLiveVoiceSpeakerChange: (String) -> Unit,
+    liveVoicePrewarm: Boolean,
+    onToggleLiveVoicePrewarm: (Boolean) -> Unit,
     onTestFastControlLatency: (String, Boolean, String, (FastPhoneExecutor.LatencyTestResult) -> Unit) -> Unit,
     capsuleAnchorVersion: Int,
     onOpenCapsulePositionCalibrator: () -> Unit,
@@ -1064,6 +1281,7 @@ private fun GeneralTab(
     var showModelModal by remember { mutableStateOf(false) }
     var editingOrchRole by remember { mutableStateOf<String?>(null) }
     var showFastControlModelModal by remember { mutableStateOf(false) }
+    var showLiveVoiceSpeakerModal by remember { mutableStateOf(false) }
     var showCustomModelsModal by remember { mutableStateOf(false) }
     var showAddCustomModel by remember { mutableStateOf(false) }
 
@@ -1110,8 +1328,13 @@ private fun GeneralTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = LocalSettingsTopPadding.current,
+                bottom = LocalSettingsBottomPadding.current
+            ),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         Column {
             GroupHeader(trUi("模型与接口", "Models & API"))
@@ -1132,13 +1355,13 @@ private fun GeneralTab(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { activePicker = "apiKey" }
-                        .padding(horizontal = 12.dp, vertical = 9.5.dp),
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = "Gemini API Key",
-                        fontSize = 13.5.sp,
+                        fontSize = 14.5.sp,
                         color = c.textPrimary
                     )
                     Row(
@@ -1149,13 +1372,11 @@ private fun GeneralTab(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(if (isConfigured) c.accentContainer else c.surfaceSubtle)
-                                .then(
-                                    if (!isConfigured) {
-                                        Modifier.border(0.6.dp, c.border, RoundedCornerShape(999.dp))
-                                    } else {
-                                        Modifier
-                                    }
+                                .background(if (isConfigured) c.accent.copy(alpha = 0.14f) else c.surfaceSubtle)
+                                .border(
+                                    0.6.dp,
+                                    if (isConfigured) c.accent.copy(alpha = 0.28f) else c.border,
+                                    RoundedCornerShape(999.dp)
                                 )
                                 .clickable { activePicker = "apiKey" }
                                 .padding(horizontal = 10.dp, vertical = 3.5.dp)
@@ -1164,7 +1385,7 @@ private fun GeneralTab(
                                 text = activeApiKeyLabel,
                                 fontSize = 11.5.sp,
                                 fontWeight = if (isConfigured) FontWeight.Medium else FontWeight.Normal,
-                                color = if (isConfigured) c.onAccentContainer else c.textSecondary,
+                                color = if (isConfigured) c.accent else c.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.widthIn(max = 120.dp)
@@ -1173,7 +1394,7 @@ private fun GeneralTab(
                         Icon(
                             Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
-                            tint = c.textMuted,
+                            tint = c.textMuted.copy(alpha = 0.65f),
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -1191,6 +1412,27 @@ private fun GeneralTab(
                     subtitle = trUi("留空自动选择轻量模型", "Auto-selects a lightweight model when blank"),
                     valueText = OrchestratorModelCatalog.formatModelWithEffort(fastControlModel, trUi("自动", "Auto"), availableModels = models),
                     onClick = { showFastControlModelModal = true }
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = trUi("全双工打断", "Full-Duplex Interrupt"),
+                    subtitle = trUi("开启后可在回复中途直接开口打断", "Interrupt AI mid-reply by speaking"),
+                    checked = liveVoiceFullDuplex,
+                    onCheckedChange = onToggleLiveVoiceFullDuplex
+                )
+                Hairline()
+                SettingValueRow(
+                    title = trUi("实时语音音色", "Live Voice Speaker"),
+                    subtitle = trUi("切换内置语音音色，下次通话生效", "Select built-in voice; applies on next call"),
+                    valueText = liveVoiceSpeaker.ifBlank { "Fola" },
+                    onClick = { showLiveVoiceSpeakerModal = true }
+                )
+                Hairline()
+                SettingToggleRow(
+                    title = trUi("实时语音预热", "Prewarm Live Voice"),
+                    subtitle = trUi("常驻空闲语音进程，点开约 1~2 秒直连（约占 200MB 内存）", "Keep an idle voice process ready for ~1-2s connect"),
+                    checked = liveVoicePrewarm,
+                    onCheckedChange = onToggleLiveVoicePrewarm
                 )
                 if (fastControlUseDirectApi) {
                     Hairline()
@@ -1837,6 +2079,47 @@ private fun GeneralTab(
         }
     }
 
+    if (showLiveVoiceSpeakerModal) {
+        val currentSpeaker = liveVoiceSpeaker.ifBlank { "Fola" }
+        val previewCtx = LocalContext.current
+        DisposableEffect(Unit) {
+            onDispose { LiveVoicePreviewPlayer.stop() }
+        }
+        AgyCompactDialog(
+            onDismissRequest = {
+                LiveVoicePreviewPlayer.stop()
+                showLiveVoiceSpeakerModal = false
+            },
+            title = trUi("实时语音音色", "Live Voice Speaker"),
+            footer = {
+                AgyCompactButton(
+                    text = trUi("完成", "Done"),
+                    onClick = {
+                        LiveVoicePreviewPlayer.stop()
+                        showLiveVoiceSpeakerModal = false
+                    },
+                    style = AgyCompactButtonStyle.Primary
+                )
+            }
+        ) {
+            AgyPickerWell(
+                modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())
+            ) {
+                LiveVoiceSessionManager.AVAILABLE_VOICES.forEach { (id, label) ->
+                    val isSelected = currentSpeaker.equals(id, ignoreCase = true)
+                    AgyPickerOptionRow(
+                        selected = isSelected,
+                        title = if (isEn) id else label,
+                        onClick = {
+                            onLiveVoiceSpeakerChange(id)
+                            LiveVoicePreviewPlayer.togglePlay(previewCtx, id)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     if (showCustomModelsModal) {
         AgyCompactDialog(
             onDismissRequest = { showCustomModelsModal = false },
@@ -2172,7 +2455,7 @@ private fun ParticleConfigEditorDialog(
                         Text(trUi("快捷浮窗同时生效", "Apply to Quick Overlay"), fontSize = 13.sp, color = c.textPrimary)
                         Text(trUi("超级岛快捷浮窗卡片背景", "Super Island overlay card background"), fontSize = 11.5.sp, color = c.textMuted)
                     }
-                    Switch(
+                    CompactSwitch(
                         checked = config.showInOverlay,
                         onCheckedChange = { onChange(config.copy(showInOverlay = it)) }
                     )
@@ -2987,8 +3270,13 @@ private fun PermissionsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = LocalSettingsTopPadding.current,
+                bottom = LocalSettingsBottomPadding.current
+            ),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         Column {
             Row(
@@ -3745,201 +4033,206 @@ private fun PluginsTab(
         filteredCatalog.groupBy { it.categoryLabel(isEn) }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = LocalSettingsTopPadding.current,
+            bottom = LocalSettingsBottomPadding.current
+        )
     ) {
         // Segmented switch matching official plugin marketplace layout
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        item(key = "plugins_seg") {
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.surfaceElevated)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                listOf(
-                    trUi("插件市场", "Marketplace"),
-                    trUi("已安装 (${plugins.size})", "Installed (${plugins.size})")
-                ).forEachIndexed { idx, label ->
-                    val sel = subTab == idx
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (sel) c.surface else Color.Transparent)
-                            .clickable { subTab = idx }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = label,
-                            fontSize = 12.5.sp,
-                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (sel) c.textPrimary else c.textSecondary
-                        )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.surfaceElevated)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    listOf(
+                        trUi("插件市场", "Marketplace"),
+                        trUi("已安装 (${plugins.size})", "Installed (${plugins.size})")
+                    ).forEachIndexed { idx, label ->
+                        val sel = subTab == idx
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (sel) c.surface else Color.Transparent)
+                                .clickable { subTab = idx }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sel) c.textPrimary else c.textSecondary
+                            )
+                        }
                     }
                 }
+                GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
             }
-            GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
         }
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            GhostActionPill(trUi("手动安装", "Manual")) { showInstall = true }
-            GhostActionPill(trUi("导入", "Import")) { showImport = true }
-            GhostActionPill(trUi("校验", "Validate")) { showValidate = true }
+        item(key = "plugins_actions") {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                GhostActionPill(trUi("手动安装", "Manual")) { showInstall = true }
+                GhostActionPill(trUi("导入", "Import")) { showImport = true }
+                GhostActionPill(trUi("校验", "Validate")) { showValidate = true }
+            }
         }
 
         if (subTab == 0) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text(trUi("搜索官方插件...", "Search official plugins..."), fontSize = 13.sp, color = c.textMuted) },
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp)) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = c.surfaceElevated,
-                    unfocusedContainerColor = c.surfaceElevated,
-                    focusedBorderColor = c.accent.copy(alpha = 0.6f),
-                    unfocusedBorderColor = c.border,
-                    focusedTextColor = c.textPrimary,
-                    unfocusedTextColor = c.textPrimary
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
+            item(key = "plugins_search") {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text(trUi("搜索官方插件...", "Search official plugins..."), fontSize = 13.sp, color = c.textMuted) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(18.dp)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = if (c.isDark) c.surfaceElevated.copy(alpha = 0.84f) else c.surface,
+                        unfocusedContainerColor = if (c.isDark) c.surfaceElevated.copy(alpha = 0.84f) else c.surface,
+                        focusedBorderColor = c.accent.copy(alpha = 0.55f),
+                        unfocusedBorderColor = if (c.isDark) Color.White.copy(alpha = 0.08f) else c.border.copy(alpha = 0.72f),
+                        focusedTextColor = c.textPrimary,
+                        unfocusedTextColor = c.textPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 24.dp)
-            ) {
-                item {
-                    Text(
-                        text = trUi(
-                            "直接通过手机端 agy-bin 从官方目录 antigravity-plugins-official 拉取安装。带桌面二进制/OAuth 的插件已单独标注。",
-                            "Installs from antigravity-plugins-official via on-device agy-bin. Plugins requiring desktop binaries or OAuth are labeled."
-                        ),
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.5.sp,
-                        color = c.textMuted,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
-                if (groupedCatalog.isEmpty()) {
-                    item {
-                        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                            Text(trUi("没有匹配的插件", "No matching plugins"), fontSize = 13.sp, color = c.textMuted)
-                        }
+            item(key = "plugins_hint") {
+                Text(
+                    text = trUi(
+                        "直接通过手机端 agy-bin 从官方目录 antigravity-plugins-official 拉取安装。带桌面二进制/OAuth 的插件已单独标注。",
+                        "Installs from antigravity-plugins-official via on-device agy-bin. Plugins requiring desktop binaries or OAuth are labeled."
+                    ),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.5.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+            if (groupedCatalog.isEmpty()) {
+                item(key = "plugins_empty") {
+                    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                        Text(trUi("没有匹配的插件", "No matching plugins"), fontSize = 13.sp, color = c.textMuted)
                     }
-                } else {
-                    groupedCatalog.forEach { (category, list) ->
-                        item(key = "cat_$category") {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                GroupHeader(category)
-                                GroupedCard {
-                                    list.forEachIndexed { idx, entry ->
-                                        val isInstalled = entry.id.lowercase() in installedNames
-                                        val isInstalling = installingPluginId.equals(entry.id, ignoreCase = true)
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    Text(
-                                                        text = entry.displayName,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        color = c.textPrimary
-                                                    )
-                                                    if (entry.compat == PluginCompat.NEEDS_DESKTOP_OR_OAUTH) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .clip(RoundedCornerShape(999.dp))
-                                                                .background(c.amber.copy(alpha = 0.14f))
-                                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                                        ) {
-                                                            Text(
-                                                                text = trUi("需桌面/OAuth", "Desktop/OAuth"),
-                                                                fontSize = 9.5.sp,
-                                                                color = c.amber
-                                                            )
-                                                        }
-                                                    }
-                                                }
+                }
+            } else {
+                groupedCatalog.forEach { (category, list) ->
+                    item(key = "cat_$category") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            GroupHeader(category)
+                            GroupedCard {
+                                list.forEachIndexed { idx, entry ->
+                                    val isInstalled = entry.id.lowercase() in installedNames
+                                    val isInstalling = installingPluginId.equals(entry.id, ignoreCase = true)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
                                                 Text(
-                                                    text = entry.descriptionLabel(isEn),
-                                                    fontSize = 11.5.sp,
-                                                    lineHeight = 16.sp,
-                                                    color = c.textMuted,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    text = entry.displayName,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = c.textPrimary
                                                 )
-                                            }
-                                            when {
-                                                isInstalling -> {
-                                                    Row(
+                                                if (entry.compat == PluginCompat.NEEDS_DESKTOP_OR_OAUTH) {
+                                                    Box(
                                                         modifier = Modifier
                                                             .clip(RoundedCornerShape(999.dp))
-                                                            .background(c.surfaceSubtle)
-                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                            .background(c.amber.copy(alpha = 0.14f))
+                                                            .padding(horizontal = 6.dp, vertical = 1.dp)
                                                     ) {
-                                                        CircularProgressIndicator(
-                                                            modifier = Modifier.size(12.dp),
-                                                            strokeWidth = 1.6.dp,
-                                                            color = c.accent
+                                                        Text(
+                                                            text = trUi("需桌面/OAuth", "Desktop/OAuth"),
+                                                            fontSize = 9.5.sp,
+                                                            color = c.amber
                                                         )
-                                                        Text(trUi("安装中", "Installing"), fontSize = 11.5.sp, color = c.textSecondary)
                                                     }
                                                 }
-                                                isInstalled -> {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(999.dp))
-                                                            .background(c.green.copy(alpha = 0.14f))
-                                                            .clickable { subTab = 1 }
-                                                            .padding(horizontal = 10.dp, vertical = 5.5.dp)
-                                                    ) {
-                                                        Text(trUi("已安装", "Installed"), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.green)
-                                                    }
+                                            }
+                                            Text(
+                                                text = entry.descriptionLabel(isEn),
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 16.sp,
+                                                color = c.textMuted,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        when {
+                                            isInstalling -> {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(c.surfaceSubtle)
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(12.dp),
+                                                        strokeWidth = 1.6.dp,
+                                                        color = c.accent
+                                                    )
+                                                    Text(trUi("安装中", "Installing"), fontSize = 11.5.sp, color = c.textSecondary)
                                                 }
-                                                else -> {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(999.dp))
-                                                            .background(c.accentContainer)
-                                                            .clickable(enabled = installingPluginId == null) {
-                                                                if (entry.compat == PluginCompat.NEEDS_DESKTOP_OR_OAUTH) {
-                                                                    confirmCompatPlugin = entry
-                                                                } else {
-                                                                    onInstall(entry.installTarget)
-                                                                }
+                                            }
+                                            isInstalled -> {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(c.green.copy(alpha = 0.14f))
+                                                        .clickable { subTab = 1 }
+                                                        .padding(horizontal = 10.dp, vertical = 5.5.dp)
+                                                ) {
+                                                    Text(trUi("已安装", "Installed"), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = c.green)
+                                                }
+                                            }
+                                            else -> {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(c.accent.copy(alpha = 0.14f))
+                                                        .border(0.5.dp, c.accent.copy(alpha = 0.26f), RoundedCornerShape(999.dp))
+                                                        .clickable(enabled = installingPluginId == null) {
+                                                            if (entry.compat == PluginCompat.NEEDS_DESKTOP_OR_OAUTH) {
+                                                                confirmCompatPlugin = entry
+                                                            } else {
+                                                                onInstall(entry.installTarget)
                                                             }
-                                                            .padding(horizontal = 11.dp, vertical = 5.5.dp)
-                                                    ) {
-                                                        Text(trUi("+ 添加", "+ Add"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = c.onAccentContainer)
-                                                    }
+                                                        }
+                                                        .padding(horizontal = 11.dp, vertical = 5.5.dp)
+                                                ) {
+                                                    Text(trUi("+ 添加", "+ Add"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = c.accent)
                                                 }
                                             }
                                         }
-                                        if (idx < list.lastIndex) Hairline()
                                     }
+                                    if (idx < list.lastIndex) Hairline()
                                 }
                             }
                         }
@@ -3948,19 +4241,21 @@ private fun PluginsTab(
             }
         } else {
             if (plugins.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        trUi("当前未安装任何插件，切到「插件市场」即可一键添加", "No plugins installed yet. Switch to Marketplace to add one."),
-                        fontSize = 13.sp,
-                        color = c.textMuted
-                    )
+                item(key = "installed_empty") {
+                    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            trUi("当前未安装任何插件，切到「插件市场」即可一键添加", "No plugins installed yet. Switch to Marketplace to add one."),
+                            fontSize = 13.sp,
+                            color = c.textMuted
+                        )
+                    }
                 }
             } else {
-                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                item(key = "installed_card") {
                     GroupedCard {
                         plugins.forEachIndexed { idx, p ->
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
@@ -3975,7 +4270,7 @@ private fun PluginsTab(
                                         Text(p.description, fontSize = 12.sp, color = c.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
-                                Switch(checked = p.enabled, onCheckedChange = { onToggle(p.name, it) }, colors = agySwitchColors())
+                                CompactSwitch(checked = p.enabled, onCheckedChange = { onToggle(p.name, it) })
                                 IconButton(onClick = { onUninstall(p.name) }, modifier = Modifier.size(28.dp)) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = trUi("卸载", "Uninstall"), tint = c.red, modifier = Modifier.size(18.dp))
                                 }
@@ -4088,21 +4383,41 @@ private fun McpTab(
     val c = agyColors()
     var showAdd by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GhostActionPill(trUi("+ 添加 MCP 服务", "+ Add MCP Server")) { showAdd = true }
-            GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
-        }
-
-        if (servers.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(trUi("尚未配置任何 MCP 服务器", "No MCP servers configured"), fontSize = 13.5.sp, color = c.textMuted)
+    val topPad = LocalSettingsTopPadding.current
+    val bottomPad = LocalSettingsBottomPadding.current
+    if (servers.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostActionPill(trUi("+ 添加 MCP 服务", "+ Add MCP Server")) { showAdd = true }
+                GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
             }
-        } else {
+            Text(
+                trUi("尚未配置任何 MCP 服务器", "No MCP servers configured"),
+                fontSize = 13.5.sp,
+                color = c.textMuted,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostActionPill(trUi("+ 添加 MCP 服务", "+ Add MCP Server")) { showAdd = true }
+                GhostActionPill(trUi("刷新", "Refresh")) { onRefresh() }
+            }
             GroupedCard {
                 servers.forEachIndexed { idx, s ->
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -4120,7 +4435,7 @@ private fun McpTab(
                             }
                             Text(s.target, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                        Switch(checked = s.enabled, onCheckedChange = { onToggle(s.name, it) }, colors = agySwitchColors())
+                        CompactSwitch(checked = s.enabled, onCheckedChange = { onToggle(s.name, it) })
                         IconButton(onClick = { onRemove(s.name) }, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = trUi("删除", "Delete"), tint = c.red, modifier = Modifier.size(18.dp))
                         }
@@ -4216,8 +4531,13 @@ private fun SkillsAndRulesTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = LocalSettingsTopPadding.current,
+                bottom = LocalSettingsBottomPadding.current
+            ),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         Column {
             GroupHeader(trUi("指令、钩子与角色", "Instructions, Hooks & Agent"))
@@ -4276,7 +4596,7 @@ private fun SkillsAndRulesTab(
                                     Text(sk.description, fontSize = 12.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            Switch(checked = sk.enabled, onCheckedChange = { onToggleSkill(sk.name, it) }, colors = agySwitchColors())
+                            CompactSwitch(checked = sk.enabled, onCheckedChange = { onToggleSkill(sk.name, it) })
                             IconButton(onClick = { onDeleteSkill(sk.name, sk.enabled) }, modifier = Modifier.size(28.dp)) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = trUi("删除", "Delete"), tint = c.red, modifier = Modifier.size(18.dp))
                             }
@@ -4645,8 +4965,13 @@ private fun AccountAndLogsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = LocalSettingsTopPadding.current,
+                bottom = LocalSettingsBottomPadding.current
+            ),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         Column {
             Row(
@@ -5270,8 +5595,13 @@ private fun TutorialTab() {
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = LocalSettingsTopPadding.current,
+                bottom = LocalSettingsBottomPadding.current
+            ),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         Column {
             GroupHeader(trUi("浮窗与手势", "Floating Overlay & Gestures"))

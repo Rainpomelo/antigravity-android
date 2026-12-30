@@ -989,7 +989,7 @@ class AcpClient(private val context: Context) {
             if (!Regex("^[A-Za-z0-9_-]{4,80}$").matches(cleanId)) return@runCatching
             if (mode == ExecutionMode.ROOT) {
                 val base = "/data/adb/agy-root/.gemini/antigravity-cli"
-                val script = "rm -rf '$base/conversations/$cleanId.db'* '$base/brain/$cleanId' '$base/annotations/$cleanId'* 2>/dev/null || true"
+                val script = "rm -rf '$base/conversations/$cleanId.db'* '$base/brain/$cleanId' '$base/annotations/$cleanId'* '$base/voice_chats/$cleanId.json' '$base/voice_chats/$cleanId.meta' 2>/dev/null || true"
                 ProcessBuilder("/system/bin/su", "-c", script).start().waitFor()
             } else {
                 val cliDir = File(ensureNormalHome(), ".gemini/antigravity-cli")
@@ -1000,6 +1000,8 @@ class AcpClient(private val context: Context) {
                 File(cliDir, "annotations").listFiles()?.forEach { f ->
                     if (f.name.startsWith(cleanId)) f.deleteRecursively()
                 }
+                File(cliDir, "voice_chats/$cleanId.json").delete()
+                File(cliDir, "voice_chats/$cleanId.meta").delete()
             }
             Unit
         }

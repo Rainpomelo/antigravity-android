@@ -418,6 +418,10 @@ class AgyAccessibilityService : AccessibilityService() {
         floatingOverlay?.hideAnimated()
     }
 
+    fun hideFloatingOverlayIfCollapsed(): Boolean {
+        return floatingOverlay?.hideIfCollapsed() == true
+    }
+
     fun setOverlayPassthrough(enable: Boolean, hideVisual: Boolean): Boolean {
         return floatingOverlay?.setPassthrough(enable, hideVisual) ?: false
     }

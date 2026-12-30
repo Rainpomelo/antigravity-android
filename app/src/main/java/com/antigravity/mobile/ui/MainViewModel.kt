@@ -77,6 +77,9 @@ data class MainUiState(
     val fastControlUseDirectApi: Boolean = false,
     val fastControlModel: String = "",
     val fastControlDirectApiModel: String = "",
+    val liveVoiceFullDuplex: Boolean = true,
+    val liveVoicePrewarm: Boolean = true,
+    val liveVoiceSpeaker: String = "Fola",
     val showControlPointer: Boolean = true,
     val preferBackgroundVd: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
@@ -150,6 +153,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fastControlUseDirectApi = prefs.fastControlUseDirectApi,
             fastControlModel = prefs.fastControlModel,
             fastControlDirectApiModel = prefs.fastControlDirectApiModel,
+            liveVoiceFullDuplex = prefs.liveVoiceFullDuplex,
+            liveVoicePrewarm = prefs.liveVoicePrewarm,
+            liveVoiceSpeaker = prefs.liveVoiceSpeaker,
             showControlPointer = prefs.showControlPointer,
             preferBackgroundVd = prefs.preferBackgroundVd,
             themeMode = prefs.themeMode,
@@ -181,6 +187,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SettingsUiState(defaultAgent = prefs.defaultAgent)
     )
     val settingsState: StateFlow<SettingsUiState> = _settingsState.asStateFlow()
+
+    val liveVoiceState: StateFlow<LiveVoiceState> = LiveVoiceSessionManager.state
 
     val logs: StateFlow<List<String>> = client.logs
 
@@ -227,6 +235,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var changelogLoadedForVersion: String? = null
     private var changelogJob: Job? = null
 
+    private val liveVoiceBlockStartMs = mutableMapOf<String, Long>()
+    private var liveVoiceBlockStartCallMs: Long = 0L
+    private var lastAllocatedLiveBlockMs: Long = 0L
+
+    private fun stableLiveVoiceBlockStartMs(key: String, callStartedAtMs: Long): Long {
+        if (callStartedAtMs != liveVoiceBlockStartCallMs) {
+            liveVoiceBlockStartMs.clear()
+            liveVoiceBlockStartCallMs = callStartedAtMs
+            lastAllocatedLiveBlockMs = 0L
+        }
+        return liveVoiceBlockStartMs.getOrPut(key) {
+            val candidate = maxOf(System.currentTimeMillis(), lastAllocatedLiveBlockMs + 1L)
+            lastAllocatedLiveBlockMs = candidate
+            candidate
+        }
+    }
+
+    private fun activeLiveVoiceSessionIds(): Set<String> {
+        val lv = LiveVoiceSessionManager.state.value
+        if (!lv.isActive) return emptySet()
+        return buildSet {
+            lv.conversationId?.takeIf { it.isNotBlank() }?.let(::add)
+            lv.requestedResumeId?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+    }
+
+    private fun activeLiveVoicePrimaryId(): String? {
+        val lv = LiveVoiceSessionManager.state.value
+        if (!lv.isActive) return null
+        return lv.requestedResumeId?.takeIf { it.isNotBlank() }
+            ?: lv.conversationId?.takeIf { it.isNotBlank() }
+    }
+
+    private fun withActiveLiveVoiceSession(sessions: List<SessionSummary>): List<SessionSummary> {
+        val lv = LiveVoiceSessionManager.state.value
+        if (!lv.isActive || !lv.hasNewInteraction) return sessions
+        val primaryId = activeLiveVoicePrimaryId() ?: return sessions
+        val firstUserTitle = lv.transcriptLines
+            .firstOrNull { it.role.equals("ROLE_USER", ignoreCase = true) && it.text.isNotBlank() }
+            ?.text
+            ?.let(::cleanLiveVoiceText)
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.take(36)
+        val liveTitle = firstUserTitle?.takeIf { it.isNotBlank() }
+            ?: AppI18n.tr("实时语音", "Live voice")
+        val placeholders = setOf("", "新对话", "New chat", "Untitled", "未命名")
+        val nowIso = java.time.Instant.now().toString()
+        val existingIdx = sessions.indexOfFirst { it.sessionId == primaryId }
+        if (existingIdx >= 0) {
+            val existing = sessions[existingIdx]
+            val nextTitle = if (existing.title.trim() in placeholders) liveTitle else existing.title
+            val patched = existing.copy(title = nextTitle, updatedAt = nowIso)
+            val others = sessions.toMutableList().apply { removeAt(existingIdx) }
+            return if (patched.isPinned) {
+                listOf(patched) + others
+            } else {
+                val pinnedCount = others.count { it.isPinned }
+                others.toMutableList().apply { add(pinnedCount, patched) }
+            }
+        }
+        val synthetic = SessionSummary(
+            sessionId = primaryId,
+            title = liveTitle,
+            cwd = _uiState.value.workspaceCwd.ifBlank { normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" }) },
+            updatedAt = nowIso,
+            isPinned = false
+        )
+        val pinnedCount = sessions.count { it.isPinned }
+        return sessions.toMutableList().apply { add(pinnedCount, synthetic) }
+    }
+
     private data class BackgroundSession(
         val sessionId: String,
         val title: String,
@@ -247,7 +327,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val turnThoughtEstTokens: Double,
         val turnBurstIntervals: Int,
         val turnToolRunning: Boolean,
-        val turnHadToolCall: Boolean
+        val turnHadToolCall: Boolean,
+        val isStreaming: Boolean = true
     )
 
     private fun nextTurnToken(sessionId: String): Long {
@@ -259,7 +340,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun detachCurrentSessionIfStreaming() {
         val st = _uiState.value
         val sid = st.currentSessionId ?: return
-        if (!st.isStreaming) return
+        val isLiveVoice = sid in activeLiveVoiceSessionIds() && LiveVoiceSessionManager.state.value.hasNewInteraction
+        if (!st.isStreaming && !isLiveVoice) return
         backgroundSessions[sid] = BackgroundSession(
             sessionId = sid,
             title = st.currentSessionTitle,
@@ -280,12 +362,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             turnThoughtEstTokens = turnThoughtEstTokens,
             turnBurstIntervals = turnBurstIntervals,
             turnToolRunning = turnToolRunning,
-            turnHadToolCall = turnHadToolCall
+            turnHadToolCall = turnHadToolCall,
+            isStreaming = st.isStreaming
         )
-        _uiState.update { st ->
-            st.copy(
-                runningSessionIds = st.runningSessionIds + sid,
-                unreadCompletedSessionIds = st.unreadCompletedSessionIds - sid
+        _uiState.update { cur ->
+            cur.copy(
+                runningSessionIds = cur.runningSessionIds + sid,
+                unreadCompletedSessionIds = cur.unreadCompletedSessionIds - sid
             )
         }
     }
@@ -306,16 +389,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         turnHadToolCall = bg.turnHadToolCall
         replayingHistory = false
         replayBuffer.clear()
+        val lv = LiveVoiceSessionManager.state.value
+        val restoredMessages = if (bg.sessionId in activeLiveVoiceSessionIds() && lv.transcriptLines.isNotEmpty()) {
+            mergeVoiceChatLines(bg.messages, lv.transcriptLines, replaceLivePrefix = true, callStartedAtMs = lv.startedAtMs)
+        } else {
+            bg.messages
+        }
+        val keepInRunning = bg.sessionId in activeLiveVoiceSessionIds() && lv.hasNewInteraction
         _uiState.update { st ->
             st.copy(
                 currentSessionId = bg.sessionId,
                 currentSessionTitle = bg.title,
                 workspaceCwd = bg.cwd.ifEmpty { st.workspaceCwd },
-                messages = bg.messages,
+                messages = restoredMessages,
                 configOptions = bg.configOptions.ifEmpty { st.configOptions },
                 isLoadingSession = false,
-                isStreaming = true,
-                runningSessionIds = st.runningSessionIds - bg.sessionId,
+                isStreaming = bg.isStreaming,
+                runningSessionIds = if (keepInRunning) st.runningSessionIds + bg.sessionId else st.runningSessionIds - bg.sessionId,
                 unreadCompletedSessionIds = st.unreadCompletedSessionIds - bg.sessionId,
                 bannerMessage = null,
                 contextUsedTokens = bg.contextUsedTokens,
@@ -323,7 +413,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 usageStats = bg.usageStats,
                 pendingElicitation = null,
                 sessionLoadedVersion = st.sessionLoadedVersion + 1,
-                statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("生成中", "Generating")}"
+                statusText = if (bg.isStreaming) {
+                    "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("生成中", "Generating")}"
+                } else {
+                    "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
+                }
             )
         }
     }
@@ -768,6 +862,238 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onTogglePinSessionRequested = { id -> togglePinSession(id) }
         AgyEngineService.onRenameSessionRequested = { id, title -> renameSession(id, title) }
         AgyEngineService.onDeleteSessionRequested = { id -> deleteSession(id) }
+        AgyEngineService.onStartLiveVoiceRequested = { startLiveVoice() }
+        AgyEngineService.onStopLiveVoiceRequested = { stopLiveVoice() }
+        AgyEngineService.onLiveVoiceHangupRequested = { stopLiveVoice() }
+        AgyEngineService.onFocusLiveVoiceSessionRequested = { focusActiveLiveVoiceSession() }
+        LiveVoiceSessionManager.onSessionEnded = onEnd@{ event ->
+            if (!event.hadNewInteraction) {
+                return@onEnd
+            }
+            refreshSessions()
+            val targetId = event.conversationId?.takeIf { it.isNotBlank() }
+                ?: event.requestedResumeId?.takeIf { it.isNotBlank() }
+                ?: return@onEnd
+            viewModelScope.launch {
+                val activeMode = _uiState.value.mode
+                val flushedVoice = cliManager.loadVoiceChatLines(activeMode, targetId)
+                val hasAnyHandoff = event.hadToolHandoff ||
+                    flushedVoice.any { it.role.equals("ROLE_HANDOFF", ignoreCase = true) }
+                val curBeforeSync = _uiState.value
+                val sameConvBefore = curBeforeSync.currentSessionId == targetId ||
+                    (event.requestedResumeId != null && curBeforeSync.currentSessionId == event.requestedResumeId)
+                val isBlankNewVoiceBefore = event.requestedResumeId == null && curBeforeSync.messages.isEmpty()
+                val willSyncHistory = hasAnyHandoff &&
+                    !curBeforeSync.isStreaming &&
+                    curBeforeSync.connectionState == ConnectionState.READY &&
+                    (sameConvBefore || isBlankNewVoiceBefore)
+
+                if (willSyncHistory) {
+                    if (isBlankNewVoiceBefore && curBeforeSync.currentSessionId == null) {
+                        _uiState.update { st ->
+                            if (st.currentSessionId == null && st.messages.isEmpty()) {
+                                st.copy(currentSessionId = targetId)
+                            } else st
+                        }
+                    }
+                    val synced = syncVoiceSessionSilently(targetId, flushedVoice)
+                    if (!synced && flushedVoice.isNotEmpty()) {
+                        val diskHandoffs = cliManager.loadTranscriptHandoffTurns(activeMode, targetId)
+                        _uiState.update { st ->
+                            val sameConv = st.currentSessionId == targetId ||
+                                (event.requestedResumeId != null && st.currentSessionId == event.requestedResumeId)
+                            val isBlankNewVoice = event.requestedResumeId == null && st.messages.isEmpty()
+                            if (!sameConv && !isBlankNewVoice) return@update st
+                            val useDiskBase = diskHandoffs.isNotEmpty() &&
+                                (st.messages.isEmpty() || st.messages.all { isLiveVoiceMsgId(it.id) })
+                            val base = if (useDiskBase) {
+                                diskHandoffs.flatMap { (u, a) -> listOf(u, a) }
+                            } else {
+                                st.messages
+                            }
+                            val merged = mergeVoiceChatLines(
+                                base,
+                                flushedVoice,
+                                replaceLivePrefix = !useDiskBase
+                            )
+                            st.copy(
+                                currentSessionId = if (isBlankNewVoice) targetId else st.currentSessionId,
+                                messages = merged
+                            )
+                        }
+                    }
+                } else if (flushedVoice.isNotEmpty()) {
+                    val firstUserTitle = flushedVoice
+                        .firstOrNull { it.role.equals("ROLE_USER", ignoreCase = true) && it.text.isNotBlank() }
+                        ?.text
+                        ?.let(::cleanLiveVoiceText)
+                        ?.replace(Regex("\\s+"), " ")
+                        ?.trim()
+                        ?.take(36)
+                    _uiState.update { st ->
+                        val sameConv = st.currentSessionId == targetId ||
+                            (event.requestedResumeId != null && st.currentSessionId == event.requestedResumeId)
+                        val isBlankNewVoice = event.requestedResumeId == null && st.messages.isEmpty()
+                        if (!sameConv && !isBlankNewVoice) return@update st
+                        val merged = mergeVoiceChatLines(st.messages, flushedVoice, replaceLivePrefix = true)
+                        val nextTitle = if (
+                            isBlankNewVoice &&
+                            !firstUserTitle.isNullOrBlank() &&
+                            (st.currentSessionTitle.isBlank() ||
+                                st.currentSessionTitle == "新对话" ||
+                                st.currentSessionTitle == "New chat")
+                        ) {
+                            firstUserTitle
+                        } else {
+                            st.currentSessionTitle
+                        }
+                        st.copy(
+                            currentSessionId = if (isBlankNewVoice) targetId else st.currentSessionId,
+                            currentSessionTitle = nextTitle,
+                            messages = merged
+                        )
+                    }
+                } else {
+                    // Keep the live-streamed messages already visible if voice_chats JSON wasn't flushed yet
+                    _uiState.update { st ->
+                        val sameConv = st.currentSessionId == targetId ||
+                            (event.requestedResumeId != null && st.currentSessionId == event.requestedResumeId)
+                        val isBlankNewVoice = event.requestedResumeId == null && st.messages.isEmpty()
+                        if (!sameConv && !isBlankNewVoice) return@update st
+                        if (isBlankNewVoice && st.currentSessionId == null) {
+                            st.copy(currentSessionId = targetId)
+                        } else st
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            var lastSyncedKey = ""
+            var refreshedCallKey = ""
+            var lastActiveLiveId: String? = null
+            LiveVoiceSessionManager.state.collect { lv ->
+                val cid = lv.conversationId
+                if (!lv.isActive || cid.isNullOrBlank()) {
+                    if (!lv.isActive) {
+                        val endedId = lastActiveLiveId
+                        lastActiveLiveId = null
+                        lastSyncedKey = ""
+                        refreshedCallKey = ""
+                        liveVoiceBlockStartMs.clear()
+                        liveVoiceBlockStartCallMs = 0L
+                        lastAllocatedLiveBlockMs = 0L
+                        if (endedId != null) {
+                            backgroundSessions.remove(endedId)
+                            _uiState.update { st ->
+                                val keepRun = endedId in inFlightPrompts || (st.currentSessionId == endedId && st.isStreaming)
+                                st.copy(
+                                    runningSessionIds = if (keepRun) st.runningSessionIds else st.runningSessionIds - endedId,
+                                    sessions = applySessionMetadata(rawSessions)
+                                )
+                            }
+                        }
+                    }
+                    return@collect
+                }
+                if (!lv.hasNewInteraction || lv.transcriptLines.isEmpty()) {
+                    return@collect
+                }
+                val primaryId = lv.requestedResumeId?.takeIf { it.isNotBlank() } ?: cid
+                lastActiveLiveId = primaryId
+                val callKey = "${lv.startedAtMs}:$cid"
+                val key = "$callKey:" + lv.transcriptLines.joinToString("\u001F") {
+                    "${it.role}:${it.text}:${it.durationMs}:${it.toolKind}:${it.isActive}"
+                }
+                if (key == lastSyncedKey) return@collect
+                lastSyncedKey = key
+                val firstUserTitle = lv.transcriptLines
+                    .firstOrNull { it.role.equals("ROLE_USER", ignoreCase = true) && it.text.isNotBlank() }
+                    ?.text
+                    ?.let(::cleanLiveVoiceText)
+                    ?.replace(Regex("\\s+"), " ")
+                    ?.trim()
+                    ?.take(36)
+                val liveTitleFallback = firstUserTitle?.takeIf { it.isNotBlank() }
+                    ?: AppI18n.tr("实时语音", "Live voice")
+                _uiState.update { st ->
+                    val isMatchingExisting = lv.requestedResumeId != null && st.currentSessionId == lv.requestedResumeId
+                    val isBlankOrSameVoice = st.currentSessionId == null ||
+                        st.currentSessionId == cid ||
+                        st.messages.isEmpty() ||
+                        st.messages.all { isLiveVoiceMsgId(it.id) }
+                    val updatedSessions = applySessionMetadata(rawSessions)
+                    val updatedRunning = st.runningSessionIds + primaryId
+                    if (!isMatchingExisting && !isBlankOrSameVoice) {
+                        val prevBg = backgroundSessions[primaryId]
+                        val baseBgMsgs = prevBg?.messages.orEmpty()
+                        val mergedBg = mergeVoiceChatLines(
+                            baseMessages = baseBgMsgs,
+                            voiceLines = lv.transcriptLines,
+                            replaceLivePrefix = true,
+                            callStartedAtMs = lv.startedAtMs
+                        )
+                        backgroundSessions[primaryId] = (prevBg ?: BackgroundSession(
+                            sessionId = primaryId,
+                            title = liveTitleFallback,
+                            cwd = st.workspaceCwd,
+                            messages = mergedBg,
+                            activeAssistantId = null,
+                            configOptions = st.configOptions,
+                            contextUsedTokens = 0L,
+                            contextMaxTokens = 0L,
+                            usageStats = TurnUsageStats(),
+                            pendingSteeringQueue = emptyList(),
+                            turnStartMs = 0L,
+                            turnFirstTokenMs = 0L,
+                            turnLastChunkMs = 0L,
+                            turnActiveGenMs = 0L,
+                            turnMeasuredTokens = 0.0,
+                            turnVisibleEstTokens = 0.0,
+                            turnThoughtEstTokens = 0.0,
+                            turnBurstIntervals = 0,
+                            turnToolRunning = false,
+                            turnHadToolCall = false,
+                            isStreaming = false
+                        )).copy(
+                            title = prevBg?.title?.takeIf { it.isNotBlank() && it != "新对话" && it != "New chat" } ?: liveTitleFallback,
+                            messages = mergedBg
+                        )
+                        return@update st.copy(
+                            sessions = updatedSessions,
+                            runningSessionIds = updatedRunning
+                        )
+                    }
+                    val merged = mergeVoiceChatLines(
+                        baseMessages = st.messages,
+                        voiceLines = lv.transcriptLines,
+                        replaceLivePrefix = true,
+                        callStartedAtMs = lv.startedAtMs
+                    )
+                    val nextTitle = if (
+                        !isMatchingExisting &&
+                        !firstUserTitle.isNullOrBlank() &&
+                        (st.currentSessionTitle.isBlank() ||
+                            st.currentSessionTitle == "新对话" ||
+                            st.currentSessionTitle == "New chat")
+                    ) {
+                        firstUserTitle
+                    } else {
+                        st.currentSessionTitle
+                    }
+                    st.copy(
+                        currentSessionId = if (isMatchingExisting) st.currentSessionId else cid,
+                        currentSessionTitle = nextTitle,
+                        messages = merged,
+                        sessions = updatedSessions,
+                        runningSessionIds = updatedRunning
+                    )
+                }
+                if (callKey != refreshedCallKey) {
+                    refreshedCallKey = callKey
+                    refreshSessions()
+                }
+            }
+        }
         registerSelfBridge()
         viewModelScope.launch {
             _uiState.collect { st ->
@@ -1208,12 +1534,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ) {
                             prefs.saveCachedAccountProfile(st.mode, patchedProfile)
                         }
+                        val preserveLiveVoice = LiveVoiceSessionManager.state.value.isActive &&
+                            it.currentSessionId in activeLiveVoiceSessionIds() &&
+                            it.messages.isNotEmpty()
                         it.copy(
                             connectionState = ConnectionState.READY,
                             accountProfile = patchedProfile,
-                            currentSessionId = sid,
-                            currentSessionTitle = AppI18n.tr("新对话", "New chat"),
-                            messages = emptyList(),
+                            currentSessionId = if (preserveLiveVoice) it.currentSessionId else sid,
+                            currentSessionTitle = if (preserveLiveVoice) it.currentSessionTitle else AppI18n.tr("新对话", "New chat"),
+                            messages = if (preserveLiveVoice) it.messages else emptyList(),
                             configOptions = appliedOpts,
                             contextUsedTokens = 0L,
                             contextMaxTokens = 0L,
@@ -1241,11 +1570,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         autoUpdateChecked = true
                         checkCliUpdate(silent = true)
                     }
-                    // Defer /usage & /credits CLI spawns until after session/list settles so cold start isn't competing with 2 extra agy-bin processes
+                    // Defer /usage & /credits CLI spawns and voice prewarm until after session/list settles
                     viewModelScope.launch {
                         kotlinx.coroutines.delay(if (forceQuotaRefresh) 350L else 1200L)
                         if (_uiState.value.connectionState == ConnectionState.READY && _uiState.value.mode == st.mode) {
                             refreshAccountAndQuota(force = forceQuotaRefresh)
+                        }
+                        if (prefs.liveVoicePrewarm && _uiState.value.connectionState == ConnectionState.READY && _uiState.value.mode == st.mode) {
+                            LiveVoiceSessionManager.prewarmStandby(
+                                getApplication(),
+                                st.mode,
+                                resolveActiveSessionVoiceModel(_uiState.value)
+                            )
                         }
                     }
                 } else {
@@ -1302,6 +1638,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val st = _uiState.value
         if (st.isSwitchingMode || st.connectionState == ConnectionState.CONNECTING || connectJob?.isActive == true) return
         if (target == st.mode && st.connectionState == ConnectionState.READY) return
+        LiveVoiceSessionManager.shutdownStandby(getApplication())
         prefs.executionMode = target
         val suggestedCwd = if (target == ExecutionMode.ROOT && st.workspaceCwd.startsWith(getApplication<Application>().filesDir.absolutePath)) {
             "/data/adb/agy-root"
@@ -1335,16 +1672,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateWorkspaceAndDirs(cwd: String, additionalDirs: List<String>) {
-        val clean = cwd.trim().ifEmpty { "/sdcard" }
+        val clean = normalizeWorkspacePath(cwd).ifEmpty { "/sdcard" }
         val cleanDirs = additionalDirs.map { it.trim() }.filter { it.isNotEmpty() && it != clean }.distinct()
         val dirsChanged = cleanDirs != _uiState.value.additionalDirs
         prefs.workspaceCwd = clean
         prefs.additionalDirectories = cleanDirs
         _uiState.update { it.copy(workspaceCwd = clean, additionalDirs = cleanDirs) }
+        if (prefs.liveVoicePrewarm && _uiState.value.connectionState == ConnectionState.READY) {
+            LiveVoiceSessionManager.notifySettingsChanged(
+                getApplication(),
+                _uiState.value.mode,
+                resolveActiveSessionVoiceModel(_uiState.value)
+            )
+        }
         if (dirsChanged) {
             connectAndReady()
         } else {
             newConversation()
+        }
+    }
+
+    private fun normalizeWorkspacePath(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        return when {
+            trimmed == "/storage/emulated/0" || trimmed == "/storage/self/primary" -> "/sdcard"
+            trimmed.startsWith("/storage/emulated/0/") -> "/sdcard/" + trimmed.removePrefix("/storage/emulated/0/")
+            trimmed.startsWith("/storage/self/primary/") -> "/sdcard/" + trimmed.removePrefix("/storage/self/primary/")
+            else -> trimmed
         }
     }
 
@@ -1613,10 +1968,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             detachCurrentSessionIfStreaming()
             activeAssistantId = null
             pendingSteeringQueue.clear()
+            val defaultCwd = normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" }).ifBlank { "/sdcard" }
             _uiState.update {
                 it.copy(
                     currentSessionId = null,
                     currentSessionTitle = AppI18n.tr("新对话", "New chat"),
+                    workspaceCwd = defaultCwd,
                     statusText = AppI18n.tr("正在新建对话...", "Creating new chat..."),
                     messages = emptyList(),
                     isLoadingSession = false,
@@ -1628,7 +1985,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     bannerMessage = null
                 )
             }
-            val res = client.newSession(_uiState.value.workspaceCwd, _uiState.value.additionalDirs)
+            val res = client.newSession(defaultCwd, _uiState.value.additionalDirs)
             if (replayGeneration != gen) return@launch
             if (res.isSuccess) {
                 val (sid, opts) = res.getOrThrow()
@@ -1656,7 +2013,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val deleted = prefs.deletedSessionIds
         val pinned = prefs.pinnedSessionIds
         val customTitles = prefs.sessionCustomTitles
-        return raw
+        val base = raw
             .distinctBy { it.sessionId }
             .filterNot { it.sessionId in deleted }
             .map { s ->
@@ -1667,6 +2024,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             .sortedByDescending { it.isPinned }
+        return withActiveLiveVoiceSession(base)
     }
 
     fun toggleGroupSessionsByWorkspace() {
@@ -1731,11 +2089,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             replayBuffer.clear()
             activeAssistantId = null
             pendingSteeringQueue.clear()
+            val defaultCwd = normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" }).ifBlank { "/sdcard" }
             _uiState.update {
                 it.copy(
                     sessions = applySessionMetadata(rawSessions),
                     currentSessionId = null,
                     currentSessionTitle = AppI18n.tr("新对话", "New chat"),
+                    workspaceCwd = defaultCwd,
                     messages = emptyList(),
                     attachedImages = emptyList(),
                     attachedFiles = emptyList(),
@@ -1769,9 +2129,99 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSessions() {
         viewModelScope.launch {
-            client.listSessions().onSuccess { list ->
-                rawSessions = list
-                _uiState.update { it.copy(sessions = applySessionMetadata(list)) }
+            val mode = _uiState.value.mode
+            val fallbackCwd = normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" }).ifBlank { "/sdcard" }
+            val acpList = client.listSessions().getOrElse { rawSessions }.map { s ->
+                val norm = normalizeWorkspacePath(s.cwd)
+                if (norm.isNotEmpty() && norm != s.cwd) s.copy(cwd = norm) else s
+            }
+            val voiceList = cliManager.listVoiceChatSessions(mode, fallbackCwd)
+            val merged = mergeSessionLists(acpList, voiceList)
+            rawSessions = merged
+            _uiState.update { it.copy(sessions = applySessionMetadata(merged)) }
+        }
+    }
+
+    private fun mergeSessionLists(
+        acpSessions: List<SessionSummary>,
+        voiceSessions: List<SessionSummary>
+    ): List<SessionSummary> {
+        if (voiceSessions.isEmpty()) return acpSessions
+        val voiceById = voiceSessions.associateBy { it.sessionId }
+        val placeholderTitles = setOf("", "新对话", "New chat", "Untitled", "未命名")
+        val updatedAcp = acpSessions.map { s ->
+            val v = voiceById[s.sessionId] ?: return@map s
+            val betterUpdatedAt = when {
+                v.updatedAt.isNullOrBlank() -> s.updatedAt
+                s.updatedAt.isNullOrBlank() -> v.updatedAt
+                v.updatedAt > s.updatedAt -> v.updatedAt
+                else -> s.updatedAt
+            }
+            val betterTitle = if (s.title.trim() in placeholderTitles && v.title.isNotBlank()) v.title else s.title
+            s.copy(title = betterTitle, updatedAt = betterUpdatedAt)
+        }
+        val acpIds = acpSessions.map { it.sessionId }.toHashSet()
+        val voiceOnly = voiceSessions.filterNot { it.sessionId in acpIds }
+        return (updatedAcp + voiceOnly).sortedByDescending { it.updatedAt.orEmpty() }
+    }
+
+    private fun appendMissingDiskVoiceHandoffs(
+        replayed: List<ChatMessage>,
+        diskHandoffs: List<Pair<ChatMessage.UserMessage, ChatMessage.AssistantMessage>>
+    ): List<ChatMessage> {
+        if (diskHandoffs.isEmpty()) return replayed
+        val replayedHandoffCount = replayed.count {
+            it is ChatMessage.UserMessage && isVoiceHandoffRawText(it.text)
+        }
+        if (diskHandoffs.size <= replayedHandoffCount) return replayed
+        return replayed + diskHandoffs.drop(replayedHandoffCount).flatMap { (u, a) -> listOf(u, a) }
+    }
+
+    private suspend fun syncVoiceSessionSilently(
+        sessionId: String,
+        flushedVoice: List<LiveVoiceTranscriptLine>
+    ): Boolean {
+        if (_uiState.value.isStreaming) return false
+        val gen = ++replayGeneration
+        replayBuffer = mutableListOf()
+        replayingHistory = true
+        try {
+            val cwd = _uiState.value.workspaceCwd
+            val activeMode = _uiState.value.mode
+            val res = client.loadSession(sessionId, cwd, _uiState.value.additionalDirs)
+            client.awaitEventsDrained()
+            if (replayGeneration == gen && res.isSuccess) {
+                val loadedOpts = res.getOrNull().orEmpty()
+                if (loadedOpts.isNotEmpty()) {
+                    val restored = restoreSessionConfig(
+                        sid = sessionId,
+                        initialOpts = loadedOpts,
+                        fallbackLastModel = null
+                    )
+                    if (_uiState.value.currentSessionId == sessionId) {
+                        _uiState.update { it.copy(configOptions = restored) }
+                    }
+                }
+                val replayed = replayBuffer.toList()
+                val diskHandoffs = cliManager.loadTranscriptHandoffTurns(activeMode, sessionId)
+                val hydratedReplayed = appendMissingDiskVoiceHandoffs(replayed, diskHandoffs)
+                val merged = if (flushedVoice.isNotEmpty()) {
+                    mergeVoiceChatLines(hydratedReplayed, flushedVoice, replaceLivePrefix = false)
+                } else {
+                    sanitizeVoiceHandoffMessages(hydratedReplayed)
+                }
+                if (merged.isNotEmpty() && _uiState.value.currentSessionId == sessionId && !_uiState.value.isStreaming) {
+                    _uiState.update { st ->
+                        st.copy(messages = merged)
+                    }
+                    return true
+                }
+            }
+            return false
+        } finally {
+            if (replayGeneration == gen) {
+                replayingHistory = false
+                replayBuffer.clear()
             }
         }
     }
@@ -2021,8 +2471,561 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openSession(session: SessionSummary) {
-        if (session.sessionId == _uiState.value.currentSessionId && !_uiState.value.isLoadingSession) {
+    private fun isVoiceHandoffRawText(text: String): Boolean =
+        text.contains("<voice_instructions>") || text.contains("<talker_agent_context>")
+
+    private fun cleanLiveVoiceText(raw: String): String {
+        var s = raw.replace(Regex("[ \\t]+"), " ").trim()
+        if (s.isEmpty()) return s
+        val cjk = "[\\u4E00-\\u9FFF\\u3400-\\u4DBF]"
+        s = Regex("(?<=$cjk)\\s+,\\s+(?=$cjk)").replace(s, "，")
+        val betweenCjk = Regex("(?<=$cjk)\\s+(?=$cjk)")
+        var prev: String
+        do {
+            prev = s
+            s = betweenCjk.replace(s, "")
+        } while (s != prev)
+        s = Regex("(?<=$cjk)\\s+(?=[，。？！：；、,.?!:;])").replace(s, "")
+        s = Regex("(?<=[，。？！：；、])\\s+(?=$cjk)").replace(s, "")
+        return s.trim()
+    }
+
+    private fun normalizeVoiceCompareKey(raw: String): String {
+        val noParens = raw.replace(Regex("""（[^）]{1,24}）|\([^)]{1,24}\)"""), "")
+        return noParens.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
+    }
+
+    private fun isNearDuplicateVoiceText(a: String, b: String): Boolean {
+        val ka = normalizeVoiceCompareKey(a)
+        val kb = normalizeVoiceCompareKey(b)
+        if (ka.isEmpty() || kb.isEmpty()) return false
+        if (ka == kb) return true
+        val minLen = minOf(ka.length, kb.length)
+        if (minLen >= 6 && (ka.contains(kb) || kb.contains(ka))) return true
+        if (minLen >= 10) {
+            val bigramsA = HashMap<String, Int>()
+            for (i in 0 until ka.length - 1) {
+                val bg = ka.substring(i, i + 2)
+                bigramsA[bg] = (bigramsA[bg] ?: 0) + 1
+            }
+            val totalB = kb.length - 1
+            var overlap = 0
+            for (i in 0 until totalB) {
+                val bg = kb.substring(i, i + 2)
+                val cnt = bigramsA[bg] ?: 0
+                if (cnt > 0) {
+                    overlap++
+                    bigramsA[bg] = cnt - 1
+                }
+            }
+            val dice = (2.0 * overlap) / ((ka.length - 1) + totalB)
+            if (dice >= 0.78) return true
+        }
+        return false
+    }
+
+    private data class TalkerContextEntry(
+        val isUser: Boolean,
+        val text: String,
+        val hasTimestamp: Boolean
+    )
+
+    private fun extractTalkerContextEntries(raw: String): List<TalkerContextEntry> {
+        val startTag = "<talker_agent_context>"
+        val endTag = "</talker_agent_context>"
+        val startIdx = raw.indexOf(startTag)
+        if (startIdx < 0) return emptyList()
+        val bodyStart = startIdx + startTag.length
+        val endIdx = raw.indexOf(endTag, startIndex = bodyStart)
+        val body = if (endIdx >= 0) raw.substring(bodyStart, endIdx) else raw.substring(bodyStart)
+        val lineRegex = Regex("""^(\[[^\]]+\]\s*)?(user|talker)\s*:\s*"(.*)"\s*$""", RegexOption.IGNORE_CASE)
+        return buildList {
+            body.lineSequence().forEach { line ->
+                val m = lineRegex.matchEntire(line.trim()) ?: return@forEach
+                val hasTs = m.groupValues[1].isNotBlank()
+                val isUser = m.groupValues[2].equals("user", ignoreCase = true)
+                val cleaned = cleanLiveVoiceText(m.groupValues[3])
+                if (cleaned.isNotEmpty()) add(TalkerContextEntry(isUser = isUser, text = cleaned, hasTimestamp = hasTs))
+            }
+        }
+    }
+
+    private fun extractAssistantPlainText(msg: ChatMessage.AssistantMessage): String =
+        msg.blocks
+            .filterIsInstance<AssistantBlock.TextBlock>()
+            .joinToString("\n") { it.text }
+            .trim()
+
+    private fun mergeAssistantTurns(
+        first: ChatMessage.AssistantMessage,
+        second: ChatMessage.AssistantMessage,
+        mergedId: String
+    ): ChatMessage.AssistantMessage {
+        val mergedBlocks = first.blocks.toMutableList()
+        val firstLastTextIdx = mergedBlocks.indexOfLast { it is AssistantBlock.TextBlock }
+        val secondBlocks = second.blocks
+        val secondFirstTextIdx = secondBlocks.indexOfFirst { it is AssistantBlock.TextBlock }
+        var skipSecondIdx = -1
+        if (firstLastTextIdx >= 0 && secondFirstTextIdx == 0) {
+            val firstText = (mergedBlocks[firstLastTextIdx] as AssistantBlock.TextBlock).text
+            val secondText = (secondBlocks[0] as AssistantBlock.TextBlock).text
+            if (isNearDuplicateVoiceText(firstText, secondText)) {
+                val richer = if (secondText.length >= firstText.length) secondText else firstText
+                mergedBlocks[firstLastTextIdx] = AssistantBlock.TextBlock(richer)
+                skipSecondIdx = 0
+            }
+        }
+        secondBlocks.forEachIndexed { idx, block ->
+            if (idx == skipSecondIdx) return@forEachIndexed
+            val last = mergedBlocks.lastOrNull()
+            if (last is AssistantBlock.TextBlock && block is AssistantBlock.TextBlock) {
+                val lastTrim = last.text.trim()
+                val blockTrim = block.text.trim()
+                if (isNearDuplicateVoiceText(lastTrim, blockTrim)) {
+                    val richer = if (blockTrim.length >= lastTrim.length) blockTrim else lastTrim
+                    mergedBlocks[mergedBlocks.lastIndex] = AssistantBlock.TextBlock(richer)
+                } else {
+                    val combined = listOf(lastTrim, blockTrim)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n\n")
+                    mergedBlocks[mergedBlocks.lastIndex] = AssistantBlock.TextBlock(combined)
+                }
+            } else {
+                mergedBlocks.add(block)
+            }
+        }
+        val mergedStartedAt = when {
+            first.startedAtMs > 0L && second.startedAtMs > 0L -> minOf(first.startedAtMs, second.startedAtMs)
+            first.startedAtMs > 0L -> first.startedAtMs
+            else -> second.startedAtMs
+        }
+        val hasInProgressTool = mergedBlocks.any { it is AssistantBlock.ToolCallBlock && it.status == "in_progress" }
+        val mergedStreaming = hasInProgressTool || if (secondBlocks.isNotEmpty()) second.isStreaming else first.isStreaming
+        return first.copy(
+            id = mergedId,
+            blocks = mergedBlocks,
+            isStreaming = mergedStreaming,
+            startedAtMs = mergedStartedAt,
+            durationMs = maxOf(first.durationMs, second.durationMs)
+        )
+    }
+
+    private fun sanitizeVoiceHandoffMessages(messages: List<ChatMessage>): List<ChatMessage> {
+        if (messages.none { it is ChatMessage.UserMessage && isVoiceHandoffRawText(it.text) }) {
+            return messages
+        }
+        val emittedUserTexts = mutableListOf<String>()
+        return buildList {
+            messages.forEach { msg ->
+                if (msg is ChatMessage.UserMessage && isVoiceHandoffRawText(msg.text)) {
+                    val entries = extractTalkerContextEntries(msg.text)
+                    val spokenUsers = entries.filter { it.isUser && it.hasTimestamp }.map { it.text }
+                    val hasOnlySyntheticUser = spokenUsers.isEmpty() && entries.any { it.isUser && !it.hasTimestamp }
+                    if (hasOnlySyntheticUser) return@forEach
+                    val newUsers = spokenUsers.filter { u ->
+                        emittedUserTexts.none { prev -> isNearDuplicateVoiceText(prev, u) }
+                    }
+                    val chosenText = when {
+                        newUsers.isNotEmpty() -> newUsers.last()
+                        spokenUsers.isNotEmpty() -> spokenUsers.last()
+                        entries.isNotEmpty() -> ""
+                        else -> msg.text
+                            .replace(Regex("""<voice_instructions>[\s\S]*?</voice_instructions>"""), "")
+                            .replace(Regex("""</?talker_agent_context>"""), "")
+                            .let(::cleanLiveVoiceText)
+                    }
+                    if (chosenText.isNotEmpty()) {
+                        emittedUserTexts.add(chosenText)
+                        add(msg.copy(text = chosenText, audioPreviews = emptyList()))
+                    }
+                } else {
+                    if (msg is ChatMessage.UserMessage && msg.text.isNotBlank()) {
+                        emittedUserTexts.add(msg.text)
+                    }
+                    add(msg)
+                }
+            }
+        }
+    }
+
+    private data class BaseConversationTurn(
+        val user: ChatMessage.UserMessage?,
+        val assistants: List<ChatMessage.AssistantMessage>,
+        val isVoiceHandoff: Boolean
+    )
+
+    private fun combineAssistantList(list: List<ChatMessage.AssistantMessage>): ChatMessage.AssistantMessage? {
+        if (list.isEmpty()) return null
+        var acc = list.first()
+        for (i in 1 until list.size) {
+            acc = mergeAssistantTurns(acc, list[i], mergedId = acc.id)
+        }
+        return acc
+    }
+
+    private fun isLiveVoiceMsgId(id: String): Boolean =
+        id.startsWith("voice_u_") || id.startsWith("voice_a_") ||
+            id.startsWith("voice_live_u_") || id.startsWith("voice_live_a_")
+
+    private fun ensureUniqueMessageIds(messages: List<ChatMessage>): List<ChatMessage> {
+        if (messages.size <= 1) return messages
+        val seen = HashSet<String>(messages.size * 2)
+        var changed = false
+        val out = ArrayList<ChatMessage>(messages.size)
+        for (msg in messages) {
+            val id = msg.id
+            if (seen.add(id)) {
+                out.add(msg)
+            } else {
+                changed = true
+                var suffix = 2
+                while (!seen.add("${id}_$suffix")) suffix++
+                val uniqueId = "${id}_$suffix"
+                out.add(
+                    when (msg) {
+                        is ChatMessage.UserMessage -> msg.copy(id = uniqueId)
+                        is ChatMessage.AssistantMessage -> msg.copy(id = uniqueId)
+                    }
+                )
+            }
+        }
+        return if (changed) out else messages
+    }
+
+    private fun voiceLineToAssistantBlock(
+        line: LiveVoiceTranscriptLine,
+        idx: Int,
+        callStartedAtMs: Long
+    ): AssistantBlock? {
+        val role = line.role.uppercase()
+        val clean = cleanLiveVoiceText(line.text)
+        return when (role) {
+            "ROLE_THOUGHT" -> {
+                val stableMs = stableLiveVoiceBlockStartMs("thought_$idx", callStartedAtMs)
+                AssistantBlock.ThoughtBlock(
+                    text = clean,
+                    startedAtMs = stableMs,
+                    durationMs = line.durationMs
+                )
+            }
+            "ROLE_TOOL" -> {
+                val stableMs = stableLiveVoiceBlockStartMs("tool_$idx", callStartedAtMs)
+                val kind = line.toolKind.ifBlank { "other" }
+                val inputJson = if (kind == "search" && clean.isNotEmpty()) {
+                    org.json.JSONObject().put("query", clean).toString()
+                } else ""
+                AssistantBlock.ToolCallBlock(
+                    toolCallId = "voice_tool_${callStartedAtMs}_$idx",
+                    title = clean,
+                    kind = kind,
+                    status = if (line.isActive) "in_progress" else "completed",
+                    input = inputJson,
+                    startedAtMs = stableMs
+                )
+            }
+            "ROLE_VOICE" -> {
+                val text = if (line.isBackendWritten) line.text.trim() else clean
+                if (text.isNotEmpty()) AssistantBlock.TextBlock(text) else null
+            }
+            else -> null
+        }
+    }
+
+    private fun mergeVoiceChatLines(
+        baseMessages: List<ChatMessage>,
+        voiceLines: List<LiveVoiceTranscriptLine>,
+        replaceLivePrefix: Boolean = false,
+        callStartedAtMs: Long = LiveVoiceSessionManager.state.value.startedAtMs
+    ): List<ChatMessage> {
+        if (voiceLines.isEmpty()) return sanitizeVoiceHandoffMessages(baseMessages)
+
+        // Incremental live-call update path
+        if (replaceLivePrefix) {
+            val lastHandoffIdx = baseMessages.indexOfLast { it.id.startsWith("voice_h_") }
+            if (lastHandoffIdx >= 0) {
+                val prefix = baseMessages.subList(0, lastHandoffIdx + 1)
+                val prefixTexts = prefix.mapNotNull { msg ->
+                    when (msg) {
+                        is ChatMessage.UserMessage -> msg.text.takeIf { it.isNotBlank() }
+                        is ChatMessage.AssistantMessage -> extractAssistantPlainText(msg).takeIf { it.isNotBlank() }
+                    }
+                }
+                var cutIdx = -1
+                voiceLines.forEachIndexed { idx, line ->
+                    val r = line.role.uppercase()
+                    if (r == "ROLE_HANDOFF" || r == "ROLE_THOUGHT" || r == "ROLE_TOOL") return@forEachIndexed
+                    val clean = cleanLiveVoiceText(line.text)
+                    if (clean.isNotEmpty() && prefixTexts.any { isNearDuplicateVoiceText(it, clean) }) {
+                        cutIdx = idx
+                    }
+                }
+                val tailMsgs = mutableListOf<ChatMessage>()
+                for (i in (cutIdx + 1) until voiceLines.size) {
+                    val line = voiceLines[i]
+                    val role = line.role.uppercase()
+                    if (role == "ROLE_HANDOFF") continue
+                    if (role == "ROLE_USER") {
+                        val clean = cleanLiveVoiceText(line.text)
+                        if (clean.isNotEmpty()) {
+                            tailMsgs.add(ChatMessage.UserMessage(id = "voice_live_u_$i", text = clean))
+                        }
+                    } else {
+                        val block = voiceLineToAssistantBlock(line, i, callStartedAtMs) ?: continue
+                        val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
+                        val nextA = ChatMessage.AssistantMessage(
+                            id = "voice_live_a_$i",
+                            blocks = listOf(block),
+                            isStreaming = isBlockStreaming
+                        )
+                        val prev = tailMsgs.lastOrNull()
+                        if (prev is ChatMessage.AssistantMessage) {
+                            tailMsgs[tailMsgs.lastIndex] = mergeAssistantTurns(prev, nextA, mergedId = prev.id)
+                        } else {
+                            tailMsgs.add(nextA)
+                        }
+                    }
+                }
+                return ensureUniqueMessageIds(prefix + tailMsgs)
+            }
+
+            val nonLiveBase = sanitizeVoiceHandoffMessages(
+                baseMessages.filterNot { isLiveVoiceMsgId(it.id) }
+            )
+            val voiceMsgs = mutableListOf<ChatMessage>()
+            voiceLines.forEachIndexed { idx, line ->
+                val role = line.role.uppercase()
+                if (role == "ROLE_HANDOFF") return@forEachIndexed
+                if (role == "ROLE_USER") {
+                    val clean = cleanLiveVoiceText(line.text)
+                    if (clean.isNotEmpty()) {
+                        voiceMsgs.add(ChatMessage.UserMessage(id = "voice_u_$idx", text = clean))
+                    }
+                } else {
+                    val block = voiceLineToAssistantBlock(line, idx, callStartedAtMs) ?: return@forEachIndexed
+                    val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
+                    val nextA = ChatMessage.AssistantMessage(
+                        id = "voice_a_$idx",
+                        blocks = listOf(block),
+                        isStreaming = isBlockStreaming
+                    )
+                    val prev = voiceMsgs.lastOrNull()
+                    if (prev is ChatMessage.AssistantMessage) {
+                        voiceMsgs[voiceMsgs.lastIndex] = mergeAssistantTurns(prev, nextA, mergedId = prev.id)
+                    } else {
+                        voiceMsgs.add(nextA)
+                    }
+                }
+            }
+            return ensureUniqueMessageIds(if (voiceMsgs.isEmpty()) nonLiveBase else nonLiveBase + voiceMsgs)
+        }
+
+        // Full history merge path: group base messages into turns and interleave handoffs at ROLE_HANDOFF anchors
+        val baseTurns = mutableListOf<BaseConversationTurn>()
+        var curUser: ChatMessage.UserMessage? = null
+        val curAssistants = mutableListOf<ChatMessage.AssistantMessage>()
+        fun flushBaseTurn() {
+            if (curUser != null || curAssistants.isNotEmpty()) {
+                val isHandoff = curUser != null && isVoiceHandoffRawText(curUser!!.text)
+                baseTurns.add(
+                    BaseConversationTurn(
+                        user = curUser,
+                        assistants = curAssistants.toList(),
+                        isVoiceHandoff = isHandoff
+                    )
+                )
+                curUser = null
+                curAssistants.clear()
+            }
+        }
+        baseMessages.forEach { msg ->
+            when (msg) {
+                is ChatMessage.UserMessage -> {
+                    flushBaseTurn()
+                    curUser = msg
+                }
+                is ChatMessage.AssistantMessage -> {
+                    curAssistants.add(msg)
+                }
+            }
+        }
+        flushBaseTurn()
+
+        val firstHandoffIdx = baseTurns.indexOfFirst { it.isVoiceHandoff }
+        val lastHandoffIdx = baseTurns.indexOfLast { it.isVoiceHandoff }
+        if (firstHandoffIdx < 0) {
+            val existingTexts = baseMessages.mapNotNull { msg ->
+                when (msg) {
+                    is ChatMessage.UserMessage -> msg.text.takeIf { it.isNotBlank() }
+                    is ChatMessage.AssistantMessage -> extractAssistantPlainText(msg).takeIf { it.isNotBlank() }
+                }
+            }
+            val voiceMsgs = mutableListOf<ChatMessage>()
+            voiceLines.forEachIndexed { idx, line ->
+                val role = line.role.uppercase()
+                if (role == "ROLE_HANDOFF") return@forEachIndexed
+                if (role == "ROLE_USER") {
+                    val clean = cleanLiveVoiceText(line.text)
+                    if (clean.isEmpty()) return@forEachIndexed
+                    if (existingTexts.any { isNearDuplicateVoiceText(it, clean) }) return@forEachIndexed
+                    voiceMsgs.add(ChatMessage.UserMessage(id = "voice_u_$idx", text = clean))
+                } else {
+                    val clean = cleanLiveVoiceText(line.text)
+                    if (role == "ROLE_VOICE" && (clean.isEmpty() || existingTexts.any { isNearDuplicateVoiceText(it, clean) })) {
+                        return@forEachIndexed
+                    }
+                    val block = voiceLineToAssistantBlock(line, idx, callStartedAtMs) ?: return@forEachIndexed
+                    val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
+                    val nextA = ChatMessage.AssistantMessage(
+                        id = "voice_a_$idx",
+                        blocks = listOf(block),
+                        isStreaming = isBlockStreaming
+                    )
+                    val prev = voiceMsgs.lastOrNull()
+                    if (prev is ChatMessage.AssistantMessage) {
+                        voiceMsgs[voiceMsgs.lastIndex] = mergeAssistantTurns(prev, nextA, mergedId = prev.id)
+                    } else {
+                        voiceMsgs.add(nextA)
+                    }
+                }
+            }
+            return ensureUniqueMessageIds(if (voiceMsgs.isEmpty()) baseMessages else baseMessages + voiceMsgs)
+        }
+
+        val preMsgs = buildList<ChatMessage> {
+            for (t in 0 until firstHandoffIdx) {
+                val turn = baseTurns[t]
+                turn.user?.let(::add)
+                addAll(turn.assistants)
+            }
+        }
+        val postMsgs = buildList<ChatMessage> {
+            for (t in (firstHandoffIdx + 1) until baseTurns.size) {
+                val turn = baseTurns[t]
+                if (!turn.isVoiceHandoff && t > lastHandoffIdx) {
+                    turn.user?.let(::add)
+                    addAll(turn.assistants)
+                }
+            }
+        }
+        val midNonHandoffMsgs = buildList<ChatMessage> {
+            for (t in (firstHandoffIdx + 1) until lastHandoffIdx) {
+                val turn = baseTurns[t]
+                if (!turn.isVoiceHandoff) {
+                    turn.user?.let(::add)
+                    addAll(turn.assistants)
+                }
+            }
+        }
+
+        val handoffQueue = ArrayDeque<BaseConversationTurn>()
+        baseTurns.filter { it.isVoiceHandoff }.forEach { handoffQueue.addLast(it) }
+
+        val scheduledByLineIdx = mutableMapOf<Int, MutableList<ChatMessage.AssistantMessage>>()
+        voiceLines.forEachIndexed { hIdx, line ->
+            if (!line.role.equals("ROLE_HANDOFF", ignoreCase = true) || handoffQueue.isEmpty()) return@forEachIndexed
+            val hTurn = handoffQueue.removeFirst()
+            val hAsst = combineAssistantList(hTurn.assistants) ?: return@forEachIndexed
+            val backendText = extractAssistantPlainText(hAsst)
+            var matchIdx = -1
+            if (backendText.isNotBlank()) {
+                for (k in (hIdx + 1) until voiceLines.size) {
+                    val cand = voiceLines[k]
+                    if (cand.role.equals("ROLE_HANDOFF", ignoreCase = true)) break
+                    if (cand.role.equals("ROLE_VOICE", ignoreCase = true) &&
+                        isNearDuplicateVoiceText(cand.text, backendText)
+                    ) {
+                        matchIdx = k
+                        break
+                    }
+                }
+            }
+            val targetIdx = if (matchIdx >= 0) matchIdx else hIdx
+            scheduledByLineIdx.getOrPut(targetIdx) { mutableListOf() }.add(hAsst)
+        }
+
+        val timeline = mutableListOf<ChatMessage>()
+        val consumedBackendTexts = mutableListOf<String>()
+        var consumedHandoffInTurn = false
+        fun appendOrMergeAssistant(a: ChatMessage.AssistantMessage, id: String) {
+            val prev = timeline.lastOrNull()
+            if (prev is ChatMessage.AssistantMessage) {
+                timeline[timeline.lastIndex] = mergeAssistantTurns(prev, a, mergedId = id)
+            } else {
+                timeline.add(a.copy(id = id))
+            }
+        }
+
+        voiceLines.forEachIndexed { i, line ->
+            val role = line.role.uppercase()
+            if (role == "ROLE_HANDOFF") {
+                scheduledByLineIdx[i]?.forEach { hAsst ->
+                    appendOrMergeAssistant(hAsst, "voice_h_${i}_${hAsst.id}")
+                    val bt = extractAssistantPlainText(hAsst)
+                    if (bt.isNotBlank()) {
+                        consumedBackendTexts.add(bt)
+                        consumedHandoffInTurn = true
+                    }
+                }
+                return@forEachIndexed
+            }
+            if (role == "ROLE_USER") {
+                consumedHandoffInTurn = false
+                val clean = cleanLiveVoiceText(line.text)
+                if (clean.isNotEmpty()) {
+                    timeline.add(ChatMessage.UserMessage(id = "voice_u_$i", text = clean))
+                }
+                return@forEachIndexed
+            }
+            val scheduled = scheduledByLineIdx[i]
+            if (!scheduled.isNullOrEmpty()) {
+                scheduled.forEach { hAsst ->
+                    appendOrMergeAssistant(hAsst, "voice_h_${i}_${hAsst.id}")
+                    val bt = extractAssistantPlainText(hAsst)
+                    if (bt.isNotBlank()) {
+                        consumedBackendTexts.add(bt)
+                        consumedHandoffInTurn = true
+                    }
+                }
+                return@forEachIndexed
+            }
+            val clean = if (line.isBackendWritten) line.text.trim() else cleanLiveVoiceText(line.text)
+            if (clean.isEmpty()) return@forEachIndexed
+            if (consumedHandoffInTurn) return@forEachIndexed
+            if (consumedBackendTexts.any { isNearDuplicateVoiceText(it, clean) }) return@forEachIndexed
+            val plainA = ChatMessage.AssistantMessage(
+                id = "voice_a_$i",
+                blocks = listOf(AssistantBlock.TextBlock(clean)),
+                isStreaming = false
+            )
+            appendOrMergeAssistant(plainA, "voice_a_$i")
+        }
+
+        // Append any leftover ACP handoff turns that lacked a matching ROLE_HANDOFF anchor
+        while (handoffQueue.isNotEmpty()) {
+            val hTurn = handoffQueue.removeFirst()
+            val cleanedMsgs = sanitizeVoiceHandoffMessages(
+                buildList {
+                    hTurn.user?.let(::add)
+                    addAll(hTurn.assistants)
+                }
+            )
+            cleanedMsgs.forEach { m ->
+                if (m is ChatMessage.UserMessage) {
+                    val lastU = timeline.lastOrNull { it is ChatMessage.UserMessage } as? ChatMessage.UserMessage
+                    if (lastU == null || !isNearDuplicateVoiceText(lastU.text, m.text)) {
+                        timeline.add(m)
+                    }
+                } else if (m is ChatMessage.AssistantMessage) {
+                    appendOrMergeAssistant(m, "voice_h_tail_${m.id}")
+                }
+            }
+        }
+
+        return ensureUniqueMessageIds(preMsgs + timeline + midNonHandoffMsgs + postMsgs)
+    }
+
+    fun openSession(session: SessionSummary, forceReload: Boolean = false) {
+        if (!forceReload && session.sessionId == _uiState.value.currentSessionId && !_uiState.value.isLoadingSession) {
             return
         }
         openSessionJob?.cancel()
@@ -2039,11 +3042,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pendingSteeringQueue.clear()
             replayBuffer = mutableListOf()
             replayingHistory = true
+            val normSessionCwd = normalizeWorkspacePath(session.cwd)
             _uiState.update {
                 it.copy(
                     currentSessionId = session.sessionId,
                     currentSessionTitle = session.title,
-                    workspaceCwd = session.cwd.ifEmpty { it.workspaceCwd },
+                    workspaceCwd = normSessionCwd.ifEmpty { it.workspaceCwd },
                     messages = emptyList(),
                     isLoadingSession = true,
                     isStreaming = false,
@@ -2059,7 +3063,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val res = client.loadSession(
                     session.sessionId,
-                    session.cwd.ifEmpty { _uiState.value.workspaceCwd },
+                    normSessionCwd.ifEmpty { _uiState.value.workspaceCwd },
                     _uiState.value.additionalDirs
                 )
                 client.awaitEventsDrained()
@@ -2186,10 +3190,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             splitMessages
                         }
                         val savedElicitations = prefs.loadSessionElicitationSteps(session.sessionId)
-                        val nextMessages = if (savedElicitations.isNotEmpty()) {
+                        val elicitationMerged = if (savedElicitations.isNotEmpty()) {
                             mergePersistedElicitationSteps(hydratedMessages, savedElicitations)
                         } else {
                             hydratedMessages
+                        }
+                        val voiceLines = cliManager.loadVoiceChatLines(activeMode, session.sessionId)
+                        val historyMerged = if (voiceLines.isNotEmpty()) {
+                            val diskHandoffs = cliManager.loadTranscriptHandoffTurns(activeMode, session.sessionId)
+                            val hydratedBase = appendMissingDiskVoiceHandoffs(elicitationMerged, diskHandoffs)
+                            mergeVoiceChatLines(hydratedBase, voiceLines, replaceLivePrefix = false)
+                        } else {
+                            sanitizeVoiceHandoffMessages(elicitationMerged)
+                        }
+                        val lvNow = LiveVoiceSessionManager.state.value
+                        val nextMessages = if (
+                            session.sessionId in activeLiveVoiceSessionIds() &&
+                            lvNow.transcriptLines.isNotEmpty()
+                        ) {
+                            mergeVoiceChatLines(
+                                baseMessages = historyMerged,
+                                voiceLines = lvNow.transcriptLines,
+                                replaceLivePrefix = true,
+                                callStartedAtMs = lvNow.startedAtMs
+                            )
+                        } else {
+                            historyMerged
                         }
                         if (replayGeneration == gen) {
                             replayingHistory = false
@@ -2202,13 +3228,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
                                 )
                             }
+                            if (prefs.liveVoicePrewarm && _uiState.value.connectionState == ConnectionState.READY) {
+                                LiveVoiceSessionManager.syncStandbyModel(
+                                    getApplication(),
+                                    _uiState.value.mode,
+                                    resolveActiveSessionVoiceModel(_uiState.value)
+                                )
+                            }
                         }
                     }.onFailure { e ->
-                        _uiState.update {
-                            it.copy(
-                                isLoadingSession = false,
-                                bannerMessage = AppI18n.tr("加载会话失败: ${e.message}", "Failed to load chat: ${e.message}")
-                            )
+                        val activeMode = _uiState.value.mode
+                        val lvNow = LiveVoiceSessionManager.state.value
+                        val voiceOnlyLines = cliManager.loadVoiceChatLines(activeMode, session.sessionId)
+                        val useLiveOverlay = session.sessionId in activeLiveVoiceSessionIds() && lvNow.transcriptLines.isNotEmpty()
+                        if ((useLiveOverlay || voiceOnlyLines.isNotEmpty()) && replayGeneration == gen) {
+                            val voiceMsgs = if (useLiveOverlay) {
+                                mergeVoiceChatLines(
+                                    baseMessages = emptyList(),
+                                    voiceLines = lvNow.transcriptLines,
+                                    replaceLivePrefix = true,
+                                    callStartedAtMs = lvNow.startedAtMs
+                                )
+                            } else {
+                                mergeVoiceChatLines(emptyList(), voiceOnlyLines, replaceLivePrefix = false)
+                            }
+                            _uiState.update { st ->
+                                st.copy(
+                                    messages = voiceMsgs,
+                                    isLoadingSession = false,
+                                    sessionLoadedVersion = st.sessionLoadedVersion + 1,
+                                    bannerMessage = null,
+                                    statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    isLoadingSession = false,
+                                    bannerMessage = AppI18n.tr("加载会话失败: ${e.message}", "Failed to load chat: ${e.message}")
+                                )
+                            }
                         }
                     }
                 }
@@ -2835,6 +3894,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update { it.copy(configOptions = opts) }
                         }
                         persistSessionConfig(sid, finalOpts)
+                        if (prefs.liveVoicePrewarm && _uiState.value.connectionState == ConnectionState.READY) {
+                            LiveVoiceSessionManager.syncStandbyModel(
+                                getApplication(),
+                                _uiState.value.mode,
+                                resolveActiveSessionVoiceModel(_uiState.value)
+                            )
+                        }
                     }.onFailure { e ->
                         if (configOptionGeneration != gen) return@onFailure
                         _uiState.update {
@@ -2936,6 +4002,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     ?.let { prefs.saveModelEffort(value, it) }
                                 _uiState.update { it.copy(configOptions = finalOpts) }
                                 persistSessionConfig(sid, finalOpts)
+                                if (prefs.liveVoicePrewarm && _uiState.value.connectionState == ConnectionState.READY) {
+                                    LiveVoiceSessionManager.syncStandbyModel(
+                                        getApplication(),
+                                        _uiState.value.mode,
+                                        resolveActiveSessionVoiceModel(_uiState.value)
+                                    )
+                                }
                                 return@onSuccess
                             }
                         } else if (isTargetOrch && savedEffort != null && nextOrchPlanner != prevOrchPlanner) {
@@ -2951,6 +4024,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update { it.copy(configOptions = opts) }
                         }
                         persistSessionConfig(sid, finalOpts)
+                        if (prefs.liveVoicePrewarm && _uiState.value.connectionState == ConnectionState.READY) {
+                            LiveVoiceSessionManager.syncStandbyModel(
+                                getApplication(),
+                                _uiState.value.mode,
+                                resolveActiveSessionVoiceModel(_uiState.value)
+                            )
+                        }
                     }.onFailure { e ->
                         if (configOptionGeneration != gen) return@onFailure
                         _uiState.update {
@@ -4516,6 +5596,125 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(fastControlDirectApiModel = clean) }
     }
 
+    private fun resolveActiveSessionVoiceModel(st: MainUiState = _uiState.value): String {
+        val modelOpt = st.configOptions.firstOrNull(::isModelConfigOpt)
+        val rawModel = modelOpt?.currentValue?.trim().orEmpty()
+        if (rawModel.isNotEmpty()) {
+            val isOrch = OrchestratorModelCatalog.isOrchestratorModel(rawModel, modelOpt?.name.orEmpty())
+            if (isOrch) {
+                val plannerBase = OrchestratorModelCatalog.resolvePlannerBase(rawModel, st.orchestratorPlanner)
+                val plannerEffort = OrchestratorModelCatalog.resolvePlannerEffort(
+                    configuredPlanner = st.orchestratorPlanner,
+                    baseId = plannerBase,
+                    availableModels = _settingsState.value.availableModels
+                )
+                val plannerId = if (plannerEffort.isNotBlank()) "$plannerBase-$plannerEffort" else plannerBase
+                if (plannerId.startsWith("gemini", ignoreCase = true)) {
+                    return plannerId
+                }
+            } else if (rawModel.startsWith("gemini", ignoreCase = true)) {
+                val (base, existingEffort) = OrchestratorModelCatalog.splitModelEffort(rawModel)
+                val thoughtEffort = st.configOptions.firstOrNull(::isThoughtConfigOpt)
+                    ?.currentValue?.trim()?.lowercase()
+                    ?.let { if (it == "extra") "xhigh" else it }
+                    .orEmpty()
+                val effort = thoughtEffort.ifBlank { existingEffort }
+                return if (effort.isNotBlank() && !base.endsWith("-$effort", ignoreCase = true)) {
+                    "$base-$effort"
+                } else {
+                    rawModel
+                }
+            }
+        }
+        return prefs.fastControlModel.ifBlank { "gemini-4-hydrogen-low" }
+    }
+
+    fun setLiveVoiceFullDuplex(enabled: Boolean) {
+        prefs.liveVoiceFullDuplex = enabled
+        _uiState.update { it.copy(liveVoiceFullDuplex = enabled) }
+        LiveVoiceSessionManager.notifySettingsChanged(
+            getApplication(),
+            _uiState.value.mode,
+            resolveActiveSessionVoiceModel(_uiState.value)
+        )
+    }
+
+    fun setLiveVoicePrewarm(enabled: Boolean) {
+        prefs.liveVoicePrewarm = enabled
+        _uiState.update { it.copy(liveVoicePrewarm = enabled) }
+        if (enabled && _uiState.value.connectionState == ConnectionState.READY) {
+            LiveVoiceSessionManager.prewarmStandby(
+                getApplication(),
+                _uiState.value.mode,
+                resolveActiveSessionVoiceModel(_uiState.value)
+            )
+        } else if (!enabled) {
+            LiveVoiceSessionManager.shutdownStandby(getApplication())
+        }
+    }
+
+    fun setLiveVoiceSpeaker(speaker: String) {
+        val clean = speaker.trim().ifEmpty { "Fola" }
+        prefs.liveVoiceSpeaker = clean
+        _uiState.update { it.copy(liveVoiceSpeaker = clean) }
+        LiveVoiceSessionManager.notifySettingsChanged(
+            getApplication(),
+            _uiState.value.mode,
+            resolveActiveSessionVoiceModel(_uiState.value)
+        )
+    }
+
+    fun startLiveVoice() {
+        val st = _uiState.value
+        val resumeId = if (st.messages.isNotEmpty()) st.currentSessionId else null
+        LiveVoiceSessionManager.startSession(
+            context = getApplication(),
+            mode = st.mode,
+            resumeSessionId = resumeId,
+            isAcpStreaming = st.isStreaming,
+            preferredModel = resolveActiveSessionVoiceModel(st)
+        )
+    }
+
+    fun focusActiveLiveVoiceSession() {
+        val lv = LiveVoiceSessionManager.state.value
+        if (!lv.isActive) return
+        val primaryId = activeLiveVoicePrimaryId() ?: return
+        if (_uiState.value.currentSessionId in activeLiveVoiceSessionIds()) return
+        val target = _uiState.value.sessions.firstOrNull { it.sessionId == primaryId }
+            ?: SessionSummary(
+                sessionId = primaryId,
+                title = lv.transcriptLines
+                    .firstOrNull { it.role.equals("ROLE_USER", ignoreCase = true) && it.text.isNotBlank() }
+                    ?.text
+                    ?.let(::cleanLiveVoiceText)
+                    ?.replace(Regex("\\s+"), " ")
+                    ?.trim()
+                    ?.take(36)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: AppI18n.tr("实时语音", "Live voice"),
+                cwd = _uiState.value.workspaceCwd.ifBlank { normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" }) },
+                updatedAt = java.time.Instant.now().toString()
+            )
+        openSession(target)
+    }
+
+    fun stopLiveVoice() {
+        LiveVoiceSessionManager.stopSession(getApplication())
+    }
+
+    fun toggleLiveVoiceMute() {
+        LiveVoiceSessionManager.toggleMute()
+    }
+
+    fun toggleLiveVoiceSpeaker() {
+        LiveVoiceSessionManager.toggleSpeaker()
+    }
+
+    fun dismissLiveVoiceError() {
+        LiveVoiceSessionManager.dismissError()
+    }
+
     fun testFastControlLatency(
         modelOverride: String,
         useDirectApiOverride: Boolean,
@@ -5100,6 +6299,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun shutdownForTaskRemoved() {
         stoppedForTaskRemoved = true
+        LiveVoiceSessionManager.shutdownStandby(getApplication())
         connectJob?.cancel()
         connectJob = null
         client.stop(releaseWakeLock = true, immediateKill = true)
@@ -5128,6 +6328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopEngine() {
         stoppedForTaskRemoved = false
+        LiveVoiceSessionManager.shutdownStandby(getApplication())
         connectJob?.cancel()
         connectJob = null
         client.stop()

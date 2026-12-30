@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,10 +39,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.nativeCanvas
@@ -50,6 +54,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -64,16 +69,48 @@ private const val TAG_SOFT_GLASS = "HyperSoftGlass"
  */
 @Stable
 class SoftGlassBackdropState(
-    val layer: GraphicsLayer
+    val layer: GraphicsLayer,
+    val particleLayer: GraphicsLayer
 ) {
     var rootOffsetInWindow by mutableStateOf(Offset.Zero)
+    var particleOffsetInWindow by mutableStateOf(Offset.Zero)
+    var hasParticleLayer by mutableStateOf(false)
+    var particleFrameTick by mutableLongStateOf(0L)
+        private set
+
+    fun notifyParticleFrame() {
+        particleFrameTick++
+    }
 }
 
 @Composable
 fun rememberSoftGlassBackdropState(): SoftGlassBackdropState {
-    val layer = rememberGraphicsLayer()
-    return remember(layer) { SoftGlassBackdropState(layer) }
+    val contentLayer = rememberGraphicsLayer()
+    val particleLayer = rememberGraphicsLayer()
+    return remember(contentLayer, particleLayer) {
+        SoftGlassBackdropState(layer = contentLayer, particleLayer = particleLayer)
+    }
 }
+
+/**
+ * Captures the background surface + live OpenGL particle layer separately from heavy
+ * scrollable chat content so 60fps particle frames never re-record the message list.
+ */
+fun Modifier.softGlassParticleSource(state: SoftGlassBackdropState): Modifier =
+    this
+        .onGloballyPositioned { coords ->
+            state.particleOffsetInWindow = coords.positionInWindow()
+            state.hasParticleLayer = true
+        }
+        .drawWithContent {
+            // Reading the tick inside draw phase re-records only this lightweight background layer.
+            @Suppress("UNUSED_EXPRESSION")
+            state.particleFrameTick
+            state.particleLayer.record {
+                this@drawWithContent.drawContent()
+            }
+            drawLayer(state.particleLayer)
+        }
 
 /**
  * Captures the underlying scrollable UI hierarchy so floating glass pills above it can
@@ -87,6 +124,40 @@ fun Modifier.softGlassBackdropSource(state: SoftGlassBackdropState): Modifier =
         .drawWithContent {
             state.layer.record {
                 this@drawWithContent.drawContent()
+            }
+            drawLayer(state.layer)
+        }
+
+/**
+ * Applies [maskDraw] (e.g. a DstIn edge fade) inside an offscreen layer recorded directly into
+ * [state.layer] so floating glass pills below the fade line sample the exact same masked output
+ * as the screen, without faded-out text ghosts reappearing inside the buttons.
+ */
+fun Modifier.softGlassBackdropSourceWithMask(
+    state: SoftGlassBackdropState,
+    maskDraw: DrawScope.() -> Unit
+): Modifier =
+    this
+        .onGloballyPositioned { coords ->
+            state.rootOffsetInWindow = coords.positionInWindow()
+        }
+        .drawWithContent {
+            // Snapshot plain Density before entering LayoutNodeDrawScope.record; Compose's
+            // LayoutNodeDrawScope.record wires CanvasDrawScope <-> LayoutNodeDrawScope density
+            // cyclically, which overflows the stack if maskDraw calls dp.toPx() inside record.
+            val snapDensity = Density(density = this.density, fontScale = this.fontScale)
+            if (state.layer.compositingStrategy != LayerCompositingStrategy.Offscreen) {
+                state.layer.compositingStrategy = LayerCompositingStrategy.Offscreen
+            }
+            state.layer.record {
+                this@drawWithContent.drawContent()
+                val prevDensity = drawContext.density
+                drawContext.density = snapDensity
+                try {
+                    maskDraw()
+                } finally {
+                    drawContext.density = prevDensity
+                }
             }
             drawLayer(state.layer)
         }
@@ -107,6 +178,9 @@ uniform float uDensity;
 uniform float3 uBaseBg;
 uniform float uIsDark;
 uniform float uPressGlow;
+uniform float uVeilBoost;
+uniform float uTransparentBackdrop;
+uniform float uRefraction;
 
 float sdRoundRect(float2 p, float2 b, float r) {
     float2 q = abs(p) - b + r;
@@ -140,13 +214,14 @@ half4 main(float2 fragCoord) {
     float2 n2d = calcOutwardNormal(centered, halfSize, clampedR);
 
     // Subtle interior lens bulge + curved-rim inward Snell bend (IOR ≈ 1.45 -> delta 0.45)
-    float2 magOffset = -centered * (1.0 - innerDepth * innerDepth) * 0.042;
-    float2 refractPx = n2d * (edgeSlope * 6.2 * dScale * 0.45 * 2.1);
+    float refScale = clamp(uRefraction, 0.0, 1.5);
+    float2 magOffset = -centered * (1.0 - innerDepth * innerDepth) * (0.042 * refScale);
+    float2 refractPx = n2d * (edgeSlope * 6.2 * dScale * 0.45 * 2.1 * refScale);
     float2 maxCoord = max(uSize - float2(1.0, 1.0), float2(1.0, 1.0));
     float2 baseSample = clamp(fragCoord + magOffset - refractPx, float2(1.0, 1.0), maxCoord);
 
     // Delicate Cauchy RGB chromatic dispersion concentrated on the curved edge
-    float dispScale = mix(0.35, 1.0, edgeSlope) * edgeSlope * 1.15 * dScale;
+    float dispScale = mix(0.35, 1.0, edgeSlope) * edgeSlope * 1.15 * dScale * refScale;
     float2 dispPx = n2d * dispScale;
 
     half4 cR = content.eval(clamp(baseSample - dispPx, float2(1.0, 1.0), maxCoord));
@@ -156,20 +231,9 @@ half4 main(float2 fragCoord) {
     float3 chAlpha = clamp(float3(float(cR.a), float(cG.a), float(cB.a)), 0.0, 1.0);
     float sampledAlpha = max(chAlpha.r, max(chAlpha.g, chAlpha.b));
     float3 premulRgb = float3(float(cR.r), float(cG.g), float(cB.b));
-    float3 backdropRgb = clamp(premulRgb + uBaseBg * (1.0 - chAlpha), 0.0, 1.0);
-
-    // Vibrancy boost so refracted particles & colors stay crisp instead of turning grey
-    float luma = dot(backdropRgb, float3(0.299, 0.587, 0.114));
-    float3 vibrant = clamp(mix(float3(luma), backdropRgb, 1.26), 0.0, 1.0);
-
-    // Smoked glass body (Dark) / clear crystal body (Light) — no chalky white haze
-    float3 veilColor = mix(float3(0.985, 0.992, 1.0), float3(0.055, 0.060, 0.072), uIsDark);
-    float veilWeight = mix(0.18, 0.24, uIsDark);
-    float3 glassRgb = mix(vibrant, veilColor, veilWeight);
 
     // Faint curved-rim optical absorption for real lens depth (never turns milky white)
     float rimShade = edgeSlope * mix(0.032, 0.028, uIsDark);
-    glassRgb = clamp(glassRgb - float3(rimShade * 0.95, rimShade * 0.95, rimShade * 0.72), 0.0, 1.0);
 
     // Razor-tight rim specular confined to outer ~2.6dp (prevents painted white halo)
     float rimMask = 1.0 - smoothstep(0.0, 2.6 * dScale, dIn);
@@ -190,6 +254,41 @@ half4 main(float2 fragCoord) {
         specBR * mix(0.12, 0.07, uIsDark) +
         topSheen +
         uPressGlow * mix(0.08, 0.07, uIsDark);
+
+    if (uTransparentBackdrop >= 0.5) {
+        // Transparent-backdrop mode (e.g. frosted floating overlay): match home screen smoked neutral glass
+        // so blurred bubbles stay calm without milky grey cast or magnified edge text.
+        float3 crystalRgb = mix(float3(0.988, 0.990, 0.994), float3(0.065, 0.065, 0.065), uIsDark);
+        float3 refractedRgb = clamp(
+            crystalRgb * (1.0 - chAlpha * 0.58) + premulRgb * mix(0.84, 0.72, uIsDark),
+            0.0,
+            1.0
+        );
+        refractedRgb = clamp(refractedRgb - float3(rimShade * 0.85, rimShade * 0.85, rimShade * 0.85), 0.0, 1.0);
+        float baseAlpha = clamp(mix(0.58, 0.46, uIsDark) + uVeilBoost * 0.45, 0.34, 0.84);
+        float contentMask = smoothstep(0.0, 0.08, sampledAlpha);
+        float outAlpha = clamp(mix(baseAlpha, mix(0.90, 0.88, uIsDark), contentMask) + uPressGlow * 0.06, 0.0, 0.95);
+        float3 finalPremul = clamp(
+            refractedRgb * outAlpha + float3(glowAdd * mix(0.85, 0.72, uIsDark)),
+            0.0,
+            1.0
+        );
+        float finalAlpha = clamp(outAlpha + glowAdd * 0.55, 0.0, 1.0);
+        return half4(finalPremul, finalAlpha);
+    }
+
+    float3 backdropRgb = clamp(premulRgb + uBaseBg * (1.0 - chAlpha), 0.0, 1.0);
+
+    // Vibrancy boost so refracted particles & colors stay crisp instead of turning grey
+    float luma = dot(backdropRgb, float3(0.299, 0.587, 0.114));
+    float3 vibrant = clamp(mix(float3(luma), backdropRgb, 1.26), 0.0, 1.0);
+
+    // Smoked glass body (Dark, strictly neutral charcoal) / clear crystal body (Light) — no chalky haze or blue cast
+    float3 veilColor = mix(float3(0.988, 0.990, 0.994), float3(0.065, 0.065, 0.065), uIsDark);
+    float veilWeight = clamp(mix(0.18, 0.24, uIsDark) + uVeilBoost, 0.0, 0.72);
+    float3 glassRgb = mix(vibrant, veilColor, veilWeight);
+
+    glassRgb = clamp(glassRgb - float3(rimShade * 0.95, rimShade * 0.95, rimShade * 0.72), 0.0, 1.0);
     glassRgb = clamp(glassRgb + float3(glowAdd), 0.0, 1.0);
 
     // Fully opaque over blurred text halo (zero sharp-text ghosting), deeper smoked translucency over open space
@@ -203,27 +302,33 @@ half4 main(float2 fragCoord) {
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private fun buildApi33SoftGlassRenderEffect(
-    blurPx: Float,
+    shader: RuntimeShader,
+    blurEffect: PlatformRenderEffect,
     sizePx: Size,
     cornerRadiusPx: Float,
     densityScale: Float,
     baseBg: Color,
     isDark: Boolean,
-    pressGlow: Float
+    pressGlow: Float,
+    veilBoost: Float,
+    transparentBackdrop: Boolean,
+    lensRefraction: Float
 ): RenderEffect? = runCatching {
-    val blurEffect = PlatformRenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
-    val shader = RuntimeShader(HYPER_SOFT_GLASS_AGSL).apply {
+    shader.apply {
         setFloatUniform("uSize", sizePx.width.coerceAtLeast(1f), sizePx.height.coerceAtLeast(1f))
         setFloatUniform("uRadius", cornerRadiusPx.coerceAtLeast(1f))
         setFloatUniform("uDensity", densityScale.coerceAtLeast(0.75f))
         setFloatUniform("uBaseBg", baseBg.red, baseBg.green, baseBg.blue)
         setFloatUniform("uIsDark", if (isDark) 1f else 0f)
         setFloatUniform("uPressGlow", pressGlow)
+        setFloatUniform("uVeilBoost", veilBoost)
+        setFloatUniform("uTransparentBackdrop", if (transparentBackdrop) 1f else 0f)
+        setFloatUniform("uRefraction", lensRefraction.coerceIn(0f, 1.5f))
     }
     val shaderEffect = PlatformRenderEffect.createRuntimeShaderEffect(shader, "content")
     PlatformRenderEffect.createChainEffect(shaderEffect, blurEffect).asComposeRenderEffect()
 }.onFailure {
-    Log.e(TAG_SOFT_GLASS, "AGSL compile failed", it)
+    Log.e(TAG_SOFT_GLASS, "AGSL render effect update failed", it)
 }.getOrNull()
 
 @RequiresApi(Build.VERSION_CODES.S)
@@ -247,8 +352,14 @@ fun HyperSoftGlassSurface(
     baseBg: Color,
     shape: Shape = RoundedCornerShape(999.dp),
     cornerRadiusDp: Dp = 20.dp,
+    blurRadiusDp: Dp = 5.5.dp,
+    highlightGlow: Float = 0f,
+    bodyVeilBoost: Float = 0f,
     accentTint: Color? = null,
     accentStrength: Float = 0f,
+    showAmbientShadow: Boolean = true,
+    transparentBackdrop: Boolean = false,
+    lensRefraction: Float = 1f,
     enabled: Boolean = true,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -269,12 +380,14 @@ fun HyperSoftGlassSurface(
         animationSpec = tween(durationMillis = if (isPressed) 90 else 220),
         label = "softGlassPressGlow"
     )
+    val rimGlow = maxOf(pressGlow, highlightGlow.coerceIn(0f, 1f))
+    val clampedVeilBoost = bodyVeilBoost.coerceIn(0f, 0.35f)
 
     var pillOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
     var pillSize by remember { mutableStateOf(IntSize.Zero) }
 
     val densityScale = density.density
-    val blurPx = with(density) { 5.5.dp.toPx() }
+    val blurPx = with(density) { blurRadiusDp.toPx() }
     val cornerRadiusPx = with(density) { cornerRadiusDp.toPx() }
     val ambientRadiusPx = with(density) { (if (isDark) 22.dp else 20.dp).toPx() }
     val ambientOffsetYPx = with(density) { (if (isDark) 6.dp else 5.dp).toPx() }
@@ -287,33 +400,59 @@ fun HyperSoftGlassSurface(
         }
     }
 
+    val cachedShader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        remember {
+            runCatching { RuntimeShader(HYPER_SOFT_GLASS_AGSL) }
+                .onFailure { Log.e(TAG_SOFT_GLASS, "AGSL compile failed", it) }
+                .getOrNull()
+        }
+    } else null
+
+    val cachedPlatformBlur = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        remember(blurPx) {
+            PlatformRenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
+        }
+    } else null
+
+    val cachedComposeBlur = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        remember(cachedPlatformBlur) { cachedPlatformBlur?.asComposeRenderEffect() }
+    } else null
+
     val backdropRenderEffect: RenderEffect? = when {
         backdrop == null -> null
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            cachedShader != null &&
+            cachedPlatformBlur != null &&
             pillSize.width > 0 && pillSize.height > 0 -> {
             val sizeF = Size(pillSize.width.toFloat(), pillSize.height.toFloat())
             remember(
                 pillSize,
                 cornerRadiusPx,
+                blurPx,
                 densityScale,
                 isDark,
                 baseBg.toArgb(),
-                pressBucket
+                pressBucket,
+                clampedVeilBoost,
+                transparentBackdrop,
+                lensRefraction
             ) {
                 buildApi33SoftGlassRenderEffect(
-                    blurPx = blurPx,
+                    shader = cachedShader,
+                    blurEffect = cachedPlatformBlur,
                     sizePx = sizeF,
                     cornerRadiusPx = cornerRadiusPx,
                     densityScale = densityScale,
                     baseBg = baseBg,
                     isDark = isDark,
-                    pressGlow = pressBucket / 20f
-                ) ?: buildApi31BlurRenderEffect(blurPx)
+                    pressGlow = pressBucket / 20f,
+                    veilBoost = clampedVeilBoost,
+                    transparentBackdrop = transparentBackdrop,
+                    lensRefraction = lensRefraction
+                ) ?: cachedComposeBlur ?: buildApi31BlurRenderEffect(blurPx)
             }
         }
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            remember(blurPx) { buildApi31BlurRenderEffect(blurPx) }
-        }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> cachedComposeBlur ?: buildApi31BlurRenderEffect(blurPx)
         else -> null
     }
 
@@ -329,23 +468,25 @@ fun HyperSoftGlassSurface(
             }
             .drawBehind {
                 // Step 1: Single wide feather-soft air-cushion shadow clipped outside the glass pill
-                val w = size.width
-                val h = size.height
-                if (w > 1f && h > 1f) {
-                    val r = min(cornerRadiusPx, min(w, h) * 0.5f)
-                    shadowClipPath.reset()
-                    shadowClipPath.addRoundRect(0f, 0f, w, h, r, r, AndroidPath.Direction.CW)
+                if (showAmbientShadow) {
+                    val w = size.width
+                    val h = size.height
+                    if (w > 1f && h > 1f) {
+                        val r = min(cornerRadiusPx, min(w, h) * 0.5f)
+                        shadowClipPath.reset()
+                        shadowClipPath.addRoundRect(0f, 0f, w, h, r, r, AndroidPath.Direction.CW)
 
-                    drawIntoCanvas { canvas ->
-                        val native = canvas.nativeCanvas
-                        native.save()
-                        native.clipOutPath(shadowClipPath)
+                        drawIntoCanvas { canvas ->
+                            val native = canvas.nativeCanvas
+                            native.save()
+                            native.clipOutPath(shadowClipPath)
 
-                        val ambientColor = if (isDark) 0x5C000000 else 0x16122038
-                        ambientShadowPaint.color = ambientColor
-                        ambientShadowPaint.setShadowLayer(ambientRadiusPx, 0f, ambientOffsetYPx, ambientColor)
-                        native.drawRoundRect(0f, 0f, w, h, r, r, ambientShadowPaint)
-                        native.restore()
+                            val ambientColor = if (isDark) 0x5C000000 else 0x16122038
+                            ambientShadowPaint.color = ambientColor
+                            ambientShadowPaint.setShadowLayer(ambientRadiusPx, 0f, ambientOffsetYPx, ambientColor)
+                            native.drawRoundRect(0f, 0f, w, h, r, r, ambientShadowPaint)
+                            native.restore()
+                        }
                     }
                 }
             }
@@ -376,6 +517,16 @@ fun HyperSoftGlassSurface(
                         this.shape = shape
                     }
                     .drawBehind {
+                        if (backdrop.hasParticleLayer) {
+                            // Reading the tick in draw phase invalidates this pill's RenderEffect on live particle frames.
+                            @Suppress("UNUSED_EXPRESSION")
+                            backdrop.particleFrameTick
+                            val pdx = backdrop.particleOffsetInWindow.x - pillOffsetInWindow.x
+                            val pdy = backdrop.particleOffsetInWindow.y - pillOffsetInWindow.y
+                            translate(left = pdx, top = pdy) {
+                                drawLayer(backdrop.particleLayer)
+                            }
+                        }
                         val dx = backdrop.rootOffsetInWindow.x - pillOffsetInWindow.x
                         val dy = backdrop.rootOffsetInWindow.y - pillOffsetInWindow.y
                         translate(left = dx, top = dy) {
@@ -391,7 +542,11 @@ fun HyperSoftGlassSurface(
                         .background(
                             brush = Brush.verticalGradient(
                                 if (isDark) {
-                                    listOf(Color(0x5A171A21), Color(0x4C111319))
+                                    if (transparentBackdrop) {
+                                        listOf(Color(0x4A262626), Color(0x3A1E1E1E))
+                                    } else {
+                                        listOf(Color(0x5A171A21), Color(0x4C111319))
+                                    }
                                 } else {
                                     listOf(Color(0x70FFFFFF), Color(0x56EEF3FA))
                                 }
@@ -427,7 +582,11 @@ fun HyperSoftGlassSurface(
                     .background(
                         brush = Brush.verticalGradient(
                             if (isDark) {
-                                listOf(Color(0x9E191C24), Color(0x8812141A))
+                                if (transparentBackdrop) {
+                                    listOf(Color(0x4A262626), Color(0x3A1E1E1E))
+                                } else {
+                                    listOf(Color(0x9E191C24), Color(0x8812141A))
+                                }
                             } else {
                                 listOf(Color(0xCCFFFFFF), Color(0xB0EEF3FA))
                             }
@@ -456,15 +615,15 @@ fun HyperSoftGlassSurface(
             val rimHalf = rimWidth * 0.5f
             val rimColors = if (isDark) {
                 listOf(
-                    Color.White.copy(alpha = 0.26f + pressGlow * 0.10f),
-                    Color.White.copy(alpha = 0.04f),
-                    Color.White.copy(alpha = 0.13f + pressGlow * 0.05f)
+                    Color.White.copy(alpha = 0.26f + rimGlow * 0.16f),
+                    Color.White.copy(alpha = 0.04f + rimGlow * 0.05f),
+                    Color.White.copy(alpha = 0.13f + rimGlow * 0.09f)
                 )
             } else {
                 listOf(
-                    Color.White.copy(alpha = 0.80f),
-                    Color(0x289EB0C8),
-                    Color.White.copy(alpha = 0.50f)
+                    Color.White.copy(alpha = (0.80f + rimGlow * 0.16f).coerceAtMost(1f)),
+                    Color(0x289EB0C8).copy(alpha = 0.16f + rimGlow * 0.14f),
+                    Color.White.copy(alpha = (0.50f + rimGlow * 0.18f).coerceAtMost(1f))
                 )
             }
             drawRoundRect(

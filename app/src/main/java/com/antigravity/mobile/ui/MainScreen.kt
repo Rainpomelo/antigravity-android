@@ -15,6 +15,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -51,7 +52,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -67,6 +70,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -78,6 +82,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -132,6 +137,8 @@ import com.antigravity.mobile.core.AudioCaptureHelper
 import com.antigravity.mobile.core.ChatMessage
 import com.antigravity.mobile.core.ConnectionState
 import com.antigravity.mobile.core.ExecutionMode
+import com.antigravity.mobile.core.LiveVoicePhase
+import com.antigravity.mobile.core.LiveVoiceState
 import com.antigravity.mobile.core.OrchestratorModelCatalog
 import com.antigravity.mobile.core.ParticleScope
 import com.antigravity.mobile.core.QuickPermissionPreset
@@ -313,9 +320,15 @@ fun MainScreen(vm: MainViewModel) {
     val isAudioRecording by AudioCaptureHelper.isRecording.collectAsStateWithLifecycle()
     val audioElapsedMs by AudioCaptureHelper.elapsedMs.collectAsStateWithLifecycle()
     val audioAmplitude by AudioCaptureHelper.amplitude.collectAsStateWithLifecycle()
+    val liveVoice by vm.liveVoiceState.collectAsStateWithLifecycle()
     var mainComposerRecording by remember { mutableStateOf(false) }
+    var pendingStartLiveVoiceAfterPerm by remember { mutableStateOf(false) }
 
     fun startMainComposerRecording() {
+        if (liveVoice.isActive) {
+            Toast.makeText(context, AppI18n.tr("请先挂断实时语音", "Hang up live voice first"), Toast.LENGTH_SHORT).show()
+            return
+        }
         if (state.connectionState != ConnectionState.READY) {
             Toast.makeText(context, AppI18n.tr("引擎尚未就绪，请稍候", "Engine is not ready yet"), Toast.LENGTH_SHORT).show()
             return
@@ -350,8 +363,10 @@ fun MainScreen(vm: MainViewModel) {
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val startLive = pendingStartLiveVoiceAfterPerm
+        pendingStartLiveVoiceAfterPerm = false
         if (granted) {
-            startMainComposerRecording()
+            if (startLive) vm.startLiveVoice() else startMainComposerRecording()
         } else {
             Toast.makeText(context, AppI18n.tr("需要麦克风权限才能语音输入", "Microphone permission is required for voice input"), Toast.LENGTH_SHORT).show()
         }
@@ -360,10 +375,24 @@ fun MainScreen(vm: MainViewModel) {
     fun onMicButtonClick() {
         if (state.connectionState != ConnectionState.READY) return
         if (!AudioCaptureHelper.hasRecordPermission(context)) {
+            pendingStartLiveVoiceAfterPerm = false
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
         startMainComposerRecording()
+    }
+
+    fun onLiveVoiceButtonClick() {
+        if (liveVoice.isActive) {
+            vm.stopLiveVoice()
+            return
+        }
+        if (!AudioCaptureHelper.hasRecordPermission(context)) {
+            pendingStartLiveVoiceAfterPerm = true
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        vm.startLiveVoice()
     }
 
     LaunchedEffect(isAudioRecording) {
@@ -475,10 +504,13 @@ fun MainScreen(vm: MainViewModel) {
     var lastSeenUserMsgId by remember(state.currentSessionId, state.sessionLoadedVersion) { mutableStateOf(curLastUserMsgId) }
     var settledLoadedKey by remember { mutableStateOf<Pair<String?, Int>?>(null) }
 
+    val isUserDraggingList by listState.interactionSource.collectIsDraggedAsState()
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
+
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
             .collect { (scrolling, canScrollFwd) ->
-                if (scrolling) {
+                if (scrolling && !isProgrammaticScroll) {
                     followBottom = !canScrollFwd
                 }
             }
@@ -491,14 +523,70 @@ fun MainScreen(vm: MainViewModel) {
             settledLoadedKey = loadedKey
             lastSeenUserMsgId = curLastUserMsgId
             followBottom = true
-            listState.scrollToItem(state.messages.size)
-        } else {
-            if (curLastUserMsgId != null && curLastUserMsgId != lastSeenUserMsgId) {
-                lastSeenUserMsgId = curLastUserMsgId
-                followBottom = true
-            }
-            if (followBottom && !listState.isScrollInProgress) {
+            isProgrammaticScroll = true
+            try {
                 listState.scrollToItem(state.messages.size)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        } else if (curLastUserMsgId != null && curLastUserMsgId != lastSeenUserMsgId) {
+            lastSeenUserMsgId = curLastUserMsgId
+            followBottom = true
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToItem(state.messages.size)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
+    }
+
+    val isSmoothScrollActive = state.isStreaming || liveVoice.isActive
+    var smoothScrollTail by remember { mutableStateOf(false) }
+    LaunchedEffect(isSmoothScrollActive) {
+        if (isSmoothScrollActive) {
+            smoothScrollTail = true
+        } else {
+            kotlinx.coroutines.delay(550L)
+            smoothScrollTail = false
+        }
+    }
+    LaunchedEffect(followBottom, isSmoothScrollActive, smoothScrollTail, state.isLoadingSession, listState) {
+        if (!followBottom || state.isLoadingSession || (!isSmoothScrollActive && !smoothScrollTail)) return@LaunchedEffect
+        var lastFrameNs = 0L
+        while (true) {
+            var dtSec = 0.016f
+            withFrameNanos { ns ->
+                if (lastFrameNs != 0L) {
+                    dtSec = ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                }
+                lastFrameNs = ns
+            }
+            if (isUserDraggingList || !followBottom) continue
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total <= 0) continue
+            val lastVis = info.visibleItemsInfo.lastOrNull() ?: continue
+            if (lastVis.index >= total - 1) {
+                val overflowPx = (lastVis.offset + lastVis.size - info.viewportEndOffset).toFloat()
+                if (overflowPx > 0.75f) {
+                    val factor = 1f - kotlin.math.exp(-14f * dtSec)
+                    val step = maxOf(1.5f, overflowPx * factor).coerceAtMost(overflowPx)
+                    isProgrammaticScroll = true
+                    try {
+                        listState.scrollBy(step)
+                    } finally {
+                        isProgrammaticScroll = false
+                    }
+                }
+            } else {
+                val step = maxOf(24f, info.viewportSize.height * 0.28f * (dtSec / 0.016f))
+                isProgrammaticScroll = true
+                try {
+                    listState.scrollBy(step)
+                } finally {
+                    isProgrammaticScroll = false
+                }
             }
         }
     }
@@ -542,67 +630,102 @@ fun MainScreen(vm: MainViewModel) {
         ConnectionState.DISCONNECTED -> c.textMuted
     }
 
+    val isDarkTheme = when (state.themeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    val glassBackdrop = rememberSoftGlassBackdropState()
+
     AppleSpringDrawer(
         drawerState = drawerState,
-        drawerWidth = 280.dp,
+        drawerWidth = 292.dp,
         drawerContainerColor = c.surface,
         drawerCornerRadius = 24.dp,
         gesturesEnabled = !showSettingsScreen,
+        floating = false,
+        enableGlassBlur = true,
+        backdropTickProvider = { glassBackdrop.particleFrameTick },
         drawerContent = {
+                val drawerRefreshSpin = remember { Animatable(0f) }
+
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
+                    // Header: brand + bare borderless refresh icon
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                            .padding(start = 6.dp, end = 2.dp, top = 4.dp, bottom = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             GeminiSparkleIcon(size = 18.dp)
                             Text(
                                 "Antigravity",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = (-0.3).sp,
                                 color = c.textPrimary
                             )
                         }
-                        IconButton(onClick = { vm.refreshSessions() }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = trUi("刷新", "Refresh"), tint = c.textMuted, modifier = Modifier.size(16.dp))
+                        val refreshInteraction = remember { MutableInteractionSource() }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .applePressScale(refreshInteraction, pressedScale = 0.86f)
+                                .clickable(
+                                    interactionSource = refreshInteraction,
+                                    indication = null
+                                ) {
+                                    vm.refreshSessions()
+                                    scope.launch {
+                                        drawerRefreshSpin.snapTo(0f)
+                                        drawerRefreshSpin.animateTo(
+                                            targetValue = 360f,
+                                            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
+                                        )
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = trUi("刷新", "Refresh"),
+                                tint = c.textMuted,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .graphicsLayer { rotationZ = drawerRefreshSpin.value }
+                            )
                         }
                     }
 
-                    // Compact action row: New Chat + Workspace picker side by side
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    // Two bare borderless navigation rows
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
+                                .fillMaxWidth()
+                                .height(42.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(c.secondaryContainer)
-                                .clickable {
+                                .appleSpringPress(pressedScale = 0.97f) {
                                     newChatNonce++
                                     vm.newConversation()
                                     scope.launch { drawerState.close() }
                                 }
-                                .padding(horizontal = 11.dp),
+                                .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSecondaryContainer, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.textPrimary, modifier = Modifier.size(17.dp))
                             Text(
                                 trUi("新对话", "New chat"),
-                                fontSize = 13.sp,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = c.onSecondaryContainer,
+                                color = c.textPrimary,
                                 maxLines = 1
                             )
                         }
@@ -610,110 +733,306 @@ fun MainScreen(vm: MainViewModel) {
                         val cwdLabel = state.workspaceCwd.trimEnd('/').substringAfterLast('/').ifEmpty { state.workspaceCwd }
                         Row(
                             modifier = Modifier
-                                .widthIn(max = 118.dp)
-                                .height(36.dp)
+                                .fillMaxWidth()
+                                .height(42.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(c.surfaceElevated.copy(alpha = 0.8f))
-                                .clickable { showCwdDialog = true }
-                                .padding(horizontal = 9.dp),
+                                .appleSpringPress(pressedScale = 0.97f) { showCwdDialog = true }
+                                .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = trUi("工作区", "Workspace"), tint = c.textSecondary, modifier = Modifier.size(14.dp))
-                            Text(
-                                text = cwdLabel,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = c.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (state.additionalDirs.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(17.dp))
                                 Text(
-                                    text = "+${state.additionalDirs.size}",
-                                    fontSize = 10.5.sp,
-                                    color = c.textMuted
+                                    trUi("工作区", "Workspace"),
+                                    fontSize = 14.5.sp,
+                                    color = c.textPrimary.copy(alpha = 0.9f),
+                                    maxLines = 1
                                 )
                             }
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(13.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.widthIn(max = 140.dp)
+                            ) {
+                                Text(
+                                    text = cwdLabel,
+                                    fontSize = 12.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = c.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (state.additionalDirs.isNotEmpty()) {
+                                    Text(
+                                        text = "+${state.additionalDirs.size}",
+                                        fontSize = 11.sp,
+                                        color = c.textMuted.copy(alpha = 0.72f)
+                                    )
+                                }
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = c.textMuted.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
                     }
 
+                    Spacer(Modifier.height(16.dp))
+
+                    // Quiet list heading
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 6.dp, end = 2.dp, top = 2.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            trUi("近期对话", "Recent chats"),
-                            fontSize = 11.5.sp,
+                            trUi("近期对话", "Recent"),
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            color = c.textMuted
+                            color = c.textMuted.copy(alpha = 0.78f)
                         )
-                        Row(
+                        Text(
+                            text = if (state.groupSessionsByWorkspace) trUi("按目录", "Grouped") else trUi("全部", "All"),
+                            fontSize = 12.sp,
+                            color = c.textMuted.copy(alpha = 0.72f),
                             modifier = Modifier
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable { vm.toggleGroupSessionsByWorkspace() }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FolderCopy,
-                                contentDescription = null,
-                                tint = if (state.groupSessionsByWorkspace) c.accent else c.textMuted,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = if (state.groupSessionsByWorkspace) trUi("按工作区", "By folder") else trUi("全部列表", "All"),
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.textMuted
-                            )
-                        }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
                     }
 
                     val defaultWsLabel = trUi("默认工作区", "Default workspace")
-                    LazyColumn(
-                        state = drawerListState,
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
-                    ) {
-                        if (state.sessions.isEmpty()) {
-                            item {
-                                Text(
-                                    text = trUi("暂无历史对话", "No conversations yet"),
-                                    fontSize = 12.5.sp,
-                                    color = c.textMuted,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
-                                )
-                            }
-                        } else if (state.groupSessionsByWorkspace) {
-                            val pinnedList = state.sessions.filter { it.isPinned }
-                            if (pinnedList.isNotEmpty()) {
-                                item(key = "hdr_pinned") {
-                                    Text(
-                                        text = trUi("已置顶", "Pinned"),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = c.accent,
-                                        modifier = Modifier
-                                            .animateItem(
-                                                fadeInSpec = tween(220),
-                                                fadeOutSpec = tween(160),
-                                                placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
-                                            )
-                                            .padding(start = 8.dp, top = 2.dp, bottom = 1.dp)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                val fadePx = 18.dp.toPx()
+                                if (size.height > fadePx) {
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(Color.Black, Color.Transparent),
+                                            startY = size.height - fadePx,
+                                            endY = size.height
+                                        ),
+                                        blendMode = BlendMode.DstIn
                                     )
                                 }
-                                items(pinnedList, key = { "pin_${it.sessionId}" }) { s ->
+                            }
+                    ) {
+                        LazyColumn(
+                            state = drawerListState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            if (state.sessions.isEmpty()) {
+                                item {
+                                    Text(
+                                        text = trUi("暂无历史对话", "No conversations yet"),
+                                        fontSize = 13.sp,
+                                        color = c.textMuted,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp)
+                                    )
+                                }
+                            } else if (state.groupSessionsByWorkspace) {
+                                val pinnedList = state.sessions.filter { it.isPinned }
+                                if (pinnedList.isNotEmpty()) {
+                                    item(key = "hdr_pinned") {
+                                        Text(
+                                            text = trUi("已置顶", "Pinned"),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.textMuted.copy(alpha = 0.72f),
+                                            modifier = Modifier
+                                                .animateItem(
+                                                    fadeInSpec = tween(220),
+                                                    fadeOutSpec = tween(160),
+                                                    placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
+                                                )
+                                                .padding(start = 8.dp, top = 4.dp, bottom = 4.dp)
+                                        )
+                                    }
+                                    items(pinnedList, key = { "pin_${it.sessionId}" }) { s ->
+                                        val highlightBg by animateColorAsState(
+                                            targetValue = if (s.sessionId == recentlyPinnedSessionId) c.accent.copy(alpha = 0.14f) else Color.Transparent,
+                                            animationSpec = tween(durationMillis = if (s.sessionId == recentlyPinnedSessionId) 180 else 520),
+                                            label = "pinRowHighlight"
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .animateItem(
+                                                    fadeInSpec = tween(220),
+                                                    fadeOutSpec = tween(160),
+                                                    placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
+                                                )
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(highlightBg)
+                                        ) {
+                                            DrawerSessionRow(
+                                                session = s,
+                                                selected = s.sessionId == state.currentSessionId,
+                                                showCwdSubtitle = true,
+                                                isRunning = s.sessionId in state.runningSessionIds,
+                                                isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
+                                                onClick = {
+                                                    vm.openSession(s)
+                                                    scope.launch { drawerState.close() }
+                                                },
+                                                onLongClick = { actionSheetSession = s }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                val unpinnedList = state.sessions.filterNot { it.isPinned }
+                                val groups = unpinnedList
+                                    .groupBy { it.cwd.ifBlank { defaultWsLabel } }
+                                    .entries
+                                    .sortedWith(
+                                        compareByDescending<Map.Entry<String, List<SessionSummary>>> { it.key == state.workspaceCwd }
+                                            .thenByDescending { it.value.size }
+                                    )
+
+                                if (groups.size == 1) {
+                                    items(groups.first().value, key = { "single_${it.sessionId}" }) { s ->
+                                        DrawerSessionRow(
+                                            session = s,
+                                            selected = s.sessionId == state.currentSessionId,
+                                            showCwdSubtitle = false,
+                                            isRunning = s.sessionId in state.runningSessionIds,
+                                            isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
+                                            onClick = {
+                                                vm.openSession(s)
+                                                scope.launch { drawerState.close() }
+                                            },
+                                            onLongClick = { actionSheetSession = s }
+                                        )
+                                    }
+                                } else {
+                                    groups.forEach { (cwdPath, groupList) ->
+                                        val isExpanded = expandedWorkspaces[cwdPath] ?: (cwdPath == state.workspaceCwd || groups.size <= 3)
+                                        item(key = "wshdr_$cwdPath") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable { expandedWorkspaces[cwdPath] = !isExpanded }
+                                                    .padding(start = 8.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.FolderOpen,
+                                                        contentDescription = null,
+                                                        tint = c.textMuted.copy(alpha = 0.72f),
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = cwdPath.substringAfterLast('/').ifEmpty { cwdPath },
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = c.textMuted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    val wsHasRunning = groupList.any { it.sessionId in state.runningSessionIds }
+                                                    val wsHasUnread = !wsHasRunning && groupList.any { it.sessionId in state.unreadCompletedSessionIds }
+                                                    if (wsHasRunning) {
+                                                        TriDotOrbitLoader(
+                                                            modifier = Modifier.size(10.dp),
+                                                            color = c.accent
+                                                        )
+                                                    } else if (wsHasUnread) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(5.dp)
+                                                                .clip(CircleShape)
+                                                                .background(c.green)
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = "${groupList.size}",
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = c.textMuted.copy(alpha = 0.62f)
+                                                    )
+                                                    val wsChevronRot by animateFloatAsState(
+                                                        targetValue = if (isExpanded) 180f else 0f,
+                                                        animationSpec = AgyMotion.AppleChevronSpring,
+                                                        label = "wsChevronRot"
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ExpandMore,
+                                                        contentDescription = null,
+                                                        tint = c.textMuted.copy(alpha = 0.62f),
+                                                        modifier = Modifier
+                                                            .size(14.dp)
+                                                            .graphicsLayer { rotationZ = wsChevronRot }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        item(key = "ws_body_$cwdPath") {
+                                            androidx.compose.animation.AnimatedVisibility(
+                                                visible = isExpanded,
+                                                enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(130)),
+                                                exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 1.dp, bottom = 2.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                                                ) {
+                                                    groupList.forEach { s ->
+                                                        DrawerSessionRow(
+                                                            session = s,
+                                                            selected = s.sessionId == state.currentSessionId,
+                                                            showCwdSubtitle = false,
+                                                            isRunning = s.sessionId in state.runningSessionIds,
+                                                            isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
+                                                            onClick = {
+                                                                vm.openSession(s)
+                                                                scope.launch { drawerState.close() }
+                                                            },
+                                                            onLongClick = { actionSheetSession = s }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                items(state.sessions, key = { "flat_${it.sessionId}" }) { s ->
                                     val highlightBg by animateColorAsState(
-                                        targetValue = if (s.sessionId == recentlyPinnedSessionId) c.accent.copy(alpha = 0.18f) else Color.Transparent,
+                                        targetValue = if (s.sessionId == recentlyPinnedSessionId) c.accent.copy(alpha = 0.14f) else Color.Transparent,
                                         animationSpec = tween(durationMillis = if (s.sessionId == recentlyPinnedSessionId) 180 else 520),
-                                        label = "pinRowHighlight"
+                                        label = "flatPinRowHighlight"
                                     )
                                     Box(
                                         modifier = Modifier
@@ -736,371 +1055,182 @@ fun MainScreen(vm: MainViewModel) {
                                                 vm.openSession(s)
                                                 scope.launch { drawerState.close() }
                                             },
-                                            onLongClick = { actionSheetSession = s },
-                                            onMoreClick = { actionSheetSession = s }
+                                            onLongClick = { actionSheetSession = s }
                                         )
                                     }
-                                }
-                            }
-
-                            val unpinnedList = state.sessions.filterNot { it.isPinned }
-                            val groups = unpinnedList
-                                .groupBy { it.cwd.ifBlank { defaultWsLabel } }
-                                .entries
-                                .sortedWith(
-                                    compareByDescending<Map.Entry<String, List<SessionSummary>>> { it.key == state.workspaceCwd }
-                                        .thenByDescending { it.value.size }
-                                )
-
-                            groups.forEach { (cwdPath, groupList) ->
-                                val isExpanded = expandedWorkspaces[cwdPath] ?: (cwdPath == state.workspaceCwd || groups.size <= 3)
-                                val isActiveWs = cwdPath == state.workspaceCwd
-                                item(key = "wshdr_$cwdPath") {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (isExpanded || isActiveWs) c.surfaceElevated.copy(alpha = 0.6f) else Color.Transparent)
-                                            .clickable { expandedWorkspaces[cwdPath] = !isExpanded }
-                                            .padding(horizontal = 8.dp, vertical = 5.5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.FolderOpen,
-                                                contentDescription = null,
-                                                tint = if (isActiveWs) c.accent else c.textMuted,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = cwdPath.substringAfterLast('/').ifEmpty { cwdPath },
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = if (isActiveWs) c.textPrimary else c.textSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            val wsHasRunning = groupList.any { it.sessionId in state.runningSessionIds }
-                                            val wsHasUnread = !wsHasRunning && groupList.any { it.sessionId in state.unreadCompletedSessionIds }
-                                            if (wsHasRunning) {
-                                                TriDotOrbitLoader(
-                                                    modifier = Modifier.size(11.dp),
-                                                    color = c.accent
-                                                )
-                                            } else if (wsHasUnread) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(6.dp)
-                                                        .clip(CircleShape)
-                                                        .background(c.green)
-                                                )
-                                            }
-                                            Text(
-                                                text = "${groupList.size}",
-                                                fontSize = 11.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = c.textMuted
-                                            )
-                                            val wsChevronRot by animateFloatAsState(
-                                                targetValue = if (isExpanded) 180f else 0f,
-                                                animationSpec = AgyMotion.AppleChevronSpring,
-                                                label = "wsChevronRot"
-                                            )
-                                            Icon(
-                                                imageVector = Icons.Rounded.ExpandMore,
-                                                contentDescription = null,
-                                                tint = c.textMuted,
-                                                modifier = Modifier
-                                                    .size(14.dp)
-                                                    .graphicsLayer { rotationZ = wsChevronRot }
-                                            )
-                                        }
-                                    }
-                                }
-                                item(key = "ws_body_$cwdPath") {
-                                    AnimatedVisibility(
-                                        visible = isExpanded,
-                                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(130)),
-                                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
-                                    ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
-                                            verticalArrangement = Arrangement.spacedBy(1.dp)
-                                        ) {
-                                            groupList.forEach { s ->
-                                                DrawerSessionRow(
-                                                    session = s,
-                                                    selected = s.sessionId == state.currentSessionId,
-                                                    showCwdSubtitle = false,
-                                                    isRunning = s.sessionId in state.runningSessionIds,
-                                                    isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
-                                                    onClick = {
-                                                        vm.openSession(s)
-                                                        scope.launch { drawerState.close() }
-                                                    },
-                                                    onLongClick = { actionSheetSession = s },
-                                                    onMoreClick = { actionSheetSession = s }
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            items(state.sessions, key = { "flat_${it.sessionId}" }) { s ->
-                                val highlightBg by animateColorAsState(
-                                    targetValue = if (s.sessionId == recentlyPinnedSessionId) c.accent.copy(alpha = 0.18f) else Color.Transparent,
-                                    animationSpec = tween(durationMillis = if (s.sessionId == recentlyPinnedSessionId) 180 else 520),
-                                    label = "flatPinRowHighlight"
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .animateItem(
-                                            fadeInSpec = tween(220),
-                                            fadeOutSpec = tween(160),
-                                            placementSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
-                                        )
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(highlightBg)
-                                ) {
-                                    DrawerSessionRow(
-                                        session = s,
-                                        selected = s.sessionId == state.currentSessionId,
-                                        showCwdSubtitle = true,
-                                        isRunning = s.sessionId in state.runningSessionIds,
-                                        isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
-                                        onClick = {
-                                            vm.openSession(s)
-                                            scope.launch { drawerState.close() }
-                                        },
-                                        onLongClick = { actionSheetSession = s },
-                                        onMoreClick = { actionSheetSession = s }
-                                    )
                                 }
                             }
                         }
                     }
 
-                    HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
-
-                    // Compact Account Profile & Live Quota Card
+                    // Minimal single-row bottom footer (account + bare Updates & Settings icons)
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = if (isDarkTheme) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.06f)
+                    )
                     val isSignedInDrawer = state.accountProfile.email.isNotBlank() || state.accountProfile.displayName.isNotBlank()
                     val isAccountLoadingDrawer = !isSignedInDrawer &&
                         (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING)
-                    Column(
+                    val hasAnyUpdate = state.cliUpdate.hasUpdate || state.appUpdate.hasUpdate
+
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(c.surfaceElevated.copy(alpha = 0.72f))
-                            .clickable {
-                                scope.launch { drawerState.close() }
-                                if (isSignedInDrawer || isAccountLoadingDrawer) {
-                                    vm.refreshAccountAndQuota(force = false)
-                                    showAccountQuotaSheet = true
-                                } else {
-                                    vm.requestOpenSignInPrompt()
-                                }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                            .padding(top = 10.dp, bottom = 4.dp, start = 4.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            AccountAvatar(profile = state.accountProfile, size = 28.dp)
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    val accountTitle = state.accountProfile.displayName.ifBlank {
-                                        state.accountProfile.email.ifBlank {
-                                            if (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING) {
-                                                trUi("正在读取账号...", "Loading account...")
-                                            } else {
-                                                trUi("未登录账号", "Not signed in")
-                                            }
-                                        }
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .appleSpringPress(pressedScale = 0.97f) {
+                                    scope.launch { drawerState.close() }
+                                    if (isSignedInDrawer || isAccountLoadingDrawer) {
+                                        vm.refreshAccountAndQuota(force = false)
+                                        showAccountQuotaSheet = true
+                                    } else {
+                                        vm.requestOpenSignInPrompt()
                                     }
-                                    AnimatedEllipsisText(
-                                        text = accountTitle,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = c.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                        animate = state.accountProfile.displayName.isBlank() &&
-                                            state.accountProfile.email.isBlank() &&
-                                            (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING)
-                                    )
-                                    if (state.accountProfile.tierName.isNotBlank()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(c.accentContainer)
-                                                .padding(horizontal = 5.dp, vertical = 0.5.dp)
-                                        ) {
-                                            Text(
-                                                text = shortTierBadge(state.accountProfile.tierName),
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = c.onAccentContainer,
-                                                maxLines = 1
-                                            )
+                                }
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            AccountAvatar(profile = state.accountProfile, size = 34.dp)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp)
+                            ) {
+                                val accountTitle = state.accountProfile.displayName.ifBlank {
+                                    state.accountProfile.email.ifBlank {
+                                        if (state.quotaSummary.isLoading || state.connectionState == ConnectionState.CONNECTING) {
+                                            trUi("读取账号中...", "Loading account...")
+                                        } else {
+                                            trUi("未登录", "Not signed in")
                                         }
                                     }
                                 }
-                                if (state.accountProfile.email.isNotBlank()) {
+                                val tierSuffix = state.accountProfile.tierName
+                                    .takeIf { it.isNotBlank() }
+                                    ?.let { " · ${shortTierBadge(it)}" }
+                                    .orEmpty()
+                                Text(
+                                    text = buildAnnotatedString {
+                                        append(accountTitle)
+                                        if (tierSuffix.isNotEmpty()) {
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = c.textMuted,
+                                                    fontWeight = FontWeight.Normal,
+                                                    fontSize = 11.5.sp
+                                                )
+                                            ) {
+                                                append(tierSuffix)
+                                            }
+                                        }
+                                    },
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                if (state.quotaSummary.groups.isNotEmpty()) {
+                                    val compactQuotas = state.quotaSummary.groups.take(2).mapNotNull { grp ->
+                                        val pct = listOfNotNull(
+                                            grp.fiveHour?.remainingPercent,
+                                            grp.weekly?.remainingPercent
+                                        ).minOrNull() ?: return@mapNotNull null
+                                        val shortName = when (grp.groupName.trim().lowercase()) {
+                                            "gemini models" -> "Gemini"
+                                            "claude and gpt models" -> "Claude"
+                                            else -> grp.displayName
+                                        }
+                                        shortName to pct
+                                    }
+                                    if (compactQuotas.isNotEmpty()) {
+                                        val minPct = compactQuotas.minOf { it.second }
+                                        val qColor = when {
+                                            minPct <= 15 -> c.red
+                                            minPct <= 25 -> c.amber
+                                            else -> c.textMuted
+                                        }
+                                        Text(
+                                            text = compactQuotas.joinToString(" · ") { "${it.first} ${it.second}%" },
+                                            fontSize = 11.sp,
+                                            color = qColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                } else if (state.quotaSummary.isLoading) {
+                                    AnimatedEllipsisText(
+                                        text = trUi("读取额度中...", "Loading quota..."),
+                                        fontSize = 11.sp,
+                                        color = c.textMuted
+                                    )
+                                } else if (state.accountProfile.email.isNotBlank()) {
                                     Text(
                                         text = state.accountProfile.email,
-                                        fontSize = 10.sp,
+                                        fontSize = 11.sp,
                                         color = c.textMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .appleSpringPress(pressedScale = 0.88f) { openCliUpdateSheet() },
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
-                                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = trUi("查看额度", "View quota"),
-                                tint = c.textMuted,
-                                modifier = Modifier.size(14.dp)
+                                imageVector = Icons.Rounded.Update,
+                                contentDescription = trUi("版本更新", "Updates"),
+                                tint = if (hasAnyUpdate) c.textPrimary else c.textMuted,
+                                modifier = Modifier.size(19.dp)
                             )
-                        }
-
-                        if (state.quotaSummary.groups.isNotEmpty()) {
-                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                state.quotaSummary.groups.take(3).forEach { grp ->
-                                    val shortGrp = when (grp.groupName.trim().lowercase()) {
-                                        "gemini models" -> "Gemini"
-                                        "claude and gpt models" -> "Claude·GPT"
-                                        else -> grp.displayName
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = shortGrp,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = c.textSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            @Composable
-                                            fun miniPct(prefix: String, pct: Int?) {
-                                                if (pct == null) return
-                                                val pColor = when {
-                                                    pct <= 15 -> c.red
-                                                    pct <= 35 -> c.amber
-                                                    else -> c.textSecondary
-                                                }
-                                                Text(
-                                                    text = "$prefix $pct%",
-                                                    fontSize = 10.5.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = if (pct <= 15) FontWeight.SemiBold else FontWeight.Medium,
-                                                    color = pColor
-                                                )
-                                            }
-                                            miniPct("5h", grp.fiveHour?.remainingPercent)
-                                            if (grp.fiveHour != null && grp.weekly != null) {
-                                                Text("·", fontSize = 9.5.sp, color = c.textMuted)
-                                            }
-                                            miniPct(trUi("周", "Wk"), grp.weekly?.remainingPercent)
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (state.quotaSummary.isLoading) {
-                            HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
-                            AnimatedEllipsisText(
-                                text = trUi("正在读取实时额度...", "Loading live quota..."),
-                                fontSize = 10.5.sp,
-                                color = c.textMuted
-                            )
-                        }
-                    }
-
-                    val hasAnyUpdate = state.cliUpdate.hasUpdate || state.appUpdate.hasUpdate
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                scope.launch { drawerState.close() }
-                                vm.loadSettingsCenter()
-                                settingsInitialTab = 0
-                                showSettingsScreen = true
-                            }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                            Icon(Icons.Rounded.Settings, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(17.dp))
-                            Text(trUi("设置", "Settings"), fontSize = 13.sp, color = c.textPrimary)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (hasAnyUpdate) c.accentContainer else c.surfaceElevated)
-                                    .clickable { openCliUpdateSheet() }
-                                    .padding(horizontal = 8.dp, vertical = 2.5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    trUi("版本", "Updates"),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (hasAnyUpdate) c.onAccentContainer else c.textMuted
+                            if (hasAnyUpdate) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 7.dp, end = 7.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(c.accent)
                                 )
-                                if (hasAnyUpdate) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(5.dp)
-                                            .clip(CircleShape)
-                                            .background(c.accent)
-                                    )
-                                }
                             }
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(15.dp))
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .appleSpringPress(pressedScale = 0.88f) {
+                                    scope.launch { drawerState.close() }
+                                    vm.loadSettingsCenter()
+                                    settingsInitialTab = 0
+                                    showSettingsScreen = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = trUi("设置", "Settings"),
+                                tint = c.textSecondary,
+                                modifier = Modifier.size(19.5.dp)
+                            )
                         }
                     }
                 }
         }
     ) {
-        val isDarkTheme = when (state.themeMode) {
-            ThemeMode.DARK -> true
-            ThemeMode.LIGHT -> false
-            ThemeMode.SYSTEM -> isSystemInDarkTheme()
-        }
         val showParticles = !showSettingsScreen && settingsProgress < 0.95f && when (state.particleConfig.scope) {
             ParticleScope.OFF -> false
             ParticleScope.WELCOME_ONLY -> isEmptyChat
@@ -1112,8 +1242,11 @@ fun MainScreen(vm: MainViewModel) {
             label = "particleBgAlpha"
         )
         val particleTouch = remember { ParticleTouchController() }
-        val glassBackdrop = rememberSoftGlassBackdropState()
         var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+        LaunchedEffect(c.bg, isDarkTheme, particleAlpha > 0.01f) {
+            glassBackdrop.notifyParticleFrame()
+        }
 
         Box(
             modifier = Modifier
@@ -1137,14 +1270,26 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
         ) {
-            if (particleAlpha > 0.01f) {
-                AntigravityParticlesLayer(
-                    isDark = isDarkTheme,
-                    config = state.particleConfig,
-                    alpha = particleAlpha,
-                    touchController = particleTouch,
-                    modifier = Modifier.fillMaxSize()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .softGlassParticleSource(glassBackdrop)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(c.bg)
                 )
+                if (particleAlpha > 0.01f) {
+                    AntigravityParticlesLayer(
+                        isDark = isDarkTheme,
+                        config = state.particleConfig,
+                        alpha = particleAlpha,
+                        touchController = particleTouch,
+                        onFrameUpdated = { glassBackdrop.notifyParticleFrame() },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
             Box(modifier = Modifier.fillMaxSize()) {
                 val orientation = LocalConfiguration.current.orientation
@@ -1156,12 +1301,8 @@ fun MainScreen(vm: MainViewModel) {
                 val statusTopDp = if (rawStatusTopDp > 0.dp) rawStatusTopDp else stableStatusTopDp
                 val topBarClearanceDp = statusTopDp + 64.dp
 
-                // Main content area + persistent Gemini-Web centered-to-docked composer (backdrop source)
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .softGlassBackdropSource(glassBackdrop)
-                ) {
+                // Main content area (backdrop source) + floating Liquid Glass composer overlay
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val density = LocalDensity.current
                     val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
                     val rawNavBottomDp = with(density) { WindowInsets.navigationBarsIgnoringVisibility.getBottom(this).toDp() }
@@ -1172,19 +1313,45 @@ fun MainScreen(vm: MainViewModel) {
                     val navBottomDp = if (rawNavBottomDp > 0.dp) rawNavBottomDp else stableNavBottomDp
                     val emptyRestingSpace by animateDpAsState(
                         targetValue = if (isEmptyChat) (maxHeight * 0.34f).coerceAtLeast(0.dp) else 0.dp,
-                        animationSpec = tween(durationMillis = 420, easing = AgyMotion.EmphasizedDecelerate),
+                        animationSpec = spring(dampingRatio = 0.80f, stiffness = 290f),
                         label = "composerEmptyRestingSpace"
                     )
                     val imeLift = if (isEmptyChat && imeBottomDp > 0.dp) imeBottomDp + 8.dp else imeBottomDp
                     val bottomSpacerHeight = maxOf(emptyRestingSpace + navBottomDp, imeLift)
 
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        val chatVisualMode = when {
-                            state.isLoadingSession -> 0
-                            isEmptyChat -> 1
-                            else -> 2
+                    var composerCardHeightPx by remember { mutableIntStateOf(0) }
+                    var bottomOverlayTotalHeightPx by remember { mutableIntStateOf(0) }
+                    val composerCardHeightDp = if (composerCardHeightPx > 0) {
+                        with(density) { composerCardHeightPx.toDp() }
+                    } else if (!isEmptyChat) {
+                        62.dp
+                    } else {
+                        124.dp
+                    }
+                    val bottomOverlayTotalHeightDp = if (bottomOverlayTotalHeightPx > 0) {
+                        with(density) { bottomOverlayTotalHeightPx.toDp() }
+                    } else {
+                        composerCardHeightDp + bottomSpacerHeight
+                    }
+
+                    LaunchedEffect(bottomOverlayTotalHeightPx, imeBottomDp) {
+                        if (followBottom && !listState.isScrollInProgress && state.messages.isNotEmpty() && !state.isLoadingSession) {
+                            listState.scrollToItem(state.messages.size)
                         }
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    }
+
+                    val chatVisualMode = when {
+                        state.isLoadingSession -> 0
+                        isEmptyChat -> 1
+                        else -> 2
+                    }
+
+                    // Layer 2: Backdrop source — strictly messages/empty state (composer floats above outside this layer)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .softGlassBackdropSource(glassBackdrop)
+                    ) {
                         AnimatedContent(
                             targetState = chatVisualMode,
                             transitionSpec = {
@@ -1203,7 +1370,7 @@ fun MainScreen(vm: MainViewModel) {
                                 0 -> Column(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(top = topBarClearanceDp),
+                                        .padding(top = topBarClearanceDp, bottom = composerCardHeightDp + bottomSpacerHeight),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center
                                 ) {
@@ -1219,28 +1386,39 @@ fun MainScreen(vm: MainViewModel) {
                                         color = c.textMuted
                                     )
                                 }
-                                1 -> Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(top = topBarClearanceDp)
-                                ) {
-                                    MinimalEmptyState(
-                                        greetingIndex = greetingIndex,
-                                        isReady = state.connectionState == ConnectionState.READY ||
-                                            state.connectionState == ConnectionState.AUTH_REQUIRED ||
-                                            (state.connectionState == ConnectionState.CONNECTING && state.suppressBootCapsule),
-                                        replayNonce = newChatNonce
+                                1 -> {
+                                    val emptyBottomPad by animateDpAsState(
+                                        targetValue = maxOf(
+                                            composerCardHeightDp + bottomSpacerHeight,
+                                            bottomOverlayTotalHeightDp
+                                        ) + if (liveVoice.phase != LiveVoicePhase.IDLE) 12.dp else 0.dp,
+                                        animationSpec = spring(dampingRatio = 0.80f, stiffness = 400f),
+                                        label = "emptyStateBottomPad"
                                     )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(top = topBarClearanceDp, bottom = emptyBottomPad)
+                                    ) {
+                                        MinimalEmptyState(
+                                            greetingIndex = greetingIndex,
+                                            isReady = state.connectionState == ConnectionState.READY ||
+                                                state.connectionState == ConnectionState.AUTH_REQUIRED ||
+                                                (state.connectionState == ConnectionState.CONNECTING && state.suppressBootCapsule),
+                                            replayNonce = newChatNonce
+                                        )
+                                    }
                                 }
                                 else -> {
                                     val canRetryNow = state.connectionState == ConnectionState.READY && !state.isStreaming
+                                    val lastAssistantId = state.messages.lastOrNull { it is ChatMessage.AssistantMessage }?.id
                                     LazyColumn(
                                         state = listState,
                                         contentPadding = PaddingValues(
                                             start = 16.dp,
                                             end = 16.dp,
                                             top = topBarClearanceDp + 6.dp,
-                                            bottom = 26.dp
+                                            bottom = bottomOverlayTotalHeightDp + 12.dp
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(18.dp),
                                         modifier = Modifier.fillMaxSize()
@@ -1255,6 +1433,7 @@ fun MainScreen(vm: MainViewModel) {
                                                     autoExpandThinking = state.autoExpandThinking,
                                                     executionMode = state.mode,
                                                     sessionId = state.currentSessionId,
+                                                    isLiveStreamingVoice = liveVoice.isActive && msg.id == lastAssistantId,
                                                     onInspectSubagent = { inspectedSubagent = it }
                                                 )
                                             }
@@ -1266,24 +1445,15 @@ fun MainScreen(vm: MainViewModel) {
                                 }
                             }
                         }
-                        if (chatVisualMode == 2) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .height(34.dp)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colorStops = arrayOf(
-                                                0.0f to Color.Transparent,
-                                                0.45f to c.bg.copy(alpha = 0.72f),
-                                                1.0f to c.bg.copy(alpha = 0.96f)
-                                            )
-                                        )
-                                    )
-                            )
-                        }
-                        }
+                    }
+
+                    // Layer 3: Floating bottom overlay (elicitation, slash menu, Liquid Glass composer)
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { bottomOverlayTotalHeightPx = it.height }
+                    ) {
 
                     // Non-blocking elicitation card inline above composer so chat above remains scrollable
                     var cachedElicitation by remember { mutableStateOf<com.antigravity.mobile.core.ElicitationRequest?>(null) }
@@ -1318,6 +1488,11 @@ fun MainScreen(vm: MainViewModel) {
                                 .heightIn(max = 188.dp)
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(c.surfaceElevated)
+                                .border(
+                                    width = 0.6.dp,
+                                    color = c.border.copy(alpha = if (c.isDark) 0.55f else 0.75f),
+                                    shape = RoundedCornerShape(20.dp)
+                                )
                         ) {
                             items(filteredSlashCommands) { cmd ->
                                 Row(
@@ -1361,13 +1536,252 @@ fun MainScreen(vm: MainViewModel) {
                         }
                     }
 
-                    // Google Gemini Floating Composer Pill (borderless tonal elevation)
+                    val isCompactComposer = !isEmptyChat
+                    val isMainRecording = mainComposerRecording && isAudioRecording
+                    var isComposerFocused by remember { mutableStateOf(false) }
+                    LaunchedEffect(isMainRecording) {
+                        if (isMainRecording) isComposerFocused = false
+                    }
+                    val focusGlow by animateFloatAsState(
+                        targetValue = if (isComposerFocused) 1f else 0f,
+                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 340f),
+                        label = "composerFocusGlow"
+                    )
+                    val composerCornerDp by animateDpAsState(
+                        targetValue = if (isCompactComposer) 24.dp else 26.dp,
+                        animationSpec = spring(dampingRatio = 0.74f, stiffness = 360f),
+                        label = "composerCornerRadius"
+                    )
+
+                    // Compact Live Voice call bar above composer
+                    AnimatedVisibility(
+                        visible = liveVoice.phase != LiveVoicePhase.IDLE,
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
+                            slideInVertically(animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f)) { it / 3 } +
+                            fadeIn(tween(180)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) +
+                            fadeOut(tween(140))
+                    ) {
+                        var voiceElapsedSec by remember(liveVoice.startedAtMs) { mutableIntStateOf(0) }
+                        LaunchedEffect(liveVoice.isActive, liveVoice.startedAtMs) {
+                            while (liveVoice.isActive && liveVoice.startedAtMs > 0L) {
+                                voiceElapsedSec = ((System.currentTimeMillis() - liveVoice.startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+                                kotlinx.coroutines.delay(1000L)
+                            }
+                        }
+                        val isError = liveVoice.phase == LiveVoicePhase.ERROR
+                        val dotColor by animateColorAsState(
+                            targetValue = when (liveVoice.phase) {
+                                LiveVoicePhase.CONNECTING -> c.amber
+                                LiveVoicePhase.LISTENING -> c.accent
+                                LiveVoicePhase.USER_SPEAKING -> c.accent
+                                LiveVoicePhase.THINKING -> c.amber
+                                LiveVoicePhase.SPEAKING -> c.green
+                                LiveVoicePhase.ERROR -> c.red
+                                LiveVoicePhase.IDLE -> c.textMuted
+                            },
+                            animationSpec = tween(220),
+                            label = "liveVoiceDotColor"
+                        )
+                        val waveAmp = if (liveVoice.phase == LiveVoicePhase.SPEAKING) liveVoice.aiAmplitude else liveVoice.userAmplitude
+                        HyperSoftGlassSurface(
+                            backdrop = glassBackdrop,
+                            isDark = isDarkTheme,
+                            baseBg = c.bg,
+                            shape = RoundedCornerShape(22.dp),
+                            cornerRadiusDp = 22.dp,
+                            blurRadiusDp = 7.5.dp,
+                            accentTint = if (isError) Color(0xFFEA4335) else null,
+                            accentStrength = if (isError) 0.14f else 0f,
+                            bodyVeilBoost = if (isDarkTheme) 0.14f else 0.16f,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                                .padding(bottom = 2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                                if (isError) {
+                                    Text(
+                                        text = liveVoice.errorMessage ?: trUi("实时语音已断开", "Live voice disconnected"),
+                                        fontSize = 12.5.sp,
+                                        color = c.red,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.surfaceSubtle)
+                                            .appleSpringPress(pressedScale = 0.92f) { onLiveVoiceButtonClick() }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(trUi("重试", "Retry"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .background(c.surfaceSubtle)
+                                            .appleSpringPress(pressedScale = 0.88f) { vm.dismissLiveVoiceError() },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = trUi("关闭", "Dismiss"), tint = c.textSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { vm.focusActiveLiveVoiceSession() }
+                                            .padding(vertical = 2.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                        ) {
+                                            Text(
+                                                text = liveVoice.phaseLabel(isEn),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = c.textPrimary,
+                                                maxLines = 1
+                                            )
+                                            val mm = voiceElapsedSec / 60
+                                            val ss = voiceElapsedSec % 60
+                                            Text(
+                                                text = "%02d:%02d".format(mm, ss),
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = c.textMuted,
+                                                maxLines = 1
+                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                                                modifier = Modifier.height(14.dp)
+                                            ) {
+                                                listOf(0.45f, 0.85f, 1.0f, 0.72f, 0.4f).forEach { w ->
+                                                    val targetH = (3.5f + 10.5f * (waveAmp * w).coerceIn(0f, 1f)).dp
+                                                    val animH by animateDpAsState(
+                                                        targetValue = targetH,
+                                                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+                                                        label = "liveVoiceWaveBar"
+                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(2.5.dp)
+                                                            .height(animH)
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(dotColor.copy(alpha = 0.88f))
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        val voiceSub = if (liveVoice.isMuted) {
+                                            trUi("已静音", "Muted")
+                                        } else {
+                                            liveVoice.voiceName.ifBlank { state.liveVoiceSpeaker.ifBlank { "Fola" } }
+                                        }
+                                        Text(
+                                            text = voiceSub,
+                                            fontSize = 10.5.sp,
+                                            color = if (liveVoice.isMuted) c.red else c.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    HyperSoftGlassSurface(
+                                        backdrop = glassBackdrop,
+                                        isDark = isDarkTheme,
+                                        baseBg = c.bg,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 17.dp,
+                                        blurRadiusDp = 7.5.dp,
+                                        showAmbientShadow = false,
+                                        bodyVeilBoost = if (isDarkTheme) 0.14f else 0.16f,
+                                        accentTint = if (liveVoice.isMuted) Color(0xFFEA4335) else null,
+                                        accentStrength = if (liveVoice.isMuted) 0.22f else 0f,
+                                        onClick = { vm.toggleLiveVoiceMute() },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (liveVoice.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                                            contentDescription = if (liveVoice.isMuted) trUi("取消静音", "Unmute") else trUi("静音", "Mute"),
+                                            tint = if (liveVoice.isMuted) Color(0xFFEA4335) else c.textPrimary,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    HyperSoftGlassSurface(
+                                        backdrop = glassBackdrop,
+                                        isDark = isDarkTheme,
+                                        baseBg = c.bg,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 17.dp,
+                                        blurRadiusDp = 7.5.dp,
+                                        showAmbientShadow = false,
+                                        bodyVeilBoost = if (isDarkTheme) 0.14f else 0.16f,
+                                        onClick = { vm.toggleLiveVoiceSpeaker() },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (liveVoice.isSpeakerOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.PhoneInTalk,
+                                            contentDescription = if (liveVoice.isSpeakerOn) trUi("扬声器", "Speaker") else trUi("听筒", "Earpiece"),
+                                            tint = c.textPrimary,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFEA4335))
+                                            .appleSpringPress(pressedScale = 0.88f) { vm.stopLiveVoice() },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CallEnd,
+                                            contentDescription = trUi("挂断", "Hang up"),
+                                            tint = Color.White,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Floating Liquid Glass Composer unified with top bar pills
+                    HyperSoftGlassSurface(
+                        backdrop = glassBackdrop,
+                        isDark = isDarkTheme,
+                        baseBg = c.bg,
+                        shape = RoundedCornerShape(composerCornerDp),
+                        cornerRadiusDp = composerCornerDp,
+                        blurRadiusDp = 7.5.dp,
+                        highlightGlow = focusGlow * 0.78f,
+                        bodyVeilBoost = if (isDarkTheme) 0.14f else 0.16f,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .onSizeChanged { composerCardHeightPx = it.height }
+                    ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(c.surfaceElevated)
+                            .animateContentSize(animationSpec = AgyMotion.AppleExpandSizeSpring)
                     ) {
                 if (state.attachedFiles.isNotEmpty()) {
                     LazyRow(
@@ -1480,13 +1894,11 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
 
-                val isCompactComposer = !isEmptyChat
                 val hasDraftInput = inputText.isNotBlank() ||
                     state.attachedImages.isNotEmpty() ||
                     state.attachedFiles.isNotEmpty()
                 val canSend = state.connectionState == ConnectionState.READY && hasDraftInput
                 val isEngineReady = state.connectionState == ConnectionState.READY
-                val isMainRecording = mainComposerRecording && isAudioRecording
                 val modeVal = state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
                     ?.currentValue.orEmpty().lowercase()
                 val activePreset = when {
@@ -1529,13 +1941,22 @@ fun MainScreen(vm: MainViewModel) {
                         }
 
                         val density = LocalDensity.current
+                        val anchorBottomInsetPx = with(density) { (if (isCompactComposer) 6.dp else 8.dp).roundToPx() }
+                        val popupGapPx = with(density) { 10.dp.roundToPx() }
+                        val shadowBottomPadPx = with(density) { 28.dp.roundToPx() }
+                        val popupOffsetY = if (composerCardHeightPx > 0) {
+                            -(composerCardHeightPx - anchorBottomInsetPx + popupGapPx - shadowBottomPadPx)
+                                .coerceAtLeast(with(density) { 18.dp.roundToPx() })
+                        } else {
+                            -with(density) { (if (isCompactComposer) 24.dp else 64.dp).roundToPx() }
+                        }
                         AppleSpringPopup(
                             expanded = showComposerAddMenu,
                             onDismissRequest = { showComposerAddMenu = false },
                             alignment = Alignment.BottomStart,
                             offset = IntOffset(
                                 -with(density) { 26.dp.roundToPx() },
-                                -with(density) { 18.dp.roundToPx() }
+                                popupOffsetY
                             ),
                             transformOrigin = TransformOrigin(0.08f, 1f)
                         ) {
@@ -1631,6 +2052,7 @@ fun MainScreen(vm: MainViewModel) {
 
                 @Composable
                 fun ContextRingControl(compact: Boolean) {
+                    if (isEmptyChat && state.contextUsedTokens == 0L) return
                     if (state.showContextIndicator && (state.connectionState == ConnectionState.READY || state.contextMaxTokens > 0L)) {
                         val fraction = if (state.contextMaxTokens > 0L) {
                             (state.contextUsedTokens.toFloat() / state.contextMaxTokens.toFloat()).coerceIn(0f, 1f)
@@ -1732,13 +2154,22 @@ fun MainScreen(vm: MainViewModel) {
                         }
 
                         val density = LocalDensity.current
+                        val anchorBottomInsetPx = with(density) { (if (isCompactComposer) 10.dp else 12.dp).roundToPx() }
+                        val popupGapPx = with(density) { 10.dp.roundToPx() }
+                        val shadowBottomPadPx = with(density) { 28.dp.roundToPx() }
+                        val popupOffsetY = if (composerCardHeightPx > 0) {
+                            -(composerCardHeightPx - anchorBottomInsetPx + popupGapPx - shadowBottomPadPx)
+                                .coerceAtLeast(with(density) { 14.dp.roundToPx() })
+                        } else {
+                            -with(density) { (if (isCompactComposer) 20.dp else 60.dp).roundToPx() }
+                        }
                         AppleSpringPopup(
                             expanded = showPermissionMenu,
                             onDismissRequest = { showPermissionMenu = false },
                             alignment = Alignment.BottomEnd,
                             offset = IntOffset(
                                 with(density) { 26.dp.roundToPx() },
-                                -with(density) { 14.dp.roundToPx() }
+                                popupOffsetY
                             ),
                             transformOrigin = TransformOrigin(0.92f, 1f)
                         ) {
@@ -1843,8 +2274,8 @@ fun MainScreen(vm: MainViewModel) {
                         AnimatedContent(
                             targetState = hasDraftInput,
                             transitionSpec = {
-                                (fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.78f)) togetherWith
-                                    (fadeOut(tween(110)) + scaleOut(tween(110), targetScale = 0.78f))
+                                (scaleIn(AgyMotion.SpringSnappy, initialScale = 0.76f) + fadeIn(tween(150))) togetherWith
+                                    (scaleOut(tween(110), targetScale = 0.76f) + fadeOut(tween(100)))
                             },
                             label = "composerMicSendSwitch"
                         ) { showSend ->
@@ -1866,24 +2297,55 @@ fun MainScreen(vm: MainViewModel) {
                                     )
                                 }
                             } else {
-                                HyperSoftGlassSurface(
-                                    backdrop = null,
-                                    isDark = isDarkTheme,
-                                    baseBg = c.surfaceElevated,
-                                    shape = CircleShape,
-                                    cornerRadiusDp = btnSize / 2,
-                                    enabled = isEngineReady,
-                                    onClick = { onMicButtonClick() },
-                                    modifier = Modifier
-                                        .size(btnSize)
-                                        .alpha(if (isEngineReady) 1f else 0.45f)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.Mic,
-                                        contentDescription = trUi("语音输入", "Voice input"),
-                                        tint = if (isEngineReady) c.textPrimary else c.textMuted,
-                                        modifier = Modifier.size(iconSize)
-                                    )
+                                    HyperSoftGlassSurface(
+                                        backdrop = glassBackdrop,
+                                        isDark = isDarkTheme,
+                                        baseBg = c.bg,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = btnSize / 2,
+                                        blurRadiusDp = 7.5.dp,
+                                        showAmbientShadow = false,
+                                        bodyVeilBoost = if (isDarkTheme) 0.14f else 0.16f,
+                                        enabled = isEngineReady,
+                                        onClick = { onMicButtonClick() },
+                                        modifier = Modifier
+                                            .size(btnSize)
+                                            .alpha(if (isEngineReady || liveVoice.isActive) 1f else 0.45f)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Mic,
+                                            contentDescription = trUi("语音输入", "Voice input"),
+                                            tint = if (isEngineReady) c.textPrimary else c.textMuted,
+                                            modifier = Modifier.size(iconSize)
+                                        )
+                                    }
+                                    HyperSoftGlassSurface(
+                                        backdrop = glassBackdrop,
+                                        isDark = isDarkTheme,
+                                        baseBg = c.bg,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = btnSize / 2,
+                                        blurRadiusDp = 7.5.dp,
+                                        showAmbientShadow = false,
+                                        bodyVeilBoost = if (isDarkTheme) 0.14f else 0.16f,
+                                        accentTint = if (liveVoice.isActive) c.accent else null,
+                                        accentStrength = if (liveVoice.isActive) 0.22f else 0f,
+                                        onClick = { onLiveVoiceButtonClick() },
+                                        modifier = Modifier
+                                            .size(btnSize)
+                                            .alpha(if (isEngineReady || liveVoice.isActive) 1f else 0.6f)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.GraphicEq,
+                                            contentDescription = if (liveVoice.isActive) trUi("挂断实时语音", "Hang up live voice") else trUi("实时语音", "Live voice"),
+                                            tint = if (liveVoice.isActive) c.accent else c.textPrimary,
+                                            modifier = Modifier.size(iconSize)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1982,123 +2444,140 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
 
-                if (isMainRecording) {
-                    RecordingComposerBar(
-                        btnSize = if (isCompactComposer) 34.dp else 40.dp,
-                        horizontalPad = if (isCompactComposer) 6.dp else 10.dp,
-                        verticalPad = if (isCompactComposer) 5.dp else 10.dp
-                    )
-                } else if (isCompactComposer) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        ComposerAddMenuControl(btnSize = 34.dp)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                        ) {
-                            AnimatedCaretTextField(
-                                value = inputFieldValue,
-                                onValueChange = { inputFieldValue = it },
-                                textStyle = TextStyle(
-                                    fontSize = 15.5.sp,
-                                    lineHeight = 22.sp,
-                                    color = c.textPrimary
-                                ),
-                                cursorColor = c.accent,
-                                maxLines = 4,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(composerFocusRequester),
-                                placeholder = {
-                                    Text(
-                                        text = if (state.isStreaming) trUi("引导或提问", "Steer or ask") else trUi("问问 Antigravity", "Ask Antigravity"),
-                                        fontSize = 15.5.sp,
-                                        color = c.textMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            )
-                        }
-                        AnimatedVisibility(
-                            visible = !isConversationActive,
-                            enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
-                            exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                ContextRingControl(compact = true)
-                                PermissionMenuControl(compact = true)
-                            }
-                        }
-                        SendOrStopControl(btnSize = 34.dp)
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 14.dp)
-                    ) {
-                        AnimatedCaretTextField(
-                            value = inputFieldValue,
-                            onValueChange = { inputFieldValue = it },
-                            textStyle = TextStyle(
-                                fontSize = 15.5.sp,
-                                lineHeight = 23.sp,
-                                color = c.textPrimary
-                            ),
-                            cursorColor = c.accent,
-                            maxLines = 5,
+                val composerBodyMode = when {
+                    isMainRecording -> 0
+                    isCompactComposer -> 1
+                    else -> 2
+                }
+                AnimatedContent(
+                    targetState = composerBodyMode,
+                    transitionSpec = {
+                        ((fadeIn(tween(160)) + scaleIn(tween(180), initialScale = 0.985f)) togetherWith
+                            fadeOut(tween(110))) using SizeTransform(clip = false)
+                    },
+                    label = "composerBodyMode"
+                ) { bodyMode ->
+                    when (bodyMode) {
+                        0 -> RecordingComposerBar(
+                            btnSize = if (isCompactComposer) 36.dp else 38.dp,
+                            horizontalPad = if (isCompactComposer) 7.dp else 8.dp,
+                            verticalPad = if (isCompactComposer) 6.dp else 8.dp
+                        )
+                        1 -> Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .focusRequester(composerFocusRequester),
-                            placeholder = {
-                                Text(
-                                    text = if (state.isStreaming) trUi("运行中，可输入插话引导...", "Running — type to steer...") else trUi("问问 Antigravity，或输入 / 命令", "Ask Antigravity, or type / commands"),
-                                    fontSize = 15.5.sp,
-                                    color = c.textMuted
+                                .padding(horizontal = 7.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            ComposerAddMenuControl(btnSize = 36.dp)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp, vertical = 6.dp)
+                            ) {
+                                AnimatedCaretTextField(
+                                    value = inputFieldValue,
+                                    onValueChange = { inputFieldValue = it },
+                                    textStyle = TextStyle(
+                                        fontSize = 15.5.sp,
+                                        lineHeight = 22.sp,
+                                        color = c.textPrimary
+                                    ),
+                                    cursorColor = c.accent,
+                                    maxLines = 4,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(composerFocusRequester)
+                                        .onFocusChanged { isComposerFocused = it.isFocused },
+                                    placeholder = {
+                                        Text(
+                                            text = if (state.isStreaming) trUi("引导或提问", "Steer or ask") else trUi("问问 Antigravity", "Ask Antigravity"),
+                                            fontSize = 15.5.sp,
+                                            color = c.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 )
                             }
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            ComposerAddMenuControl(btnSize = 36.dp)
                             AnimatedVisibility(
                                 visible = !isConversationActive,
                                 enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
                                 exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
                             ) {
-                                ContextRingControl(compact = false)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    ContextRingControl(compact = true)
+                                    PermissionMenuControl(compact = true)
+                                }
                             }
+                            SendOrStopControl(btnSize = 36.dp)
                         }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            AnimatedVisibility(
-                                visible = !isConversationActive,
-                                enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
-                                exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
+                        else -> Column(modifier = Modifier.fillMaxWidth()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 10.dp)
                             ) {
-                                PermissionMenuControl(compact = false)
+                                AnimatedCaretTextField(
+                                    value = inputFieldValue,
+                                    onValueChange = { inputFieldValue = it },
+                                    textStyle = TextStyle(
+                                        fontSize = 15.5.sp,
+                                        lineHeight = 23.sp,
+                                        color = c.textPrimary
+                                    ),
+                                    cursorColor = c.accent,
+                                    maxLines = 5,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(composerFocusRequester)
+                                        .onFocusChanged { isComposerFocused = it.isFocused },
+                                    placeholder = {
+                                        Text(
+                                            text = if (state.isStreaming) trUi("运行中，可输入插话引导...", "Running — type to steer...") else trUi("问问 Antigravity，或输入 / 命令", "Ask Antigravity, or type / commands"),
+                                            fontSize = 15.5.sp,
+                                            color = c.textMuted
+                                        )
+                                    }
+                                )
                             }
-                            SendOrStopControl(btnSize = 40.dp)
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    ComposerAddMenuControl(btnSize = 38.dp)
+                                    AnimatedVisibility(
+                                        visible = !isConversationActive,
+                                        enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                        exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
+                                    ) {
+                                        ContextRingControl(compact = false)
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    AnimatedVisibility(
+                                        visible = !isConversationActive,
+                                        enter = fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                        exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f)
+                                    ) {
+                                        PermissionMenuControl(compact = false)
+                                    }
+                                    SendOrStopControl(btnSize = 38.dp)
+                                }
+                            }
                         }
                     }
                 }
+                    }
                     }
 
                     Spacer(modifier = Modifier.height(bottomSpacerHeight))
@@ -2784,6 +3263,9 @@ fun MainScreen(vm: MainViewModel) {
                     onTogglePreferBackgroundVd = { vm.setPreferBackgroundVd(it) },
                     onFastControlModelChange = { vm.setFastControlModel(it) },
                     onFastControlDirectApiModelChange = { vm.setFastControlDirectApiModel(it) },
+                    onToggleLiveVoiceFullDuplex = { vm.setLiveVoiceFullDuplex(it) },
+                    onLiveVoiceSpeakerChange = { vm.setLiveVoiceSpeaker(it) },
+                    onToggleLiveVoicePrewarm = { vm.setLiveVoicePrewarm(it) },
                     onTestFastControlLatency = { m, direct, dm, cb -> vm.testFastControlLatency(m, direct, dm, cb) },
                     onOpenCapsulePositionCalibrator = { showCapsuleCalibrator = true },
                     onToggleShowContextIndicator = { vm.setShowContextIndicator(it) },
@@ -3110,18 +3592,24 @@ private fun DrawerSessionRow(
     isUnreadCompleted: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onMoreClick: () -> Unit
+    onMoreClick: () -> Unit = {}
 ) {
     val c = agyColors()
+    val selBg = if (c.isDark) Color.White.copy(alpha = 0.085f) else Color.Black.copy(alpha = 0.055f)
+    val rowBg by animateColorAsState(
+        targetValue = if (selected) selBg else Color.Transparent,
+        animationSpec = tween(180),
+        label = "drawerRowBg"
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) c.accentContainer else Color.Transparent)
+            .background(rowBg)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 9.5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -3132,19 +3620,19 @@ private fun DrawerSessionRow(
                 Icon(
                     imageVector = Icons.Rounded.PushPin,
                     contentDescription = trUi("已置顶", "Pinned"),
-                    tint = if (selected) c.onAccentContainer else c.accent,
+                    tint = c.textMuted,
                     modifier = Modifier.size(12.dp)
                 )
             }
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp)
+                verticalArrangement = Arrangement.spacedBy(1.5.dp)
             ) {
                 Text(
                     text = session.title,
-                    fontSize = 13.sp,
-                    lineHeight = 16.5.sp,
-                    color = if (selected) c.onAccentContainer else c.textPrimary,
+                    fontSize = 13.5.sp,
+                    lineHeight = 18.sp,
+                    color = if (selected) c.textPrimary else c.textPrimary.copy(alpha = 0.84f),
                     fontWeight = if (selected || isUnreadCompleted || isRunning) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -3158,7 +3646,7 @@ private fun DrawerSessionRow(
                         fontSize = 10.5.sp,
                         lineHeight = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = if (selected) c.onAccentContainer.copy(alpha = 0.72f) else c.textMuted,
+                        color = c.textMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         style = LocalTextStyle.current.copy(
@@ -3169,59 +3657,16 @@ private fun DrawerSessionRow(
             }
         }
         if (isRunning) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier
-                    .padding(start = 4.dp, end = 2.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.accentContainer.copy(alpha = 0.85f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                TriDotOrbitLoader(
-                    modifier = Modifier.size(10.dp),
-                    color = c.accent
-                )
-                Text(
-                    text = trUi("运行中", "Running"),
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = c.accent
-                )
-            }
+            TriDotOrbitLoader(
+                modifier = Modifier.size(11.dp),
+                color = c.accent
+            )
         } else if (isUnreadCompleted) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+            Box(
                 modifier = Modifier
-                    .padding(start = 4.dp, end = 2.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.greenBg)
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(c.green)
-                )
-                Text(
-                    text = trUi("已回复", "Replied"),
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = c.green
-                )
-            }
-        }
-        IconButton(
-            onClick = onMoreClick,
-            modifier = Modifier.size(24.dp)
-        ) {
-            Icon(
-                Icons.Rounded.MoreVert,
-                contentDescription = trUi("操作菜单", "More actions"),
-                tint = if (selected) c.onAccentContainer else c.textMuted.copy(alpha = 0.72f),
-                modifier = Modifier.size(14.5.dp)
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(c.green)
             )
         }
     }

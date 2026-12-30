@@ -1045,6 +1045,7 @@ fun AssistantMessageCard(
     showActionRow: Boolean = true,
     executionMode: ExecutionMode = ExecutionMode.NORMAL,
     sessionId: String? = null,
+    isLiveStreamingVoice: Boolean = false,
     onInspectSubagent: ((SubagentRef) -> Unit)? = null
 ) {
     val c = agyColors()
@@ -1241,11 +1242,18 @@ fun AssistantMessageCard(
                         return@forEachIndexed
                     }
                     when (segment) {
-                        is AssistantSegment.TextRun -> MarkdownText(
-                            text = segment.text,
-                            modifier = Modifier.fillMaxWidth(),
-                            hiddenImagePaths = allDeckImagePaths
-                        )
+                        is AssistantSegment.TextRun -> {
+                            val isLastTextSeg = segIdx == lastTextSegIdx
+                            val isActiveRevealTail = isLastSegment && (msg.isStreaming || isLiveStreamingVoice)
+                            MarkdownText(
+                                text = segment.text,
+                                modifier = Modifier.fillMaxWidth(),
+                                hiddenImagePaths = allDeckImagePaths,
+                                isStreamingReveal = isActiveRevealTail,
+                                revealPace = if (isLiveStreamingVoice) StreamingRevealPace.LIVE_VOICE else StreamingRevealPace.NORMAL,
+                                revealKey = if (isLastTextSeg) "${msg.id}_$segIdx" else Unit
+                            )
+                        }
                         is AssistantSegment.ActivityRun -> {
                             val singleBlock = segment.blocks.singleOrNull()
                             if (singleBlock is AssistantBlock.ThoughtBlock) {
@@ -1472,11 +1480,16 @@ private fun StandaloneThoughtCard(
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
-                Text(
+                SmoothPlainText(
                     text = block.text.trim(),
-                    fontSize = 13.sp,
-                    lineHeight = 20.5.sp,
-                    color = c.textSecondary,
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        lineHeight = 20.5.sp,
+                        color = c.textSecondary
+                    ),
+                    revealKey = "thought_standalone_${block.startedAtMs}",
+                    isActivelyStreaming = isActivelyStreaming,
+                    pace = StreamingRevealPace.NORMAL,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -1581,11 +1594,16 @@ private fun InlineThoughtNoteRow(
                         .background(c.borderStrong.copy(alpha = 0.65f))
                 )
                 Spacer(Modifier.width(9.dp))
-                Text(
+                SmoothPlainText(
                     text = block.text.trim(),
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                    color = c.textSecondary,
+                    style = TextStyle(
+                        fontSize = 12.5.sp,
+                        lineHeight = 19.sp,
+                        color = c.textSecondary
+                    ),
+                    revealKey = "thought_inline_${block.startedAtMs}",
+                    isActivelyStreaming = isActivelyStreaming,
+                    pace = StreamingRevealPace.NORMAL,
                     modifier = Modifier.weight(1f)
                 )
             }

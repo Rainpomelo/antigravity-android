@@ -1,6 +1,9 @@
 package com.antigravity.mobile.ui.components
 
 import android.graphics.BlurMaskFilter
+import android.graphics.RenderEffect as PlatformRenderEffect
+import android.graphics.Shader
+import android.os.Build
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -12,6 +15,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -47,15 +51,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -444,15 +458,33 @@ fun AppleSpringDrawer(
     drawerContainerColor: Color,
     drawerCornerRadius: Dp = 28.dp,
     gesturesEnabled: Boolean = true,
+    floating: Boolean = false,
+    enableGlassBlur: Boolean = false,
+    backdropTickProvider: (() -> Long)? = null,
     drawerContent: @Composable () -> Unit,
     content: @Composable () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val skirtDp = 56.dp
+    val floatingMarginStartDp = 10.dp
+    val floatingVerticalMarginDp = 8.dp
     val drawerWidthPx = with(density) { drawerWidth.toPx() }.coerceAtLeast(1f)
     val skirtPx = with(density) { skirtDp.toPx() }
+    val floatingMarginStartPx = with(density) { floatingMarginStartDp.toPx() }
     val isDarkContainer = drawerContainerColor.luminance() < 0.5f
+
+    val useGlassDrawer = enableGlassBlur
+    val contentLayer = rememberGraphicsLayer()
+    var rootOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
+    var drawerOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
+    val drawerBlurPx = with(density) { 24.dp.toPx() }
+    val drawerBlurEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        remember(drawerBlurPx) {
+            PlatformRenderEffect.createBlurEffect(drawerBlurPx, drawerBlurPx, Shader.TileMode.CLAMP)
+                .asComposeRenderEffect()
+        }
+    } else null
 
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
@@ -491,10 +523,41 @@ fun AppleSpringDrawer(
     val p = drawerState.progress
     val drawerMounted = p > 0.002f || drawerState.isDragging
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (useGlassDrawer) {
+                    Modifier.onGloballyPositioned { coords ->
+                        rootOffsetInWindow = coords.positionInWindow()
+                    }
+                } else {
+                    Modifier
+                }
+            )
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .then(
+                    if (useGlassDrawer) {
+                        Modifier.drawWithContent {
+                            if (drawerMounted) {
+                                // Read tick while drawer is visible so live particles continue updating behind the glass
+                                @Suppress("UNUSED_EXPRESSION")
+                                backdropTickProvider?.invoke()
+                                contentLayer.record {
+                                    this@drawWithContent.drawContent()
+                                }
+                                drawLayer(contentLayer)
+                            } else {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
                 .graphicsLayer {
                     if (abs(p) > 0.0005f || drawerState.isDragging) {
                         translationX = drawerWidthPx * 0.16f * p
@@ -527,7 +590,7 @@ fun AppleSpringDrawer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.42f * p.coerceIn(0f, 1f)))
+                    .background(Color.Black.copy(alpha = (if (floating) 0.30f else 0.44f) * p.coerceIn(0f, 1f)))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -546,43 +609,239 @@ fun AppleSpringDrawer(
                     )
             )
 
-            Surface(
-                shape = RoundedCornerShape(topEnd = drawerCornerRadius, bottomEnd = drawerCornerRadius),
-                color = drawerContainerColor,
-                shadowElevation = 0.dp,
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .fillMaxHeight()
-                    .width(drawerWidth + skirtDp)
-                    .graphicsLayer {
-                        translationX = -skirtPx + (p - 1f) * drawerWidthPx
-                    }
-                    .applePopoverShadow(cornerRadius = drawerCornerRadius, isDark = isDarkContainer)
-                    .then(
-                        if (gesturesEnabled) {
-                            Modifier.draggable(
-                                orientation = Orientation.Horizontal,
-                                state = rememberDraggableState { snapDrag(it) },
-                                onDragStarted = { drawerState.isDragging = true },
-                                onDragStopped = { finishDrag(it) }
-                            )
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {}
-            ) {
+            if (floating) {
+                val drawerShape = RoundedCornerShape(drawerCornerRadius)
+                val cornerPx = with(density) { drawerCornerRadius.toPx() }
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = skirtDp)
+                        .align(Alignment.CenterStart)
+                        .fillMaxHeight()
                         .statusBarsPadding()
                         .navigationBarsPadding()
+                        .padding(
+                            start = floatingMarginStartDp,
+                            top = floatingVerticalMarginDp,
+                            bottom = floatingVerticalMarginDp
+                        )
+                        .width(drawerWidth)
+                        .graphicsLayer {
+                            translationX = if (p <= 1f) {
+                                (p - 1f) * (drawerWidthPx + floatingMarginStartPx)
+                            } else {
+                                (p - 1f) * drawerWidthPx * 0.38f
+                            }
+                        }
+                        .applePopoverShadow(cornerRadius = drawerCornerRadius, isDark = isDarkContainer)
+                        .then(
+                            if (gesturesEnabled) {
+                                Modifier.draggable(
+                                    orientation = Orientation.Horizontal,
+                                    state = rememberDraggableState { snapDrag(it) },
+                                    onDragStarted = { drawerState.isDragging = true },
+                                    onDragStopped = { finishDrag(it) }
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {}
+                        .onGloballyPositioned { coords ->
+                            drawerOffsetInWindow = coords.positionInWindow()
+                        }
+                        .clip(drawerShape)
                 ) {
+                    if (useGlassDrawer && drawerBlurEffect != null) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    renderEffect = drawerBlurEffect
+                                    clip = true
+                                    shape = drawerShape
+                                }
+                                .drawBehind {
+                                    @Suppress("UNUSED_EXPRESSION")
+                                    backdropTickProvider?.invoke()
+                                    val dx = rootOffsetInWindow.x - drawerOffsetInWindow.x
+                                    val dy = rootOffsetInWindow.y - drawerOffsetInWindow.y
+                                    translate(left = dx, top = dy) {
+                                        drawLayer(contentLayer)
+                                    }
+                                }
+                        )
+                    }
+                    // Frosted neutral body veil over live blur (derived from theme surface, zero blue cast)
+                    val veilColors = if (useGlassDrawer && drawerBlurEffect != null) {
+                        if (isDarkContainer) {
+                            listOf(
+                                drawerContainerColor.copy(alpha = 0.84f),
+                                drawerContainerColor.copy(alpha = 0.89f)
+                            )
+                        } else {
+                            listOf(
+                                drawerContainerColor.copy(alpha = 0.86f),
+                                drawerContainerColor.copy(alpha = 0.91f)
+                            )
+                        }
+                    } else {
+                        if (isDarkContainer) {
+                            listOf(
+                                drawerContainerColor.copy(alpha = 0.95f),
+                                drawerContainerColor.copy(alpha = 0.97f)
+                            )
+                        } else {
+                            listOf(
+                                drawerContainerColor.copy(alpha = 0.96f),
+                                drawerContainerColor.copy(alpha = 0.98f)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(Brush.verticalGradient(veilColors))
+                    )
+                    // 0.65dp 135-degree hairline specular rim
+                    Canvas(modifier = Modifier.matchParentSize()) {
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 1f || h <= 1f) return@Canvas
+                        val strokeW = 0.65.dp.toPx()
+                        val half = strokeW * 0.5f
+                        val rimColors = if (isDarkContainer) {
+                            listOf(
+                                Color.White.copy(alpha = 0.22f),
+                                Color.White.copy(alpha = 0.04f),
+                                Color.White.copy(alpha = 0.11f)
+                            )
+                        } else {
+                            listOf(
+                                Color.White.copy(alpha = 0.85f),
+                                Color(0x389EB0C8),
+                                Color.White.copy(alpha = 0.55f)
+                            )
+                        }
+                        drawRoundRect(
+                            brush = Brush.linearGradient(
+                                colors = rimColors,
+                                start = Offset.Zero,
+                                end = Offset(w, h)
+                            ),
+                            topLeft = Offset(half, half),
+                            size = Size((w - strokeW).coerceAtLeast(1f), (h - strokeW).coerceAtLeast(1f)),
+                            cornerRadius = CornerRadius((cornerPx - half).coerceAtLeast(0f), (cornerPx - half).coerceAtLeast(0f)),
+                            style = Stroke(width = strokeW)
+                        )
+                    }
                     drawerContent()
+                }
+            } else {
+                val drawerShape = RoundedCornerShape(topEnd = drawerCornerRadius, bottomEnd = drawerCornerRadius)
+                val cornerPx = with(density) { drawerCornerRadius.toPx() }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxHeight()
+                        .width(drawerWidth + skirtDp)
+                        .graphicsLayer {
+                            translationX = -skirtPx + (p - 1f) * drawerWidthPx
+                        }
+                        .applePopoverShadow(cornerRadius = drawerCornerRadius, isDark = isDarkContainer)
+                        .then(
+                            if (gesturesEnabled) {
+                                Modifier.draggable(
+                                    orientation = Orientation.Horizontal,
+                                    state = rememberDraggableState { snapDrag(it) },
+                                    onDragStarted = { drawerState.isDragging = true },
+                                    onDragStopped = { finishDrag(it) }
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {}
+                        .onGloballyPositioned { coords ->
+                            drawerOffsetInWindow = coords.positionInWindow()
+                        }
+                        .clip(drawerShape)
+                ) {
+                    if (useGlassDrawer && drawerBlurEffect != null) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    renderEffect = drawerBlurEffect
+                                    clip = true
+                                    shape = drawerShape
+                                }
+                                .drawBehind {
+                                    @Suppress("UNUSED_EXPRESSION")
+                                    backdropTickProvider?.invoke()
+                                    val dx = rootOffsetInWindow.x - drawerOffsetInWindow.x
+                                    val dy = rootOffsetInWindow.y - drawerOffsetInWindow.y
+                                    translate(left = dx, top = dy) {
+                                        drawLayer(contentLayer)
+                                    }
+                                }
+                        )
+                        val dockedVeil = if (isDarkContainer) {
+                            listOf(
+                                drawerContainerColor.copy(alpha = 0.90f),
+                                drawerContainerColor.copy(alpha = 0.94f)
+                            )
+                        } else {
+                            listOf(
+                                drawerContainerColor.copy(alpha = 0.92f),
+                                drawerContainerColor.copy(alpha = 0.96f)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .background(Brush.verticalGradient(dockedVeil))
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .background(drawerContainerColor)
+                        )
+                    }
+                    // Whisper 0.5dp hairline along the right edge & right corners only (no bright perimeter box)
+                    Canvas(modifier = Modifier.matchParentSize()) {
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 1f || h <= 1f) return@Canvas
+                        val strokeW = 0.5.dp.toPx()
+                        val bleedPx = 2.dp.toPx()
+                        val edgeColor = if (isDarkContainer) {
+                            Color.White.copy(alpha = 0.06f)
+                        } else {
+                            Color.Black.copy(alpha = 0.06f)
+                        }
+                        drawRoundRect(
+                            color = edgeColor,
+                            topLeft = Offset(-bleedPx, -bleedPx),
+                            size = Size(w + bleedPx - strokeW * 0.5f, h + bleedPx * 2f),
+                            cornerRadius = CornerRadius(cornerPx, cornerPx),
+                            style = Stroke(width = strokeW)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = skirtDp)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                    ) {
+                        drawerContent()
+                    }
                 }
             }
         }

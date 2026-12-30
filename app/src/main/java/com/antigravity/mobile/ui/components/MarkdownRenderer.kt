@@ -27,6 +27,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -54,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.ceil
 
 internal fun decodePercentEncodedUtf8(raw: String): String {
     if ('%' !in raw) return raw
@@ -800,6 +802,26 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
 
 private val LocalWebFilePreviewOpener = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
+private fun buildInlineAnnotated(
+    raw: String,
+    c: AgyColors,
+    context: Context,
+    baseFontSizeSp: Float,
+    previewController: MediaPreviewController?,
+    isEn: Boolean,
+    onOpenWebFile: ((String) -> Unit)?
+): AnnotatedString = buildAnnotatedString {
+    appendInlineFormatted(
+        raw = raw,
+        c = c,
+        context = context,
+        baseFontSizeSp = baseFontSizeSp,
+        previewController = previewController,
+        isEn = isEn,
+        onOpenWebFile = onOpenWebFile
+    )
+}
+
 @Composable
 private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedString {
     val c = agyColors()
@@ -808,29 +830,46 @@ private fun formatInline(raw: String, baseFontSizeSp: Float = 16f): AnnotatedStr
     val isEn = isAppEn()
     val onOpenWebFile = LocalWebFilePreviewOpener.current
     return remember(raw, c, baseFontSizeSp, previewController, isEn, onOpenWebFile) {
-        buildAnnotatedString {
-            appendInlineFormatted(
-                raw = raw,
-                c = c,
-                context = context,
-                baseFontSizeSp = baseFontSizeSp,
-                previewController = previewController,
-                isEn = isEn,
-                onOpenWebFile = onOpenWebFile
-            )
-        }
+        buildInlineAnnotated(
+            raw = raw,
+            c = c,
+            context = context,
+            baseFontSizeSp = baseFontSizeSp,
+            previewController = previewController,
+            isEn = isEn,
+            onOpenWebFile = onOpenWebFile
+        )
     }
 }
+
+private sealed class PrecomputedMdPayload {
+    object Empty : PrecomputedMdPayload()
+    data class Inline(val annotated: AnnotatedString, val defaultColor: Color) : PrecomputedMdPayload()
+    data class Quote(val lines: List<AnnotatedString>, val defaultColor: Color) : PrecomputedMdPayload()
+    data class RawCode(val length: Int) : PrecomputedMdPayload()
+    object VirtualFade : PrecomputedMdPayload()
+}
+
+private data class PreparedMdBlock(
+    val block: MdBlock,
+    val payload: PrecomputedMdPayload,
+    val startOffset: Int,
+    val length: Int
+)
 
 @Composable
 fun MarkdownText(
     text: String,
     modifier: Modifier = Modifier,
-    hiddenImagePaths: Set<String> = emptySet()
+    hiddenImagePaths: Set<String> = emptySet(),
+    isStreamingReveal: Boolean = false,
+    revealPace: StreamingRevealPace = StreamingRevealPace.NORMAL,
+    revealKey: Any = Unit
 ) {
     val c = agyColors()
     val context = LocalContext.current
     val previewController = LocalMediaPreviewState.current
+    val isEn = isAppEn()
     val scope = rememberCoroutineScope()
     var activeWebPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
     val openWebFile = remember(previewController, context, scope) {
@@ -885,9 +924,103 @@ fun MarkdownText(
         color = strongColor
     )
 
+    val useSmoothReveal = revealKey != Unit || isStreamingReveal
+    val preparedBlocks = remember(blocks, c, previewController, isEn, openWebFile, useSmoothReveal) {
+        if (!useSmoothReveal) {
+            emptyList()
+        } else {
+            var cursor = 0
+            blocks.mapIndexed { idx, block ->
+                val prev = blocks.getOrNull(idx - 1)
+                val prevNonBlank = if (prev is MdBlock.BlankLine) blocks.getOrNull(idx - 2) else prev
+                val isCurrHeader = isSectionHeader(block)
+                val payload: PrecomputedMdPayload
+                val len: Int
+                when (block) {
+                    MdBlock.BlankLine -> {
+                        payload = PrecomputedMdPayload.Empty
+                        len = 0
+                    }
+                    MdBlock.Divider, is MdBlock.InlineImage, is MdBlock.Table -> {
+                        payload = PrecomputedMdPayload.VirtualFade
+                        len = 4
+                    }
+                    is MdBlock.CodeBlock -> {
+                        len = block.code.length.coerceAtLeast(1)
+                        payload = PrecomputedMdPayload.RawCode(len)
+                    }
+                    is MdBlock.Heading -> {
+                        val sizeSp = when (block.level) {
+                            1 -> 18.5f
+                            2 -> 16.5f
+                            3 -> 15f
+                            else -> 14.5f
+                        }
+                        val ann = buildInlineAnnotated(block.text, c, context, sizeSp, previewController, isEn, openWebFile)
+                        payload = PrecomputedMdPayload.Inline(ann, strongColor)
+                        len = ann.length
+                    }
+                    is MdBlock.Quote -> {
+                        val qLines = block.lines.map { ql ->
+                            if (ql.isEmpty()) AnnotatedString("")
+                            else buildInlineAnnotated(ql, c, context, 14f, previewController, isEn, openWebFile)
+                        }
+                        payload = PrecomputedMdPayload.Quote(qLines, c.textSecondary)
+                        len = qLines.sumOf { it.length }
+                    }
+                    is MdBlock.BulletItem -> {
+                        val ann = buildInlineAnnotated(block.text, c, context, bodySizeSp, previewController, isEn, openWebFile)
+                        payload = PrecomputedMdPayload.Inline(ann, bodyColor)
+                        len = ann.length
+                    }
+                    is MdBlock.NumberedItem -> {
+                        val itemBaseSp = if (isCurrHeader) 15f else bodySizeSp
+                        val ann = buildInlineAnnotated(block.text, c, context, itemBaseSp, previewController, isEn, openWebFile)
+                        payload = PrecomputedMdPayload.Inline(ann, if (isCurrHeader) strongColor else bodyColor)
+                        len = ann.length
+                    }
+                    is MdBlock.TextLine -> {
+                        val baseSp = if (isCurrHeader) 15f else bodySizeSp
+                        val ann = buildInlineAnnotated(block.text, c, context, baseSp, previewController, isEn, openWebFile)
+                        payload = PrecomputedMdPayload.Inline(ann, if (isCurrHeader) strongColor else bodyColor)
+                        len = ann.length
+                    }
+                }
+                val entry = PreparedMdBlock(block = block, payload = payload, startOffset = cursor, length = len)
+                cursor += len
+                entry
+            }
+        }
+    }
+    val totalRenderedLen = if (useSmoothReveal) {
+        preparedBlocks.lastOrNull()?.let { it.startOffset + it.length } ?: 0
+    } else 0
+    val revealPos = if (useSmoothReveal) {
+        rememberSmoothRevealPosition(
+            revealKey = revealKey,
+            targetText = text,
+            renderedTotalLen = totalRenderedLen,
+            isActivelyStreaming = isStreamingReveal,
+            pace = revealPace,
+            animateFirstShortChunk = (revealPace == StreamingRevealPace.LIVE_VOICE)
+        )
+    } else {
+        Float.MAX_VALUE
+    }
+    val revealCeil = if (useSmoothReveal) ceil(revealPos).toInt() else Int.MAX_VALUE
+
     CompositionLocalProvider(LocalWebFilePreviewOpener provides openWebFile) {
     Column(modifier = modifier) {
         blocks.forEachIndexed { idx, block ->
+            val prepared = if (useSmoothReveal) preparedBlocks.getOrNull(idx) else null
+            if (prepared != null && prepared.length > 0 && prepared.startOffset >= revealCeil) {
+                return@forEachIndexed
+            }
+            val localReveal = if (prepared != null) revealPos - prepared.startOffset else Float.MAX_VALUE
+            val blockAlpha = if (prepared != null && localReveal < STREAM_FADE_WINDOW_CHARS) {
+                easeOutCubic((localReveal / STREAM_FADE_WINDOW_CHARS).coerceIn(0f, 1f))
+            } else 1f
+
             val prev = blocks.getOrNull(idx - 1)
             val hadBlankLine = prev is MdBlock.BlankLine
             val prevNonBlank = if (hadBlankLine) blocks.getOrNull(idx - 2) else prev
@@ -922,11 +1055,24 @@ fun MarkdownText(
                 MdBlock.Divider -> HorizontalDivider(
                     thickness = 0.6.dp,
                     color = c.border.copy(alpha = 0.72f),
-                    modifier = Modifier.padding(vertical = 3.dp)
+                    modifier = Modifier
+                        .padding(vertical = 3.dp)
+                        .graphicsLayer { alpha = blockAlpha }
                 )
-                is MdBlock.CodeBlock -> CodeBlockView(lang = block.lang, code = block.code)
-                is MdBlock.InlineImage -> InlineMarkdownImageCard(alt = block.alt, target = block.target)
-                is MdBlock.Table -> MarkdownTableView(headers = block.headers, rows = block.rows)
+                is MdBlock.CodeBlock -> {
+                    val codeText = if (prepared != null && localReveal < block.code.length) {
+                        block.code.substring(0, safeSliceLength(block.code, ceil(localReveal).toInt()))
+                    } else {
+                        block.code
+                    }
+                    CodeBlockView(lang = block.lang, code = codeText)
+                }
+                is MdBlock.InlineImage -> Box(modifier = Modifier.graphicsLayer { alpha = blockAlpha }) {
+                    InlineMarkdownImageCard(alt = block.alt, target = block.target)
+                }
+                is MdBlock.Table -> Box(modifier = Modifier.graphicsLayer { alpha = blockAlpha }) {
+                    MarkdownTableView(headers = block.headers, rows = block.rows)
+                }
                 is MdBlock.Heading -> {
                     val (sizeSp, lineSp, weight, letterSp) = when (block.level) {
                         1 -> Quad(18.5f, 26f, FontWeight.Bold, -0.2f)
@@ -934,8 +1080,13 @@ fun MarkdownText(
                         3 -> Quad(15f, 22.5f, FontWeight.SemiBold, 0f)
                         else -> Quad(14.5f, 22f, FontWeight.SemiBold, 0f)
                     }
+                    val renderedText = if (prepared != null && prepared.payload is PrecomputedMdPayload.Inline) {
+                        applyTrailingRevealFade(prepared.payload.annotated, localReveal, prepared.payload.defaultColor)
+                    } else {
+                        formatInline(block.text, baseFontSizeSp = sizeSp)
+                    }
                     MdInlineText(
-                        text = formatInline(block.text, baseFontSizeSp = sizeSp),
+                        text = renderedText,
                         style = TextStyle(
                             fontSize = sizeSp.sp,
                             lineHeight = lineSp.sp,
@@ -964,12 +1115,25 @@ fun MarkdownText(
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        block.lines.forEach { ql ->
+                        var innerCursor = 0
+                        val quotePayload = prepared?.payload as? PrecomputedMdPayload.Quote
+                        block.lines.forEachIndexed { qIdx, ql ->
                             if (ql.isEmpty()) {
                                 Spacer(Modifier.height(4.dp))
                             } else {
+                                val preAnn = quotePayload?.lines?.getOrNull(qIdx)
+                                val qLen = preAnn?.length ?: ql.length
+                                if (prepared != null && innerCursor >= localReveal) {
+                                    return@forEachIndexed
+                                }
+                                val qText = if (prepared != null && preAnn != null) {
+                                    applyTrailingRevealFade(preAnn, localReveal - innerCursor, quotePayload.defaultColor)
+                                } else {
+                                    formatInline(ql, baseFontSizeSp = 14f)
+                                }
+                                innerCursor += qLen
                                 MdInlineText(
-                                    text = formatInline(ql, baseFontSizeSp = 14f),
+                                    text = qText,
                                     style = bodyStyle.copy(
                                         fontSize = 14.sp,
                                         lineHeight = 21.5.sp,
@@ -988,6 +1152,11 @@ fun MarkdownText(
                     }
                     val bulletColor = if (block.depth == 0) c.textMuted else c.textMuted.copy(alpha = 0.8f)
                     val indentDp = (block.depth * 14).dp
+                    val renderedText = if (prepared != null && prepared.payload is PrecomputedMdPayload.Inline) {
+                        applyTrailingRevealFade(prepared.payload.annotated, localReveal, prepared.payload.defaultColor)
+                    } else {
+                        formatInline(block.text, baseFontSizeSp = bodySizeSp)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1002,7 +1171,7 @@ fun MarkdownText(
                             modifier = Modifier.width(13.dp)
                         )
                         MdInlineText(
-                            text = formatInline(block.text, baseFontSizeSp = bodySizeSp),
+                            text = renderedText,
                             style = bodyStyle,
                             modifier = Modifier.weight(1f)
                         )
@@ -1012,6 +1181,11 @@ fun MarkdownText(
                     val indentDp = (block.depth * 14).dp
                     val itemBaseSp = if (isCurrHeader) 15f else bodySizeSp
                     val itemLineSp = if (isCurrHeader) 22.sp else 22.5.sp
+                    val renderedText = if (prepared != null && prepared.payload is PrecomputedMdPayload.Inline) {
+                        applyTrailingRevealFade(prepared.payload.annotated, localReveal, prepared.payload.defaultColor)
+                    } else {
+                        formatInline(block.text, baseFontSizeSp = itemBaseSp)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1028,16 +1202,23 @@ fun MarkdownText(
                             modifier = Modifier.widthIn(min = 20.dp).padding(end = 4.dp)
                         )
                         MdInlineText(
-                            text = formatInline(block.text, baseFontSizeSp = itemBaseSp),
+                            text = renderedText,
                             style = if (isCurrHeader) sectionHeaderStyle else bodyStyle,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
-                is MdBlock.TextLine -> MdInlineText(
-                    text = formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 15f else bodySizeSp),
-                    style = if (isCurrHeader) sectionHeaderStyle else bodyStyle
-                )
+                is MdBlock.TextLine -> {
+                    val renderedText = if (prepared != null && prepared.payload is PrecomputedMdPayload.Inline) {
+                        applyTrailingRevealFade(prepared.payload.annotated, localReveal, prepared.payload.defaultColor)
+                    } else {
+                        formatInline(block.text, baseFontSizeSp = if (isCurrHeader) 15f else bodySizeSp)
+                    }
+                    MdInlineText(
+                        text = renderedText,
+                        style = if (isCurrHeader) sectionHeaderStyle else bodyStyle
+                    )
+                }
             }
         }
     }

@@ -157,6 +157,18 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("fast_control_direct_api_model", "") ?: ""
         set(value) = prefs.edit().putString("fast_control_direct_api_model", value.trim()).apply()
 
+    var liveVoiceFullDuplex: Boolean
+        get() = prefs.getBoolean("live_voice_full_duplex", true)
+        set(value) = prefs.edit().putBoolean("live_voice_full_duplex", value).apply()
+
+    var liveVoicePrewarm: Boolean
+        get() = prefs.getBoolean("live_voice_prewarm", true)
+        set(value) = prefs.edit().putBoolean("live_voice_prewarm", value).apply()
+
+    var liveVoiceSpeaker: String
+        get() = prefs.getString("live_voice_speaker", "Fola") ?: "Fola"
+        set(value) = prefs.edit().putString("live_voice_speaker", value.trim().ifEmpty { "Fola" }).apply()
+
     var showControlPointer: Boolean
         get() = prefs.getBoolean("show_control_pointer", true)
         set(value) = prefs.edit().putBoolean("show_control_pointer", value).apply()

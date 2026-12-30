@@ -41,6 +41,9 @@ class AgyEngineService : Service() {
     private var foregroundNotifId: Int = 0
     private var isOverlayOpen: Boolean = false
     private var capsuleDismissedThisBg: Boolean = false
+    private var liveVoiceAutoOpenedCapsule: Boolean = false
+    private var liveVoiceActive: Boolean = false
+    private var liveVoiceStatus: String = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -170,10 +173,23 @@ class AgyEngineService : Service() {
                 handleOverlayVisibilityChanged(visible)
                 return START_NOT_STICKY
             }
+            ACTION_LIVE_VOICE_STATE_CHANGED -> {
+                val active = intent.getBooleanExtra(EXTRA_LIVE_VOICE_ACTIVE, false)
+                val status = intent.getStringExtra(EXTRA_LIVE_VOICE_STATUS)?.ifBlank { null }.orEmpty()
+                handleLiveVoiceStateChanged(active, status)
+                return START_NOT_STICKY
+            }
+            ACTION_HANGUP_LIVE_VOICE -> {
+                onLiveVoiceHangupRequested?.invoke()
+                    ?: LiveVoiceSessionManager.stopSession(applicationContext)
+                return START_NOT_STICKY
+            }
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID)
-        if (!isMainActivityForeground && !isOverlayOpen) {
+        if (liveVoiceActive) {
+            postLiveVoiceNotification(liveVoiceStatus)
+        } else if (!isMainActivityForeground && !isOverlayOpen) {
             if (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled()) {
                 postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon)
             } else {
@@ -195,6 +211,10 @@ class AgyEngineService : Service() {
         hasUnviewedCompletedReply = false
         isOverlayOpen = false
         capsuleDismissedThisBg = false
+        liveVoiceAutoOpenedCapsule = false
+        liveVoiceActive = false
+        liveVoiceStatus = ""
+        runCatching { LiveVoiceSessionManager.shutdownStandby(applicationContext) }
         cancelAllForegroundNotifications()
         runCatching { AgyAccessibilityService.instance?.hideFloatingOverlay() }
         runCatching { LiveTaskStateHolder.clear() }
@@ -217,6 +237,9 @@ class AgyEngineService : Service() {
         liveRunning = false
         hasUnviewedCompletedReply = false
         capsuleDismissedThisBg = false
+        liveVoiceActive = false
+        liveVoiceStatus = ""
+        runCatching { LiveVoiceSessionManager.shutdownStandby(applicationContext) }
         cancelAllForegroundNotifications()
         phoneControlServer?.stop()
         phoneControlServer = null
@@ -260,7 +283,113 @@ class AgyEngineService : Service() {
     private fun isStandbyIslandMode(): Boolean =
         !liveRunning && !hasUnviewedCompletedReply && isAlwaysShowIslandEnabled()
 
+    private fun handleLiveVoiceStateChanged(active: Boolean, status: String) {
+        liveVoiceActive = active
+        if (status.isNotBlank()) {
+            liveVoiceStatus = status
+        }
+        if (active) {
+            if (liveVoiceStatus.isBlank()) {
+                liveVoiceStatus = AppI18n.tr("连接中", "Connecting")
+            }
+            postLiveVoiceNotification(liveVoiceStatus)
+        } else {
+            liveVoiceStatus = ""
+            val shouldAutoHideCapsule = liveVoiceAutoOpenedCapsule && !isAlwaysShowCapsuleEnabled()
+            liveVoiceAutoOpenedCapsule = false
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(LIVE_VOICE_NOTIF_ID)
+            if (shouldAutoHideCapsule && !isMainActivityForeground && isOverlayOpen) {
+                val hid = AgyAccessibilityService.instance?.hideFloatingOverlayIfCollapsed() == true
+                if (hid) {
+                    isOverlayOpen = false
+                    handleForegroundChanged(false)
+                    return
+                }
+            }
+            if (isMainActivityForeground || isOverlayOpen) {
+                cancelAllForegroundNotifications()
+            } else {
+                handleForegroundChanged(false)
+            }
+        }
+    }
+
+    private fun postLiveVoiceNotification(status: String) {
+        if (taskDismissed) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val openAppIntent = PendingIntent.getActivity(
+            this, 30,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val hangupIntent = PendingIntent.getService(
+            this, 31,
+            Intent(this, AgyEngineService::class.java).apply { action = ACTION_HANGUP_LIVE_VOICE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val detail = status.ifBlank { AppI18n.tr("通话中", "In call") }
+        val notif = Notification.Builder(this, LIVE_CHANNEL_ID)
+            .setContentTitle(AppI18n.tr("实时语音", "Live voice"))
+            .setContentText(detail)
+            .setSmallIcon(R.drawable.ic_stat_gemini_star)
+            .setColor(0xFF4285F4.toInt())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setContentIntent(openAppIntent)
+            .addAction(Notification.Action.Builder(null, AppI18n.tr("挂断", "Hang up"), hangupIntent).build())
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                }
+            }
+            .build()
+
+        if (!isInForegroundMode || foregroundNotifId != LIVE_VOICE_NOTIF_ID) {
+            val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            val promoted = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val fgsType = if (hasMicPerm) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    }
+                    startForeground(LIVE_VOICE_NOTIF_ID, notif, fgsType)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm) {
+                    startForeground(LIVE_VOICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                } else {
+                    startForeground(LIVE_VOICE_NOTIF_ID, notif)
+                }
+                isInForegroundMode = true
+                foregroundNotifId = LIVE_VOICE_NOTIF_ID
+                nm.cancel(LIVE_NOTIF_ID)
+                nm.cancel(KEEPALIVE_NOTIF_ID)
+            }
+            if (promoted.isSuccess) return
+            Log.w(TAG, "liveVoice startForeground(microphone) failed, falling back: ${promoted.exceptionOrNull()?.message}")
+            val fallback = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(LIVE_VOICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(LIVE_VOICE_NOTIF_ID, notif)
+                }
+                isInForegroundMode = true
+                foregroundNotifId = LIVE_VOICE_NOTIF_ID
+                nm.cancel(LIVE_NOTIF_ID)
+                nm.cancel(KEEPALIVE_NOTIF_ID)
+            }
+            if (fallback.isSuccess) return
+        }
+        runCatching { nm.notify(LIVE_VOICE_NOTIF_ID, notif) }
+    }
+
     private fun syncIdleIslandState() {
+        if (liveVoiceActive) return
         if (!liveRunning && !hasUnviewedCompletedReply) {
             when {
                 isMainActivityForeground || isOverlayOpen -> cancelAllForegroundNotifications()
@@ -273,12 +402,16 @@ class AgyEngineService : Service() {
     private fun handleOverlayVisibilityChanged(visible: Boolean) {
         if (visible) {
             isOverlayOpen = true
-            cancelAllForegroundNotifications()
+            if (!liveVoiceActive) {
+                cancelAllForegroundNotifications()
+            }
         } else {
             isOverlayOpen = false
+            liveVoiceAutoOpenedCapsule = false
             if (!isMainActivityForeground) {
                 capsuleDismissedThisBg = true
             }
+            if (liveVoiceActive) return
             if (!isMainActivityForeground && !taskDismissed) {
                 if (liveRunning || hasUnviewedCompletedReply || isAlwaysShowIslandEnabled()) {
                     postLiveTaskNotification(GeminiRainbowStarRenderer.staticIcon, suppressFloat = true)
@@ -294,9 +427,23 @@ class AgyEngineService : Service() {
             hasUnviewedCompletedReply = false
             isOverlayOpen = false
             capsuleDismissedThisBg = false
+            liveVoiceAutoOpenedCapsule = false
             AgyAccessibilityService.instance?.hideFloatingOverlay()
-            cancelAllForegroundNotifications()
+            if (!liveVoiceActive) {
+                cancelAllForegroundNotifications()
+            }
         } else if (!isOverlayOpen && !taskDismissed) {
+            if (liveVoiceActive) {
+                postLiveVoiceNotification(liveVoiceStatus)
+                if (!capsuleDismissedThisBg) {
+                    val shown = AgyAccessibilityService.instance?.showFloatingOverlay(startCollapsed = true) == true
+                    if (shown) {
+                        isOverlayOpen = true
+                        liveVoiceAutoOpenedCapsule = !isAlwaysShowCapsuleEnabled()
+                    }
+                }
+                return
+            }
             if (isAlwaysShowCapsuleEnabled() && !capsuleDismissedThisBg) {
                 val shown = AgyAccessibilityService.instance?.showFloatingOverlay(startCollapsed = true) == true
                 if (shown) {
@@ -339,6 +486,11 @@ class AgyEngineService : Service() {
         liveProgress = progress
         liveRunning = isRunning
 
+        if (liveVoiceActive) {
+            hasUnviewedCompletedReply = !isRunning && !isMainActivityForeground
+            return
+        }
+
         if (isMainActivityForeground) {
             hasUnviewedCompletedReply = false
             cancelLiveTaskNotification()
@@ -373,6 +525,7 @@ class AgyEngineService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(LIVE_NOTIF_ID)
         nm.cancel(KEEPALIVE_NOTIF_ID)
+        nm.cancel(LIVE_VOICE_NOTIF_ID)
         nm.cancel(NOTIF_ID)
     }
 
@@ -620,6 +773,7 @@ class AgyEngineService : Service() {
         private const val NOTIF_ID = 1001
         private const val LIVE_NOTIF_ID = 1002
         private const val KEEPALIVE_NOTIF_ID = 1003
+        private const val LIVE_VOICE_NOTIF_ID = 1004
         private const val PIC_KEY_STAR = "miui.focus.pic_star"
         private const val UPDATE_THROTTLE_MS = 1500L
 
@@ -636,6 +790,8 @@ class AgyEngineService : Service() {
         const val ACTION_SHOW_OVERLAY = "com.antigravity.mobile.ACTION_SHOW_OVERLAY"
         const val ACTION_HIDE_OVERLAY = "com.antigravity.mobile.ACTION_HIDE_OVERLAY"
         const val ACTION_OVERLAY_VISIBILITY_CHANGED = "com.antigravity.mobile.ACTION_OVERLAY_VISIBILITY_CHANGED"
+        const val ACTION_LIVE_VOICE_STATE_CHANGED = "com.antigravity.mobile.ACTION_LIVE_VOICE_STATE_CHANGED"
+        const val ACTION_HANGUP_LIVE_VOICE = "com.antigravity.mobile.ACTION_HANGUP_LIVE_VOICE"
 
         const val EXTRA_STATUS = "extra_status"
         const val EXTRA_SHORT_STATUS = "extra_short_status"
@@ -646,6 +802,8 @@ class AgyEngineService : Service() {
         const val EXTRA_IN_FOREGROUND = "extra_in_foreground"
         const val EXTRA_OVERLAY_VISIBLE = "extra_overlay_visible"
         const val EXTRA_PROMPT = "extra_prompt"
+        const val EXTRA_LIVE_VOICE_ACTIVE = "extra_live_voice_active"
+        const val EXTRA_LIVE_VOICE_STATUS = "extra_live_voice_status"
 
         @Volatile
         var isMainActivityForeground: Boolean = false
@@ -680,6 +838,61 @@ class AgyEngineService : Service() {
         var onTogglePinSessionRequested: ((String) -> Unit)? = null
         var onRenameSessionRequested: ((String, String) -> Unit)? = null
         var onDeleteSessionRequested: ((String) -> Unit)? = null
+        var onStartLiveVoiceRequested: (() -> Unit)? = null
+        var onStopLiveVoiceRequested: (() -> Unit)? = null
+        var onLiveVoiceHangupRequested: (() -> Unit)? = null
+        var onFocusLiveVoiceSessionRequested: (() -> Unit)? = null
+
+        fun requestFocusLiveVoiceSession() {
+            val cb = onFocusLiveVoiceSessionRequested ?: return
+            Handler(Looper.getMainLooper()).post { cb.invoke() }
+        }
+
+        fun setLiveVoiceActive(context: Context, active: Boolean, status: String = "") {
+            if (active && taskDismissed) return
+            val intent = Intent(context, AgyEngineService::class.java).apply {
+                action = ACTION_LIVE_VOICE_STATE_CHANGED
+                putExtra(EXTRA_LIVE_VOICE_ACTIVE, active)
+                putExtra(EXTRA_LIVE_VOICE_STATUS, status)
+            }
+            if (active) {
+                runCatching { context.startForegroundService(intent) }
+                    .onFailure { runCatching { context.startService(intent) } }
+            } else if (isServiceAlive) {
+                runCatching { context.startService(intent) }
+            }
+        }
+
+        fun updateLiveVoiceNotification(context: Context, status: String) {
+            if (!isServiceAlive || taskDismissed) return
+            val intent = Intent(context, AgyEngineService::class.java).apply {
+                action = ACTION_LIVE_VOICE_STATE_CHANGED
+                putExtra(EXTRA_LIVE_VOICE_ACTIVE, true)
+                putExtra(EXTRA_LIVE_VOICE_STATUS, status)
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun requestStartLiveVoiceFromOverlay(context: Context) {
+            val cb = onStartLiveVoiceRequested
+            if (cb != null) {
+                Handler(Looper.getMainLooper()).post { cb.invoke() }
+            } else {
+                LiveVoiceSessionManager.startSession(
+                    context = context.applicationContext,
+                    mode = AppPrefs(context).executionMode
+                )
+            }
+        }
+
+        fun requestStopLiveVoiceFromOverlay(context: Context) {
+            val cb = onStopLiveVoiceRequested
+            if (cb != null) {
+                Handler(Looper.getMainLooper()).post { cb.invoke() }
+            } else {
+                LiveVoiceSessionManager.stopSession(context.applicationContext)
+            }
+        }
 
         fun selectSessionFromOverlay(session: SessionSummary) {
             onSelectSessionRequested?.invoke(session)
