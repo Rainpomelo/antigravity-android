@@ -57,6 +57,141 @@ data class PlanItem(
     val priority: String = ""
 )
 
+data class PlanApprovalState(
+    val sessionId: String,
+    val summary: String = ""
+)
+
+data class QuotedSnippet(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val text: String,
+    val sourceRole: String = "assistant"
+)
+
+data class ParsedQuotedUserMessage(
+    val quotes: List<String>,
+    val body: String
+)
+
+data class SideQuestionState(
+    val isOpen: Boolean = false,
+    val tempSessionId: String? = null,
+    val selectedText: String = "",
+    val surroundingContext: String = "",
+    val messages: List<ChatMessage> = emptyList(),
+    val isStreaming: Boolean = false,
+    val configOptions: List<ConfigOption> = emptyList(),
+    val focusText: String = "",
+    val errorMessage: String? = null
+)
+
+private val LEADING_QUOTED_TEXT_REGEX = Regex(
+    """^\s*<quoted_text>\r?\n?([\s\S]*?)\r?\n?</quoted_text>\s*"""
+)
+private val LEADING_SIDE_QUESTION_REGEX = Regex(
+    """^\s*<side_question_context>([\s\S]*?)</side_question_context>\s*"""
+)
+private val HIGHLIGHTED_EXCERPT_REGEX = Regex(
+    """<highlighted_excerpt>\r?\n?([\s\S]*?)\r?\n?</highlighted_excerpt>"""
+)
+
+fun formatPromptWithQuotes(quotes: List<QuotedSnippet>, userText: String): String {
+    val cleanQuotes = quotes.map { it.text.trim() }.filter { it.isNotEmpty() }
+    val cleanBody = userText.trim()
+    if (cleanQuotes.isEmpty()) return userText
+    val quoteBlock = cleanQuotes.joinToString("\n") { q ->
+        "<quoted_text>\n$q\n</quoted_text>"
+    }
+    return if (cleanBody.isNotEmpty()) {
+        "$quoteBlock\n\n$cleanBody"
+    } else {
+        quoteBlock
+    }
+}
+
+fun formatSideQuestionFirstPrompt(
+    selectedText: String,
+    surroundingContext: String,
+    question: String
+): String {
+    val cleanSel = selectedText.trim()
+    val cleanCtx = surroundingContext.trim()
+    val cleanQ = question.trim()
+    val sb = StringBuilder()
+    sb.append("<side_question_context>\n")
+    sb.append("<highlighted_excerpt>\n")
+    sb.append(cleanSel)
+    sb.append("\n</highlighted_excerpt>\n")
+    if (cleanCtx.isNotEmpty() && cleanCtx != cleanSel) {
+        sb.append("<surrounding_message>\n")
+        sb.append(cleanCtx.take(2400))
+        sb.append("\n</surrounding_message>\n")
+    }
+    sb.append("</side_question_context>")
+    if (cleanQ.isNotEmpty()) {
+        sb.append("\n\n")
+        sb.append(cleanQ)
+    }
+    return sb.toString()
+}
+
+fun parseQuotedUserMessage(rawText: String): ParsedQuotedUserMessage {
+    if (!rawText.contains("<quoted_text>") && !rawText.contains("<side_question_context>")) {
+        return ParsedQuotedUserMessage(quotes = emptyList(), body = rawText)
+    }
+    var remaining = rawText
+    val quotes = mutableListOf<String>()
+    while (true) {
+        val qm = LEADING_QUOTED_TEXT_REGEX.find(remaining)
+        if (qm != null) {
+            val q = qm.groupValues[1].trim()
+            if (q.isNotEmpty()) quotes.add(q)
+            remaining = remaining.substring(qm.range.last + 1)
+            continue
+        }
+        val sm = LEADING_SIDE_QUESTION_REGEX.find(remaining)
+        if (sm != null) {
+            val inner = sm.groupValues[1]
+            val em = HIGHLIGHTED_EXCERPT_REGEX.find(inner)
+            val excerpt = em?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (excerpt.isNotEmpty()) quotes.add(excerpt)
+            remaining = remaining.substring(sm.range.last + 1)
+            continue
+        }
+        break
+    }
+    return if (quotes.isEmpty()) {
+        ParsedQuotedUserMessage(quotes = emptyList(), body = rawText)
+    } else {
+        ParsedQuotedUserMessage(quotes = quotes, body = remaining.trim())
+    }
+}
+
+fun normalizePlanStepStatus(raw: String): String {
+    return when (raw.trim().lowercase(java.util.Locale.ROOT).replace('-', '_').replace(' ', '_')) {
+        "done", "completed" -> "completed"
+        "in_progress", "inprogress", "running", "active" -> "in_progress"
+        "skipped", "cancelled", "canceled" -> "skipped"
+        "failed", "error" -> "failed"
+        else -> "pending"
+    }
+}
+
+internal fun upsertPlanBlockInBlocks(
+    blocks: List<AssistantBlock>,
+    items: List<PlanItem>
+): List<AssistantBlock> {
+    val normalized = items.map { it.copy(status = normalizePlanStepStatus(it.status)) }
+    val mutable = blocks.toMutableList()
+    val idx = mutable.indexOfLast { it is AssistantBlock.PlanBlock }
+    if (idx >= 0) {
+        mutable[idx] = AssistantBlock.PlanBlock(normalized)
+    } else {
+        mutable.add(AssistantBlock.PlanBlock(normalized))
+    }
+    return mutable
+}
+
 sealed class AssistantBlock {
     data class ThoughtBlock(
         val text: String,
@@ -335,6 +470,8 @@ sealed class AcpEvent {
         val block: AssistantBlock.ToolCallBlock
     ) : AcpEvent()
     data class PlanEvent(val sessionId: String, val items: List<PlanItem>) : AcpEvent()
+    data class FocusUpdated(val sessionId: String, val focus: String) : AcpEvent()
+    data class PlanApprovalRequested(val sessionId: String, val summary: String = "") : AcpEvent()
     data class CommandsUpdated(val sessionId: String, val commands: List<SlashCommand>) : AcpEvent()
     data class ConfigOptionsUpdated(val sessionId: String, val options: List<ConfigOption>) : AcpEvent()
     data class ModeUpdated(val sessionId: String, val modeId: String) : AcpEvent()

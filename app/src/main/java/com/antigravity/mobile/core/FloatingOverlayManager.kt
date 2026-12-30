@@ -137,6 +137,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
@@ -156,6 +157,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -171,18 +173,34 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.antigravity.mobile.MainActivity
 import com.antigravity.mobile.ui.components.AnimatedCaretTextField
 import com.antigravity.mobile.ui.components.AssistantMessageCard
+import com.antigravity.mobile.ui.components.ComposerQuoteStrip
+import com.antigravity.mobile.ui.components.ElicitationComposerCard
 import com.antigravity.mobile.ui.components.GeminiSparkleIcon
 import com.antigravity.mobile.ui.components.HyperSoftGlassSurface
+import com.antigravity.mobile.ui.components.LocalSelectionToolbarHost
+import com.antigravity.mobile.ui.components.PlanApprovalCard
+import com.antigravity.mobile.ui.components.PlanModeBanner
+import com.antigravity.mobile.ui.components.SelectionToolbarOverlayLayer
+import com.antigravity.mobile.ui.components.SelectionToolbarOverlayState
+import com.antigravity.mobile.ui.components.SessionStatusIndicator
 import com.antigravity.mobile.ui.components.SoftGlassBackdropState
+import com.antigravity.mobile.ui.components.SshConfirmCardContent
+import com.antigravity.mobile.ui.components.UiForegroundGuard
 import com.antigravity.mobile.ui.components.UserMessageBubble
 import com.antigravity.mobile.ui.components.appleSpringPress
+import com.antigravity.mobile.ui.components.extractActiveSlashToken
 import com.antigravity.mobile.ui.components.rememberSoftGlassBackdropState
 import com.antigravity.mobile.ui.components.softGlassBackdropSource
 import com.antigravity.mobile.ui.components.softGlassBackdropSourceWithMask
 import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.AntigravityTheme
 import com.antigravity.mobile.ui.theme.agyColors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -210,6 +228,35 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val prefs = AppPrefs(service)
+    private val sshConfirmWatcherScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var autoShownForSshConfirm = false
+
+    init {
+        // When a high-risk SSH confirmation arrives while MainActivity is backgrounded,
+        // automatically surface (or expand) the floating overlay so the prompt is never stranded invisible.
+        sshConfirmWatcherScope.launch {
+            combine(
+                SshConfirmBridge.pendingRequest,
+                UiForegroundGuard.isMainScreenForeground
+            ) { req, mainFg -> req to mainFg }
+                .distinctUntilChanged()
+                .collect { (req, mainFg) ->
+                    if (req != null && !mainFg) {
+                        if (!isShowing || isDismissing) {
+                            autoShownForSshConfirm = true
+                            show(startCollapsed = false)
+                        } else if (overlayState.value == OverlayDisplayState.COLLAPSED_PILL) {
+                            transitionOverlayState(OverlayDisplayState.EXPANDED)
+                        }
+                    } else if (req == null && autoShownForSshConfirm) {
+                        autoShownForSshConfirm = false
+                        if (isShowing && !isDismissing && !prefs.alwaysShowFloatingCapsule) {
+                            hideAnimated()
+                        }
+                    }
+                }
+        }
+    }
 
     private var rootView: FrameLayout? = null
     private var composeView: ComposeView? = null
@@ -378,11 +425,17 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             AppI18n.apply(prefs.appLanguage)
             if (isShowing && !isDismissing) {
                 visibleState.value = true
+                if (!startCollapsed && overlayState.value == OverlayDisplayState.COLLAPSED_PILL) {
+                    transitionOverlayState(OverlayDisplayState.EXPANDED)
+                }
                 return@post
             }
             if (isShowing && isDismissing) {
                 isDismissing = false
                 visibleState.value = true
+                if (!startCollapsed && overlayState.value == OverlayDisplayState.COLLAPSED_PILL) {
+                    transitionOverlayState(OverlayDisplayState.EXPANDED)
+                }
                 publishBounds()
                 return@post
             }
@@ -628,6 +681,11 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
 
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    val sshReq = SshConfirmBridge.pendingRequest.value
+                    if (sshReq != null && !UiForegroundGuard.isMainScreenForeground.value) {
+                        SshConfirmBridge.resolve(sshReq.id, false)
+                        return true
+                    }
                     if (dismissActiveInCardPopup()) {
                         return true
                     }
@@ -642,6 +700,9 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 if (event.action == MotionEvent.ACTION_OUTSIDE) {
                     if (dismissActiveInCardPopup()) {
+                        return true
+                    }
+                    if (hasActiveOverlaySshConfirm()) {
                         return true
                     }
                     if (keyboardFocusState.value) {
@@ -906,6 +967,7 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
     }
 
     fun hideImmediate() {
+        sshConfirmWatcherScope.cancel()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             removeViewImmediate()
         } else {
@@ -1050,11 +1112,15 @@ class FloatingOverlayManager(private val service: AccessibilityService) {
         expandSettleRunnable = null
     }
 
+    private fun hasActiveOverlaySshConfirm(): Boolean =
+        SshConfirmBridge.pendingRequest.value != null && !UiForegroundGuard.isMainScreenForeground.value
+
     private fun hasOpenInCardPopup(): Boolean =
         deleteTargetSessionState.value != null ||
             renameTargetSessionState.value != null ||
             actionSheetSessionState.value != null ||
-            showAttachMenuState.value
+            showAttachMenuState.value ||
+            hasActiveOverlaySshConfirm()
 
     private fun clearAllInCardPopups(releaseKeyboardFocus: Boolean = true) {
         val hadRename = renameTargetSessionState.value != null
@@ -3310,6 +3376,8 @@ private fun FloatingOverlayCardRoot(
     onDeleteSession: (String) -> Unit
 ) {
     val snap by LiveTaskStateHolder.state.collectAsStateWithLifecycle()
+    val pendingSshConfirm by SshConfirmBridge.pendingRequest.collectAsStateWithLifecycle()
+    val isMainForeground by UiForegroundGuard.isMainScreenForeground.collectAsStateWithLifecycle()
     val appLang by AppI18n.languageFlow.collectAsStateWithLifecycle()
     val isRecording by AudioCaptureHelper.isRecording.collectAsStateWithLifecycle()
     val elapsedMs by AudioCaptureHelper.elapsedMs.collectAsStateWithLifecycle()
@@ -3328,6 +3396,38 @@ private fun FloatingOverlayCardRoot(
 
     var dragCancelVoice by remember { mutableStateOf(false) }
     var draftText by draftTextState
+    var draftFieldValue by remember {
+        mutableStateOf(TextFieldValue(draftText, TextRange(draftText.length)))
+    }
+    LaunchedEffect(draftText) {
+        if (draftFieldValue.text != draftText) {
+            draftFieldValue = TextFieldValue(draftText, TextRange(draftText.length))
+        }
+    }
+    val activeSlashToken = remember(draftFieldValue, keyboardMode) {
+        if (!keyboardMode) null else extractActiveSlashToken(draftFieldValue)
+    }
+    val filteredSlashCommands = remember(activeSlashToken, snap.slashCommands) {
+        val token = activeSlashToken ?: return@remember emptyList()
+        val q = token.query
+        snap.slashCommands.filter {
+            q.isEmpty() ||
+                it.name.contains(q, ignoreCase = true) ||
+                it.description.contains(q, ignoreCase = true)
+        }
+    }
+    var cachedOverlayElicitation by remember { mutableStateOf<ElicitationRequest?>(null) }
+    LaunchedEffect(snap.pendingElicitation) {
+        if (snap.pendingElicitation != null) cachedOverlayElicitation = snap.pendingElicitation
+    }
+    var cachedOverlayPlanApproval by remember { mutableStateOf<PlanApprovalState?>(null) }
+    LaunchedEffect(snap.pendingPlanApproval) {
+        if (snap.pendingPlanApproval != null) cachedOverlayPlanApproval = snap.pendingPlanApproval
+    }
+    var cachedOverlaySshConfirm by remember { mutableStateOf<SshConfirmRequest?>(null) }
+    LaunchedEffect(pendingSshConfirm) {
+        if (pendingSshConfirm != null) cachedOverlaySshConfirm = pendingSshConfirm
+    }
     var showAttachMenu by showAttachMenuState
     var actionSheetSession by actionSheetSessionState
     var cachedActionSession by remember { mutableStateOf<SessionSummary?>(null) }
@@ -3349,6 +3449,12 @@ private fun FloatingOverlayCardRoot(
     var userInteractedScroll by remember { mutableStateOf(false) }
     var lastUserMsgId by remember {
         mutableStateOf(snap.messages.lastOrNull { it is ChatMessage.UserMessage }?.id)
+    }
+
+    LaunchedEffect(pendingSshConfirm?.id, isMainForeground, isPill, visible) {
+        if (visible && isPill && pendingSshConfirm != null && !isMainForeground) {
+            onDisplayStateChange(OverlayDisplayState.EXPANDED)
+        }
     }
 
     LaunchedEffect(isPill, visible) {
@@ -3507,7 +3613,7 @@ private fun FloatingOverlayCardRoot(
 
     fun submitTypedText() {
         val clean = draftText.trim()
-        if (clean.isEmpty() && snap.attachedImages.isEmpty() && snap.attachedFiles.isEmpty()) return
+        if (clean.isEmpty() && snap.attachedImages.isEmpty() && snap.attachedFiles.isEmpty() && snap.quotedSnippets.isEmpty()) return
         draftText = ""
         showAttachMenu = false
         followBottom = true
@@ -3730,6 +3836,7 @@ private fun FloatingOverlayCardRoot(
                 SmoothRoundedCornerShape(animatedCornerDp, animatedCornerSmoothing)
             }
             val overlayGlassBackdrop = rememberSoftGlassBackdropState()
+            val overlaySelectionToolbarHost = remember { SelectionToolbarOverlayState() }
             val wantsCrossBlur = crossWindowBlurEnabled && visible && !isExpandingToFull &&
                 (isExpanded || fillWindowHeight || morphProgress > 0.005f)
             val targetCrossBlurPx = if (wantsCrossBlur) with(density) { 22.dp.toPx().roundToInt() } else 0
@@ -4090,7 +4197,15 @@ private fun FloatingOverlayCardRoot(
                             if (snap.messages.isNotEmpty()) {
                                 cachedChatMessages = snap.messages
                             }
+                            val hasOverlayPromptCard = snap.pendingElicitation != null || snap.pendingPlanApproval != null
+                            val effectiveChatMaxHeightDp = if (hasOverlayPromptCard) {
+                                (chatMaxHeightDp * 0.54f).coerceAtLeast(104f)
+                            } else {
+                                chatMaxHeightDp
+                            }
                             Box(modifier = Modifier.fillMaxWidth()) {
+                            CompositionLocalProvider(LocalSelectionToolbarHost provides overlaySelectionToolbarHost) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
                             Box(modifier = Modifier.fillMaxWidth()) {
                             AnimatedContent(
                                 targetState = bodyPageState,
@@ -4126,10 +4241,13 @@ private fun FloatingOverlayCardRoot(
                                         LazyColumn(
                                             state = listState,
                                             verticalArrangement = Arrangement.spacedBy(10.dp),
-                                            contentPadding = PaddingValues(top = 6.dp, bottom = bottomDeckHeightDp + 16.dp),
+                                            contentPadding = PaddingValues(
+                                                top = 6.dp,
+                                                bottom = if (hasOverlayPromptCard) 8.dp else bottomDeckHeightDp + 16.dp
+                                            ),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .heightIn(min = 84.dp, max = chatMaxHeightDp.dp)
+                                                .heightIn(min = 84.dp, max = effectiveChatMaxHeightDp.dp)
                                                 .onGloballyPositioned { coords ->
                                                     if (coords.size.height > 0 && pageState == bodyPageState) {
                                                         lastStableBodyHeightPx = coords.size.height
@@ -4141,20 +4259,32 @@ private fun FloatingOverlayCardRoot(
                                                         Modifier.softGlassBackdropSourceWithMask(overlayGlassBackdrop) {
                                                             val h = size.height.coerceAtLeast(1f)
                                                             val topFrac = (18.dp.toPx() / h).coerceIn(0f, 0.25f)
-                                                            val deckPx = if (bottomDeckHeightPx > 0) bottomDeckHeightPx.toFloat() else 46.dp.toPx()
+                                                            val rawDeckPx = if (bottomDeckHeightPx > 0) bottomDeckHeightPx.toFloat() else 46.dp.toPx()
+                                                            val deckPx = if (hasOverlayPromptCard) 0f else rawDeckPx.coerceAtMost(h * 0.45f)
                                                             val fadeStart = ((h - deckPx - 14.dp.toPx()) / h).coerceIn(topFrac + 0.05f, 0.94f)
                                                             val fadeEnd = ((h - deckPx + 4.dp.toPx()) / h).coerceIn(fadeStart, 1f)
                                                             val edgeTop = Color.Black.copy(alpha = 1f - 0.88f * topFadeAlpha)
-                                                            drawRect(
-                                                                brush = Brush.verticalGradient(
-                                                                    0f to edgeTop,
-                                                                    topFrac to Color.Black,
-                                                                    fadeStart to Color.Black,
-                                                                    fadeEnd to Color.Transparent,
-                                                                    1f to Color.Transparent
-                                                                ),
-                                                                blendMode = BlendMode.DstIn
-                                                            )
+                                                            if (hasOverlayPromptCard) {
+                                                                drawRect(
+                                                                    brush = Brush.verticalGradient(
+                                                                        0f to edgeTop,
+                                                                        topFrac to Color.Black,
+                                                                        1f to Color.Black
+                                                                    ),
+                                                                    blendMode = BlendMode.DstIn
+                                                                )
+                                                            } else {
+                                                                drawRect(
+                                                                    brush = Brush.verticalGradient(
+                                                                        0f to edgeTop,
+                                                                        topFrac to Color.Black,
+                                                                        fadeStart to Color.Black,
+                                                                        fadeEnd to Color.Transparent,
+                                                                        1f to Color.Transparent
+                                                                    ),
+                                                                    blendMode = BlendMode.DstIn
+                                                                )
+                                                            }
                                                         }
                                                     } else {
                                                         Modifier
@@ -4166,7 +4296,15 @@ private fun FloatingOverlayCardRoot(
                                         ) {
                                             items(displayMessages, key = { it.id }) { msg ->
                                                 when (msg) {
-                                                    is ChatMessage.UserMessage -> UserMessageBubble(msg = msg)
+                                                    is ChatMessage.UserMessage -> UserMessageBubble(
+                                                        msg = msg,
+                                                        onQuote = { text ->
+                                                            AgyEngineService.addQuotedSnippetFromOverlay(text, "user")
+                                                            onKeyboardModeChange(true)
+                                                            onKeyboardFocusChange(true)
+                                                        },
+                                                        onSideAsk = null
+                                                    )
                                                     is ChatMessage.AssistantMessage -> AssistantMessageCard(
                                                         msg = msg,
                                                         canRetry = false,
@@ -4176,7 +4314,15 @@ private fun FloatingOverlayCardRoot(
                                                         showActionRow = false,
                                                         executionMode = snap.executionMode,
                                                         sessionId = snap.currentSessionId,
-                                                        isLiveStreamingVoice = isLiveVoiceActive && msg.id == lastAssistantId
+                                                        isLiveStreamingVoice = isLiveVoiceActive && msg.id == lastAssistantId,
+                                                        liveFocusText = if (msg.id == lastAssistantId && msg.isStreaming) snap.focusText else "",
+                                                        fallbackPlanItems = if (msg.id == lastAssistantId) snap.planItems else emptyList(),
+                                                        onQuote = { text ->
+                                                            AgyEngineService.addQuotedSnippetFromOverlay(text, "assistant")
+                                                            onKeyboardModeChange(true)
+                                                            onKeyboardFocusChange(true)
+                                                        },
+                                                        onSideAsk = null
                                                     )
                                                 }
                                             }
@@ -4275,7 +4421,8 @@ private fun FloatingOverlayCardRoot(
                                                                 Modifier.softGlassBackdropSourceWithMask(overlayGlassBackdrop) {
                                                                     val h = size.height.coerceAtLeast(1f)
                                                                     val topFrac = (18.dp.toPx() / h).coerceIn(0f, 0.25f)
-                                                                    val deckPx = if (bottomDeckHeightPx > 0) bottomDeckHeightPx.toFloat() else 46.dp.toPx()
+                                                                    val rawDeckPx = if (bottomDeckHeightPx > 0) bottomDeckHeightPx.toFloat() else 46.dp.toPx()
+                                                                    val deckPx = if (hasOverlayPromptCard) 0f else rawDeckPx.coerceAtMost(h * 0.45f)
                                                                     val fadeStart = ((h - deckPx - 14.dp.toPx()) / h).coerceIn(topFrac + 0.05f, 0.94f)
                                                                     val fadeEnd = ((h - deckPx + 4.dp.toPx()) / h).coerceIn(fadeStart, 1f)
                                                                     val edgeTop = Color.Black.copy(alpha = 1f - 0.88f * pickerTopFade)
@@ -4301,6 +4448,9 @@ private fun FloatingOverlayCardRoot(
                                                             dirName.takeIf { it.isNotBlank() },
                                                             session.updatedAt?.take(16)?.replace('T', ' ')?.takeIf { it.isNotBlank() }
                                                         ).joinToString(" · ")
+                                                        val isSessionLiveVoice = session.sessionId in snap.liveVoiceSessionIds
+                                                        val isSessionRunning = session.sessionId in snap.runningSessionIds
+                                                        val isSessionUnreadCompleted = session.sessionId in snap.unreadCompletedSessionIds
                                                         Row(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
@@ -4370,6 +4520,11 @@ private fun FloatingOverlayCardRoot(
                                                                     )
                                                                 }
                                                             }
+                                                            SessionStatusIndicator(
+                                                                isLiveVoice = isSessionLiveVoice,
+                                                                isRunning = isSessionRunning,
+                                                                isUnreadCompleted = isSessionUnreadCompleted
+                                                            )
                                                         }
                                                     }
                                                 }
@@ -4379,6 +4534,72 @@ private fun FloatingOverlayCardRoot(
                                 }
                             }
                             }
+                            // Plan approval & /grill-me elicitation cards positioned cleanly below chat & above bottom deck
+                            AnimatedVisibility(
+                                visible = snap.pendingPlanApproval != null,
+                                enter = expandVertically(
+                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                    expandFrom = Alignment.Top,
+                                    clip = true
+                                ) + fadeIn(tween(150)),
+                                exit = shrinkVertically(
+                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                    shrinkTowards = Alignment.Top,
+                                    clip = true
+                                ) + fadeOut(tween(110))
+                            ) {
+                                val activeApproval = snap.pendingPlanApproval ?: cachedOverlayPlanApproval
+                                activeApproval?.let { approval ->
+                                    PlanApprovalCard(
+                                        summary = approval.summary,
+                                        compact = true,
+                                        onApprove = { AgyEngineService.approvePlanFromOverlay() },
+                                        onRevise = { AgyEngineService.dismissPlanApprovalFromOverlay() },
+                                        modifier = Modifier.padding(top = 6.dp)
+                                    )
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = snap.pendingElicitation != null,
+                                enter = expandVertically(
+                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                    expandFrom = Alignment.Top,
+                                    clip = true
+                                ) + fadeIn(tween(150)),
+                                exit = shrinkVertically(
+                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                    shrinkTowards = Alignment.Top,
+                                    clip = true
+                                ) + fadeOut(tween(110))
+                            ) {
+                                val activeReq = snap.pendingElicitation ?: cachedOverlayElicitation
+                                activeReq?.let { req ->
+                                    ElicitationComposerCard(
+                                        req = req,
+                                        compact = true,
+                                        textInputFocusable = keyboardFocused,
+                                        onRequestTextInputFocus = { onKeyboardFocusChange(true) },
+                                        onSubmit = { content ->
+                                            onKeyboardFocusChange(false)
+                                            AgyEngineService.respondElicitationFromOverlay(req.rpcId, "accept", content)
+                                        },
+                                        onCancel = {
+                                            onKeyboardFocusChange(false)
+                                            AgyEngineService.respondElicitationFromOverlay(req.rpcId, "cancel", emptyMap())
+                                        },
+                                        backdrop = overlayGlassBackdrop,
+                                        isDark = isDark,
+                                        baseBg = c.surface,
+                                        transparentBackdrop = true,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                            }
+                            if (hasOverlayPromptCard) {
+                                Spacer(Modifier.height(bottomDeckHeightDp + 8.dp))
+                            }
+                            }
+                            }
                             // Floating Liquid Glass bottom deck over scrolling chat/session backdrop
                             Column(
                                 modifier = Modifier
@@ -4386,6 +4607,156 @@ private fun FloatingOverlayCardRoot(
                                     .fillMaxWidth()
                                     .onSizeChanged { bottomDeckHeightPx = it.height }
                             ) {
+                    // Slash command auto-popup above the floating input bar when typing /
+                    AnimatedVisibility(
+                        visible = keyboardMode && filteredSlashCommands.isNotEmpty(),
+                        enter = expandVertically(
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            expandFrom = Alignment.Top,
+                            clip = true
+                        ) + fadeIn(tween(140)),
+                        exit = shrinkVertically(
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            shrinkTowards = Alignment.Top,
+                            clip = true
+                        ) + fadeOut(tween(100))
+                    ) {
+                        val overlaySlashState = rememberLazyListState()
+                        val oSlashTopFade by animateFloatAsState(
+                            targetValue = if (overlaySlashState.canScrollBackward) 1f else 0f,
+                            animationSpec = tween(140),
+                            label = "overlaySlashTopFade"
+                        )
+                        val oSlashBotFade by animateFloatAsState(
+                            targetValue = if (overlaySlashState.canScrollForward) 1f else 0f,
+                            animationSpec = tween(140),
+                            label = "overlaySlashBotFade"
+                        )
+                        HyperSoftGlassSurface(
+                            backdrop = overlayGlassBackdrop,
+                            isDark = isDark,
+                            baseBg = c.surface,
+                            shape = RoundedCornerShape(16.dp),
+                            cornerRadiusDp = 16.dp,
+                            blurRadiusDp = 7.5.dp,
+                            bodyVeilBoost = if (isDark) 0.16f else 0.18f,
+                            transparentBackdrop = true,
+                            lensRefraction = 0.18f,
+                            showAmbientShadow = false,
+                            contentAlignment = Alignment.TopStart,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            LazyColumn(
+                                state = overlaySlashState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 136.dp)
+                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                    .drawWithContent {
+                                        drawContent()
+                                        val h = size.height
+                                        if (h > 4f) {
+                                            val fadePx = 14.dp.toPx().coerceAtMost(h * 0.28f)
+                                            if (oSlashTopFade > 0.01f) {
+                                                drawRect(
+                                                    brush = Brush.verticalGradient(
+                                                        listOf(Color.Black.copy(alpha = 1f - oSlashTopFade), Color.Black),
+                                                        startY = 0f,
+                                                        endY = fadePx
+                                                    ),
+                                                    topLeft = Offset.Zero,
+                                                    size = Size(size.width, fadePx),
+                                                    blendMode = BlendMode.DstIn
+                                                )
+                                            }
+                                            if (oSlashBotFade > 0.01f) {
+                                                drawRect(
+                                                    brush = Brush.verticalGradient(
+                                                        listOf(Color.Black, Color.Black.copy(alpha = 1f - oSlashBotFade)),
+                                                        startY = h - fadePx,
+                                                        endY = h
+                                                    ),
+                                                    topLeft = Offset(0f, h - fadePx),
+                                                    size = Size(size.width, fadePx),
+                                                    blendMode = BlendMode.DstIn
+                                                )
+                                            }
+                                        }
+                                    }
+                            ) {
+                                items(filteredSlashCommands) { cmd ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                val token = activeSlashToken
+                                                if (token != null) {
+                                                    val cur = draftFieldValue.text
+                                                    val safeStart = token.startIndex.coerceIn(0, cur.length)
+                                                    val safeEnd = token.endIndex.coerceIn(safeStart, cur.length)
+                                                    val prefix = cur.substring(0, safeStart)
+                                                    val suffix = cur.substring(safeEnd)
+                                                    val insertion = if (suffix.isNotEmpty() && suffix[0].isWhitespace()) {
+                                                        "/${cmd.name}"
+                                                    } else {
+                                                        "/${cmd.name} "
+                                                    }
+                                                    val next = prefix + insertion + suffix
+                                                    val nextCursor = prefix.length + insertion.length
+                                                    draftFieldValue = TextFieldValue(next, TextRange(nextCursor))
+                                                    draftText = next
+                                                } else {
+                                                    val next = "/${cmd.name} "
+                                                    draftFieldValue = TextFieldValue(next, TextRange(next.length))
+                                                    draftText = next
+                                                }
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 8.5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "/${cmd.name}",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = c.accent
+                                        )
+                                        Text(
+                                            text = cmd.description,
+                                            fontSize = 11.5.sp,
+                                            color = c.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Minimal /plan mode indicator bar right above the composer
+                    AnimatedVisibility(
+                        visible = snap.currentModeId.contains("plan", ignoreCase = true),
+                        enter = expandVertically(
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            expandFrom = Alignment.Top,
+                            clip = true
+                        ) + fadeIn(tween(150)),
+                        exit = shrinkVertically(
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            shrinkTowards = Alignment.Top,
+                            clip = true
+                        ) + fadeOut(tween(110))
+                    ) {
+                        PlanModeBanner(
+                            compact = true,
+                            onExit = { AgyEngineService.exitPlanModeFromOverlay() },
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                    }
                     // Only show the rare non-Gemini voice warning; no mic/send status text rows.
                     if (isNonGemini) {
                         Spacer(Modifier.height(8.dp))
@@ -4401,6 +4772,13 @@ private fun FloatingOverlayCardRoot(
                             modifier = Modifier.padding(start = 4.dp)
                         )
                     }
+
+                    ComposerQuoteStrip(
+                        quotes = snap.quotedSnippets,
+                        onRemove = { AgyEngineService.removeQuotedSnippetFromOverlay(it) },
+                        compact = true,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
 
                     // Attached media thumbnails (synced with MainViewModel)
                     if (snap.attachedImages.isNotEmpty() || snap.attachedFiles.isNotEmpty()) {
@@ -4474,15 +4852,13 @@ private fun FloatingOverlayCardRoot(
                         visible = showAttachMenu,
                         enter = expandVertically(
                             expandFrom = Alignment.Top,
-                            animationSpec = spring(
-                                dampingRatio = 0.84f,
-                                stiffness = 380f,
-                                visibilityThreshold = androidx.compose.ui.unit.IntSize(2, 2)
-                            )
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            clip = true
                         ) + fadeIn(tween(140, easing = AgyMotion.StrongEaseOut)),
                         exit = shrinkVertically(
                             shrinkTowards = Alignment.Top,
-                            animationSpec = tween(190, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f))
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            clip = true
                         ) + fadeOut(tween(100, easing = AgyMotion.StrongEaseOut))
                     ) {
                         Column {
@@ -4709,14 +5085,6 @@ private fun FloatingOverlayCardRoot(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(modifier = Modifier.weight(1f)) {
-                                            var draftFieldValue by remember {
-                                                mutableStateOf(TextFieldValue(draftText, TextRange(draftText.length)))
-                                            }
-                                            LaunchedEffect(draftText) {
-                                                if (draftFieldValue.text != draftText) {
-                                                    draftFieldValue = TextFieldValue(draftText, TextRange(draftText.length))
-                                                }
-                                            }
                                             AnimatedCaretTextField(
                                                 value = draftFieldValue,
                                                 onValueChange = {
@@ -4731,6 +5099,7 @@ private fun FloatingOverlayCardRoot(
                                                 ),
                                                 cursorColor = c.accent,
                                                 maxLines = 3,
+                                                enableSlashPills = true,
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                                 keyboardActions = KeyboardActions(onSend = { submitTypedText() }),
                                                 modifier = Modifier
@@ -4765,7 +5134,8 @@ private fun FloatingOverlayCardRoot(
                                     }
                                     val canSend = draftText.isNotBlank() ||
                                         snap.attachedImages.isNotEmpty() ||
-                                        snap.attachedFiles.isNotEmpty()
+                                        snap.attachedFiles.isNotEmpty() ||
+                                        snap.quotedSnippets.isNotEmpty()
                                     Box(
                                         modifier = Modifier
                                             .size(38.dp)
@@ -5684,7 +6054,77 @@ private fun FloatingOverlayCardRoot(
                         }
                     }
                 }
+
+                // In-card SSH high-risk command confirmation (shown only when MainActivity is not foreground)
+                val showSshConfirmOverlay = isExpanded && !isMainForeground && pendingSshConfirm != null
+                AnimatedVisibility(
+                    visible = showSshConfirmOverlay,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier.matchParentSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.56f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {}
+                    )
                 }
+                AnimatedVisibility(
+                    visible = showSshConfirmOverlay,
+                    enter = scaleIn(
+                        initialScale = 0.90f,
+                        animationSpec = AgyMotion.ApplePopupScaleSpring
+                    ) + fadeIn(tween(140)),
+                    exit = scaleOut(
+                        targetScale = 0.92f,
+                        animationSpec = tween(110)
+                    ) + fadeOut(tween(110)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 16.dp)
+                ) {
+                    val req = pendingSshConfirm ?: cachedOverlaySshConfirm
+                    if (req != null) {
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 288.dp)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(c.surfaceElevated)
+                                .border(0.8.dp, c.borderStrong, RoundedCornerShape(18.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {}
+                                .padding(14.dp)
+                        ) {
+                            SshConfirmCardContent(
+                                serverName = req.serverName,
+                                host = req.host,
+                                username = req.username,
+                                command = req.command,
+                                reason = req.reason,
+                                onDecision = { approved -> SshConfirmBridge.resolve(req.id, approved) },
+                                compact = true
+                            )
+                        }
+                    }
+                }
+                }
+                SelectionToolbarOverlayLayer(
+                    host = overlaySelectionToolbarHost,
+                    backdrop = overlayGlassBackdrop,
+                    isDark = isDark,
+                    baseBg = c.surface,
+                    transparentBackdrop = true,
+                    modifier = Modifier
+                        .matchParentSize()
+                        .zIndex(45f)
+                )
             }
             }
         }

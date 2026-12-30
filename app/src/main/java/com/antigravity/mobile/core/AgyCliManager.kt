@@ -937,7 +937,9 @@ class AgyCliManager(private val context: Context) {
         val durationMs: Long = 0L,
         val firstReplyKind: String = "",
         val firstReplyAnchor: String = "",
-        val firstToolHint: String = ""
+        val firstToolHint: String = "",
+        val createdAtMs: Long = 0L,
+        val isVoiceHandoff: Boolean = false
     )
 
     private fun unwrapJsonQuoted(raw: String): String = unwrapJsonQuotedCompat(raw)
@@ -976,6 +978,8 @@ class AgyCliManager(private val context: Context) {
                             .replace(Regex("""\s+"""), " ")
                             .trim()
                             .take(28)
+                } else if (k == "Path" || k == "path") {
+                    rawVal.replace(Regex("""["'\\]"""), "").trim().takeLast(28)
                 } else {
                     rawVal.replace(Regex("""["'\\]"""), "").trim().take(24)
                 }
@@ -1228,7 +1232,7 @@ class AgyCliManager(private val context: Context) {
         val raw = runCatching {
             readTextFile(mode, ".gemini/antigravity-cli/voice_chats/$cleanId.json")
         }.getOrDefault("")
-        LiveVoiceSessionManager.parseVoiceChatJson(raw, includeHandoff = true)
+        parseVoiceChatJsonWithTimestamps(raw, includeHandoff = true)
     }
 
     suspend fun loadTranscriptHandoffTurns(
@@ -1284,7 +1288,9 @@ class AgyCliManager(private val context: Context) {
                     durationMs = dur,
                     firstReplyKind = last.firstReplyKind,
                     firstReplyAnchor = last.firstReplyAnchor,
-                    firstToolHint = last.firstToolHint
+                    firstToolHint = last.firstToolHint,
+                    createdAtMs = last.createdAtMs,
+                    isVoiceHandoff = last.isVoiceHandoff
                 )
             }
         }
@@ -1336,7 +1342,9 @@ class AgyCliManager(private val context: Context) {
                                 durationMs = last.durationMs,
                                 firstReplyKind = rKind,
                                 firstReplyAnchor = rAnchor,
-                                firstToolHint = rHint
+                                firstToolHint = rHint,
+                                createdAtMs = last.createdAtMs,
+                                isVoiceHandoff = last.isVoiceHandoff
                             )
                             curTurnAnchorSet = true
                         }
@@ -1473,7 +1481,16 @@ class AgyCliManager(private val context: Context) {
                     }
                 }
             }
-            turns.add(SessionTurnMedia(userText = reqText, images = imgs, videos = vids, audios = auds))
+            turns.add(
+                SessionTurnMedia(
+                    userText = reqText,
+                    images = imgs,
+                    videos = vids,
+                    audios = auds,
+                    createdAtMs = entryMs,
+                    isVoiceHandoff = isVoiceHandoff
+                )
+            )
         }
         finalizeCurrentTurn()
         SessionTranscriptMeta(turns = turns, lastModel = lastModel, subagents = subagents)
@@ -1708,4 +1725,862 @@ internal fun parseTranscriptHandoffTurns(
     }
     flushCurrentTurn()
     return result
+}
+
+internal fun parseVoiceChatJsonWithTimestamps(
+    raw: String,
+    includeHandoff: Boolean = true
+): List<LiveVoiceTranscriptLine> {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("{")) return emptyList()
+    return runCatching {
+        val root = JSONObject(trimmed)
+        val chats = root.optJSONArray("chats") ?: return@runCatching emptyList()
+        buildList {
+            for (i in 0 until chats.length()) {
+                val cObj = chats.optJSONObject(i) ?: continue
+                val chatFallbackTime = cObj.optString("startedAt", "").trim()
+                    .ifBlank { cObj.optString("stoppedAt", "").trim() }
+                val lines = cObj.optJSONArray("lines") ?: continue
+                for (j in 0 until lines.length()) {
+                    val ln = lines.optJSONObject(j) ?: continue
+                    val role = ln.optString("role", "").trim()
+                    val text = ln.optString("text", "").trim()
+                    val time = ln.optString("time", "").trim().ifBlank { chatFallbackTime }
+                    val isHandoff = role.equals("ROLE_HANDOFF", ignoreCase = true)
+                    if (role.isNotEmpty() && (text.isNotEmpty() || (includeHandoff && isHandoff))) {
+                        add(LiveVoiceTranscriptLine(role = role, text = text, timeIso = time))
+                    }
+                }
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+internal fun isVoiceHandoffRawTextCompat(text: String): Boolean =
+    text.contains("<voice_instructions>") || text.contains("<talker_agent_context>")
+
+internal fun cleanLiveVoiceTextCompat(raw: String): String {
+    var s = raw.replace(Regex("[ \\t]+"), " ").trim()
+    if (s.isEmpty()) return s
+    val cjk = "[\\u4E00-\\u9FFF\\u3400-\\u4DBF]"
+    s = Regex("(?<=$cjk)\\s+,\\s+(?=$cjk)").replace(s, "，")
+    val betweenCjk = Regex("(?<=$cjk)\\s+(?=$cjk)")
+    var prev: String
+    do {
+        prev = s
+        s = betweenCjk.replace(s, "")
+    } while (s != prev)
+    s = Regex("(?<=$cjk)\\s+(?=[，。？！：；、,.?!:;])").replace(s, "")
+    s = Regex("(?<=[，。？！：；、])\\s+(?=$cjk)").replace(s, "")
+    return s.trim()
+}
+
+internal fun normalizeVoiceCompareKeyCompat(raw: String): String {
+    val noParens = raw.replace(Regex("""（[^）]{1,24}）|\([^)]{1,24}\)"""), "")
+    return noParens.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
+}
+
+private fun bigramOverlapCountCompat(ka: String, kb: String): Int {
+    if (ka.length < 2 || kb.length < 2) return 0
+    val bigramsA = HashMap<String, Int>(ka.length)
+    for (i in 0 until ka.length - 1) {
+        val bg = ka.substring(i, i + 2)
+        bigramsA[bg] = (bigramsA[bg] ?: 0) + 1
+    }
+    var overlap = 0
+    for (i in 0 until kb.length - 1) {
+        val bg = kb.substring(i, i + 2)
+        val cnt = bigramsA[bg] ?: 0
+        if (cnt > 0) {
+            overlap++
+            bigramsA[bg] = cnt - 1
+        }
+    }
+    return overlap
+}
+
+internal fun isNearDuplicateVoiceTextCompat(a: String, b: String): Boolean {
+    val ka = normalizeVoiceCompareKeyCompat(a)
+    val kb = normalizeVoiceCompareKeyCompat(b)
+    if (ka.isEmpty() || kb.isEmpty()) return false
+    if (ka == kb) return true
+    val minLen = minOf(ka.length, kb.length)
+    if (minLen >= 6 && (ka.contains(kb) || kb.contains(ka))) return true
+    if (minLen >= 10) {
+        val overlap = bigramOverlapCountCompat(ka, kb)
+        val dice = (2.0 * overlap) / ((ka.length - 1) + (kb.length - 1))
+        if (dice >= 0.78) return true
+    }
+    return false
+}
+
+internal fun isHandoffParaphraseMatchCompat(spoken: String, backendText: String): Boolean {
+    if (isNearDuplicateVoiceTextCompat(spoken, backendText)) return true
+    val ka = normalizeVoiceCompareKeyCompat(spoken)
+    val kb = normalizeVoiceCompareKeyCompat(backendText)
+    val minLen = minOf(ka.length, kb.length)
+    if (minLen < 16) return false
+    var commonPrefix = 0
+    while (commonPrefix < minLen && ka[commonPrefix] == kb[commonPrefix]) commonPrefix++
+    if (commonPrefix >= 16) return true
+    val overlap = bigramOverlapCountCompat(ka, kb)
+    val totalA = ka.length - 1
+    val totalB = kb.length - 1
+    val dice = (2.0 * overlap) / (totalA + totalB)
+    val containment = overlap.toDouble() / minOf(totalA, totalB).coerceAtLeast(1)
+    return dice >= 0.45 || (minLen >= 24 && containment >= 0.58)
+}
+
+private data class TalkerContextEntryCompat(
+    val isUser: Boolean,
+    val text: String,
+    val hasTimestamp: Boolean
+)
+
+private fun extractTalkerContextEntriesCompat(raw: String): List<TalkerContextEntryCompat> {
+    val startTag = "<talker_agent_context>"
+    val endTag = "</talker_agent_context>"
+    val startIdx = raw.indexOf(startTag)
+    if (startIdx < 0) return emptyList()
+    val bodyStart = startIdx + startTag.length
+    val endIdx = raw.indexOf(endTag, startIndex = bodyStart)
+    val body = if (endIdx >= 0) raw.substring(bodyStart, endIdx) else raw.substring(bodyStart)
+    val lineRegex = Regex("""^(\[[^\]]+\]\s*)?(user|talker)\s*:\s*"(.*)"\s*$""", RegexOption.IGNORE_CASE)
+    return buildList {
+        body.lineSequence().forEach { line ->
+            val m = lineRegex.matchEntire(line.trim()) ?: return@forEach
+            val hasTs = m.groupValues[1].isNotBlank()
+            val isUser = m.groupValues[2].equals("user", ignoreCase = true)
+            val cleaned = cleanLiveVoiceTextCompat(m.groupValues[3])
+            if (cleaned.isNotEmpty()) add(TalkerContextEntryCompat(isUser = isUser, text = cleaned, hasTimestamp = hasTs))
+        }
+    }
+}
+
+private fun extractAssistantPlainTextCompat(msg: ChatMessage.AssistantMessage): String =
+    msg.blocks
+        .filterIsInstance<AssistantBlock.TextBlock>()
+        .joinToString("\n") { it.text }
+        .trim()
+
+internal fun mergeAssistantTurnsCompat(
+    first: ChatMessage.AssistantMessage,
+    second: ChatMessage.AssistantMessage,
+    mergedId: String
+): ChatMessage.AssistantMessage {
+    val mergedBlocks = first.blocks.toMutableList()
+    val firstLastTextIdx = mergedBlocks.indexOfLast { it is AssistantBlock.TextBlock }
+    val secondBlocks = second.blocks
+    val secondFirstTextIdx = secondBlocks.indexOfFirst { it is AssistantBlock.TextBlock }
+    var skipSecondIdx = -1
+    if (firstLastTextIdx >= 0 && secondFirstTextIdx == 0) {
+        val firstText = (mergedBlocks[firstLastTextIdx] as AssistantBlock.TextBlock).text
+        val secondText = (secondBlocks[0] as AssistantBlock.TextBlock).text
+        if (isNearDuplicateVoiceTextCompat(firstText, secondText)) {
+            val richer = if (secondText.length >= firstText.length) secondText else firstText
+            mergedBlocks[firstLastTextIdx] = AssistantBlock.TextBlock(richer)
+            skipSecondIdx = 0
+        }
+    }
+    secondBlocks.forEachIndexed { idx, block ->
+        if (idx == skipSecondIdx) return@forEachIndexed
+        val last = mergedBlocks.lastOrNull()
+        if (last is AssistantBlock.TextBlock && block is AssistantBlock.TextBlock) {
+            val lastTrim = last.text.trim()
+            val blockTrim = block.text.trim()
+            if (isNearDuplicateVoiceTextCompat(lastTrim, blockTrim)) {
+                val richer = if (blockTrim.length >= lastTrim.length) blockTrim else lastTrim
+                mergedBlocks[mergedBlocks.lastIndex] = AssistantBlock.TextBlock(richer)
+            } else {
+                val combined = listOf(lastTrim, blockTrim)
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n\n")
+                mergedBlocks[mergedBlocks.lastIndex] = AssistantBlock.TextBlock(combined)
+            }
+        } else {
+            mergedBlocks.add(block)
+        }
+    }
+    val mergedStartedAt = when {
+        first.startedAtMs > 0L && second.startedAtMs > 0L -> minOf(first.startedAtMs, second.startedAtMs)
+        first.startedAtMs > 0L -> first.startedAtMs
+        else -> second.startedAtMs
+    }
+    val hasInProgressTool = mergedBlocks.any { it is AssistantBlock.ToolCallBlock && it.status == "in_progress" }
+    val mergedStreaming = hasInProgressTool || if (secondBlocks.isNotEmpty()) second.isStreaming else first.isStreaming
+    return first.copy(
+        id = mergedId,
+        blocks = mergedBlocks,
+        isStreaming = mergedStreaming,
+        startedAtMs = mergedStartedAt,
+        durationMs = maxOf(first.durationMs, second.durationMs)
+    )
+}
+
+internal fun sanitizeVoiceHandoffMessagesCompat(messages: List<ChatMessage>): List<ChatMessage> {
+    if (messages.none { it is ChatMessage.UserMessage && isVoiceHandoffRawTextCompat(it.text) }) {
+        return messages
+    }
+    val emittedUserTexts = mutableListOf<String>()
+    return buildList {
+        messages.forEach { msg ->
+            if (msg is ChatMessage.UserMessage && isVoiceHandoffRawTextCompat(msg.text)) {
+                val entries = extractTalkerContextEntriesCompat(msg.text)
+                val spokenUsers = entries.filter { it.isUser && it.hasTimestamp }.map { it.text }
+                val hasOnlySyntheticUser = spokenUsers.isEmpty() && entries.any { it.isUser && !it.hasTimestamp }
+                if (hasOnlySyntheticUser) return@forEach
+                val newUsers = spokenUsers.filter { u ->
+                    emittedUserTexts.none { prev -> isNearDuplicateVoiceTextCompat(prev, u) }
+                }
+                val chosenText = when {
+                    newUsers.isNotEmpty() -> newUsers.last()
+                    spokenUsers.isNotEmpty() -> spokenUsers.last()
+                    entries.isNotEmpty() -> ""
+                    else -> msg.text
+                        .replace(Regex("""<voice_instructions>[\s\S]*?</voice_instructions>"""), "")
+                        .replace(Regex("""</?talker_agent_context>"""), "")
+                        .let(::cleanLiveVoiceTextCompat)
+                }
+                if (chosenText.isNotEmpty()) {
+                    emittedUserTexts.add(chosenText)
+                    add(msg.copy(text = chosenText, audioPreviews = emptyList()))
+                }
+            } else {
+                if (msg is ChatMessage.UserMessage && msg.text.isNotBlank()) {
+                    emittedUserTexts.add(msg.text)
+                }
+                add(msg)
+            }
+        }
+    }
+}
+
+internal fun isLiveVoiceMsgIdCompat(id: String): Boolean =
+    id.startsWith("voice_u_") || id.startsWith("voice_a_") || id.startsWith("voice_live_")
+
+internal fun isCurrentLiveCallOverlayMsgIdCompat(id: String, callStartedAtMs: Long): Boolean =
+    if (callStartedAtMs > 0L) {
+        id.startsWith("voice_live_${callStartedAtMs}_") ||
+            id.startsWith("voice_live_u_") ||
+            id.startsWith("voice_live_a_")
+    } else {
+        id.startsWith("voice_live_")
+    }
+
+internal fun isAnyHistoricalVoiceMsgIdCompat(id: String): Boolean =
+    id.startsWith("voice_u_") || id.startsWith("voice_a_") || id.startsWith("voice_h_") || id.startsWith("voice_live_")
+
+private fun ensureUniqueMessageIdsCompat(messages: List<ChatMessage>): List<ChatMessage> {
+    if (messages.size <= 1) return messages
+    val seen = HashSet<String>(messages.size * 2)
+    var changed = false
+    val out = ArrayList<ChatMessage>(messages.size)
+    for (msg in messages) {
+        val id = msg.id
+        if (seen.add(id)) {
+            out.add(msg)
+        } else {
+            changed = true
+            var suffix = 2
+            while (!seen.add("${id}_$suffix")) suffix++
+            val uniqueId = "${id}_$suffix"
+            out.add(
+                when (msg) {
+                    is ChatMessage.UserMessage -> msg.copy(id = uniqueId)
+                    is ChatMessage.AssistantMessage -> msg.copy(id = uniqueId)
+                }
+            )
+        }
+    }
+    return if (changed) out else messages
+}
+
+private fun voiceLineToAssistantBlockCompat(
+    line: LiveVoiceTranscriptLine,
+    idx: Int,
+    callStartedAtMs: Long,
+    stableBlockStartMs: (key: String, callStartedAtMs: Long) -> Long
+): AssistantBlock? {
+    val role = line.role.uppercase()
+    val clean = cleanLiveVoiceTextCompat(line.text)
+    return when (role) {
+        "ROLE_THOUGHT" -> {
+            val stableMs = stableBlockStartMs("thought_$idx", callStartedAtMs)
+            AssistantBlock.ThoughtBlock(
+                text = clean,
+                startedAtMs = stableMs,
+                durationMs = line.durationMs
+            )
+        }
+        "ROLE_TOOL" -> {
+            val stableMs = stableBlockStartMs("tool_$idx", callStartedAtMs)
+            val kind = line.toolKind.ifBlank { "other" }
+            val inputJson = if (kind == "search" && clean.isNotEmpty()) {
+                JSONObject().put("query", clean).toString()
+            } else ""
+            AssistantBlock.ToolCallBlock(
+                toolCallId = "voice_tool_${callStartedAtMs}_$idx",
+                title = clean,
+                kind = kind,
+                status = if (line.isActive) "in_progress" else "completed",
+                input = inputJson,
+                startedAtMs = stableMs
+            )
+        }
+        "ROLE_VOICE" -> {
+            val text = if (line.isBackendWritten) line.text.trim() else clean
+            if (text.isNotEmpty()) AssistantBlock.TextBlock(text) else null
+        }
+        else -> null
+    }
+}
+
+private data class BaseConversationTurnCompat(
+    val originalIndex: Int,
+    val user: ChatMessage.UserMessage?,
+    val assistants: List<ChatMessage.AssistantMessage>,
+    val isVoiceHandoff: Boolean,
+    val timestampMs: Long
+)
+
+private fun combineAssistantListCompat(list: List<ChatMessage.AssistantMessage>): ChatMessage.AssistantMessage? {
+    if (list.isEmpty()) return null
+    var acc = list.first()
+    for (i in 1 until list.size) {
+        acc = mergeAssistantTurnsCompat(acc, list[i], mergedId = acc.id)
+    }
+    return acc
+}
+
+private data class ScheduledHandoffCompat(
+    val baseOriginalIndex: Int,
+    val handoffLineIdx: Int,
+    val assistant: ChatMessage.AssistantMessage
+)
+
+private data class VoiceTimelineSegmentCompat(
+    val messages: MutableList<ChatMessage> = mutableListOf(),
+    var startTimeMs: Long = 0L,
+    var endTimeMs: Long = 0L
+)
+
+private data class NonHandoffInsertItem(
+    val originalIndex: Int,
+    val timestampMs: Long,
+    val messages: List<ChatMessage>
+)
+
+internal fun mergeVoiceHistoryMessages(
+    baseMessages: List<ChatMessage>,
+    voiceLines: List<LiveVoiceTranscriptLine>,
+    replaceLivePrefix: Boolean = false,
+    callStartedAtMs: Long = 0L,
+    stableBlockStartMs: (key: String, callStartedAtMs: Long) -> Long = { _, start -> start }
+): List<ChatMessage> {
+    if (voiceLines.isEmpty()) return sanitizeVoiceHandoffMessagesCompat(baseMessages)
+
+    // Incremental live-call overlay path: preserve all prior history (including mixed normal + casual voice turns)
+    if (replaceLivePrefix) {
+        val baseHadHandoff = baseMessages.any { it is ChatMessage.UserMessage && isVoiceHandoffRawTextCompat(it.text) }
+        val prefix = sanitizeVoiceHandoffMessagesCompat(
+            baseMessages.filterNot { isCurrentLiveCallOverlayMsgIdCompat(it.id, callStartedAtMs) }
+        )
+        val prefixHasVoice = baseHadHandoff || prefix.any { isAnyHistoricalVoiceMsgIdCompat(it.id) }
+        var cutIdx = -1
+        if (prefix.isNotEmpty() && prefixHasVoice) {
+            val lineTimes = LongArray(voiceLines.size) { parseIsoTimestampMsCompat(voiceLines[it].timeIso) ?: 0L }
+            val anyTimestamped = lineTimes.any { it > 0L }
+            if (callStartedAtMs > 0L && anyTimestamped) {
+                val cutoffMs = callStartedAtMs - 5_000L
+                for (idx in voiceLines.indices) {
+                    if (lineTimes[idx] in 1L until cutoffMs) {
+                        cutIdx = idx
+                    }
+                }
+            }
+            if (cutIdx < 0) {
+                val prefixVoiceTexts = prefix.mapNotNull { msg ->
+                    if (!baseHadHandoff && !isAnyHistoricalVoiceMsgIdCompat(msg.id)) return@mapNotNull null
+                    when (msg) {
+                        is ChatMessage.UserMessage -> msg.text.takeIf { it.isNotBlank() }
+                        is ChatMessage.AssistantMessage -> extractAssistantPlainTextCompat(msg).takeIf { it.isNotBlank() }
+                    }
+                }
+                if (prefixVoiceTexts.isNotEmpty()) {
+                    var pCursor = 0
+                    for (idx in voiceLines.indices) {
+                        val r = voiceLines[idx].role.uppercase()
+                        if (r == "ROLE_HANDOFF" || r == "ROLE_THOUGHT" || r == "ROLE_TOOL") {
+                            if (cutIdx >= 0) cutIdx = idx
+                            continue
+                        }
+                        val clean = cleanLiveVoiceTextCompat(voiceLines[idx].text)
+                        if (clean.isEmpty()) continue
+                        var matchedAt = -1
+                        for (p in pCursor until prefixVoiceTexts.size) {
+                            val pt = prefixVoiceTexts[p]
+                            if (isNearDuplicateVoiceTextCompat(pt, clean) || isHandoffParaphraseMatchCompat(clean, pt)) {
+                                matchedAt = p
+                                break
+                            }
+                        }
+                        if (matchedAt >= 0) {
+                            cutIdx = idx
+                            pCursor = matchedAt + 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        val liveIdPrefix = if (callStartedAtMs > 0L) "voice_live_${callStartedAtMs}" else "voice_live"
+        val tailMsgs = mutableListOf<ChatMessage>()
+        for (i in (cutIdx + 1) until voiceLines.size) {
+            val line = voiceLines[i]
+            val role = line.role.uppercase()
+            if (role == "ROLE_HANDOFF") continue
+            val lineTs = parseIsoTimestampMsCompat(line.timeIso) ?: 0L
+            if (role == "ROLE_USER") {
+                val clean = cleanLiveVoiceTextCompat(line.text)
+                if (clean.isNotEmpty()) {
+                    tailMsgs.add(
+                        ChatMessage.UserMessage(
+                            id = "${liveIdPrefix}_u_$i",
+                            text = clean,
+                            timestamp = if (lineTs > 0L) lineTs else callStartedAtMs
+                        )
+                    )
+                }
+            } else {
+                val block = voiceLineToAssistantBlockCompat(line, i, callStartedAtMs, stableBlockStartMs) ?: continue
+                val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
+                val nextA = ChatMessage.AssistantMessage(
+                    id = "${liveIdPrefix}_a_$i",
+                    blocks = listOf(block),
+                    isStreaming = isBlockStreaming,
+                    timestamp = if (lineTs > 0L) lineTs else callStartedAtMs
+                )
+                val prev = tailMsgs.lastOrNull()
+                if (prev is ChatMessage.AssistantMessage) {
+                    tailMsgs[tailMsgs.lastIndex] = mergeAssistantTurnsCompat(prev, nextA, mergedId = prev.id)
+                } else {
+                    tailMsgs.add(nextA)
+                }
+            }
+        }
+        return ensureUniqueMessageIdsCompat(if (tailMsgs.isEmpty()) prefix else prefix + tailMsgs)
+    }
+
+    // Full chronological history merge path
+    val baseTurns = mutableListOf<BaseConversationTurnCompat>()
+    var curUser: ChatMessage.UserMessage? = null
+    val curAssistants = mutableListOf<ChatMessage.AssistantMessage>()
+    fun flushBaseTurn() {
+        if (curUser != null || curAssistants.isNotEmpty()) {
+            val u = curUser
+            val assts = curAssistants.toList()
+            val isHandoff = u != null && isVoiceHandoffRawTextCompat(u.text)
+            val ts = u?.timestamp?.takeIf { it > 0L }
+                ?: assts.firstOrNull { it.startedAtMs > 0L }?.startedAtMs
+                ?: assts.firstOrNull { it.timestamp > 0L }?.timestamp
+                ?: 0L
+            baseTurns.add(
+                BaseConversationTurnCompat(
+                    originalIndex = baseTurns.size,
+                    user = u,
+                    assistants = assts,
+                    isVoiceHandoff = isHandoff,
+                    timestampMs = ts
+                )
+            )
+            curUser = null
+            curAssistants.clear()
+        }
+    }
+    baseMessages.forEach { msg ->
+        when (msg) {
+            is ChatMessage.UserMessage -> {
+                flushBaseTurn()
+                curUser = msg
+            }
+            is ChatMessage.AssistantMessage -> curAssistants.add(msg)
+        }
+    }
+    flushBaseTurn()
+
+    val lineTimesMs = LongArray(voiceLines.size) { i ->
+        parseIsoTimestampMsCompat(voiceLines[i].timeIso) ?: 0L
+    }
+
+    val handoffTurns = baseTurns.filter { it.isVoiceHandoff }
+    val handoffLineIndices = voiceLines.indices.filter {
+        voiceLines[it].role.equals("ROLE_HANDOFF", ignoreCase = true)
+    }
+
+    val pairedHandoffs = mutableListOf<Pair<Int, BaseConversationTurnCompat>>()
+    val unmatchedHandoffs = mutableListOf<BaseConversationTurnCompat>()
+    if (handoffTurns.size == handoffLineIndices.size) {
+        for (k in handoffTurns.indices) {
+            pairedHandoffs.add(handoffLineIndices[k] to handoffTurns[k])
+        }
+    } else {
+        val anyHandoffLineTs = handoffLineIndices.any { lineTimesMs[it] > 0L }
+        var hLinePos = 0
+        for (hTurn in handoffTurns) {
+            if (hLinePos >= handoffLineIndices.size) {
+                unmatchedHandoffs.add(hTurn)
+                continue
+            }
+            if (hTurn.timestampMs > 0L && anyHandoffLineTs) {
+                var bestPos = -1
+                var bestDiff = Long.MAX_VALUE
+                for (j in hLinePos until handoffLineIndices.size) {
+                    val lTs = lineTimesMs[handoffLineIndices[j]]
+                    if (lTs <= 0L) continue
+                    val diff = kotlin.math.abs(lTs - hTurn.timestampMs)
+                    if (diff <= 120_000L && diff < bestDiff) {
+                        bestDiff = diff
+                        bestPos = j
+                    }
+                }
+                if (bestPos >= 0) {
+                    pairedHandoffs.add(handoffLineIndices[bestPos] to hTurn)
+                    hLinePos = bestPos + 1
+                } else if (lineTimesMs[handoffLineIndices[hLinePos]] <= 0L) {
+                    pairedHandoffs.add(handoffLineIndices[hLinePos] to hTurn)
+                    hLinePos++
+                } else {
+                    unmatchedHandoffs.add(hTurn)
+                }
+            } else {
+                pairedHandoffs.add(handoffLineIndices[hLinePos] to hTurn)
+                hLinePos++
+            }
+        }
+    }
+
+    val scheduledByLineIdx = mutableMapOf<Int, MutableList<ScheduledHandoffCompat>>()
+    val handoffLineToBaseIdx = mutableMapOf<Int, Int>()
+    for ((hIdx, hTurn) in pairedHandoffs) {
+        handoffLineToBaseIdx[hIdx] = hTurn.originalIndex
+        val hAsst = combineAssistantListCompat(hTurn.assistants) ?: continue
+        val backendText = extractAssistantPlainTextCompat(hAsst)
+        val hTimeMs = lineTimesMs[hIdx]
+        var matchIdx = -1
+        if (backendText.isNotBlank()) {
+            for (k in (hIdx + 1) until voiceLines.size) {
+                val cand = voiceLines[k]
+                if (cand.role.equals("ROLE_HANDOFF", ignoreCase = true)) break
+                val candTs = lineTimesMs[k]
+                if (hTimeMs > 0L && candTs > 0L && (candTs - hTimeMs) > 5 * 60_000L) break
+                if (cand.role.equals("ROLE_VOICE", ignoreCase = true) &&
+                    isHandoffParaphraseMatchCompat(cand.text, backendText)
+                ) {
+                    matchIdx = k
+                    break
+                }
+            }
+        }
+        val targetIdx = if (matchIdx >= 0) matchIdx else hIdx
+        scheduledByLineIdx.getOrPut(targetIdx) { mutableListOf() }.add(
+            ScheduledHandoffCompat(
+                baseOriginalIndex = hTurn.originalIndex,
+                handoffLineIdx = hIdx,
+                assistant = hAsst
+            )
+        )
+    }
+
+    val segments = mutableListOf<VoiceTimelineSegmentCompat>()
+    val handoffStartSegIdx = mutableMapOf<Int, Int>()
+    val handoffEndSegIdx = mutableMapOf<Int, Int>()
+    val consumedBackendTexts = mutableListOf<String>()
+    var consumedHandoffInTurn = false
+
+    fun touchSegTime(seg: VoiceTimelineSegmentCompat, ts: Long) {
+        if (ts <= 0L) return
+        if (seg.startTimeMs <= 0L || ts < seg.startTimeMs) seg.startTimeMs = ts
+        if (ts > seg.endTimeMs) seg.endTimeMs = ts
+    }
+
+    fun startNewSegment(ts: Long): VoiceTimelineSegmentCompat {
+        val seg = VoiceTimelineSegmentCompat()
+        touchSegTime(seg, ts)
+        segments.add(seg)
+        return seg
+    }
+
+    fun ensureCurrentSegment(ts: Long): VoiceTimelineSegmentCompat {
+        val cur = segments.lastOrNull()
+        if (cur != null) {
+            touchSegTime(cur, ts)
+            return cur
+        }
+        return startNewSegment(ts)
+    }
+
+    fun appendOrMergeAssistant(a: ChatMessage.AssistantMessage, id: String, ts: Long) {
+        val seg = ensureCurrentSegment(ts)
+        val prev = seg.messages.lastOrNull()
+        if (prev is ChatMessage.AssistantMessage) {
+            seg.messages[seg.messages.lastIndex] = mergeAssistantTurnsCompat(prev, a, mergedId = id)
+        } else {
+            seg.messages.add(a.copy(id = id))
+        }
+    }
+
+    voiceLines.forEachIndexed { i, line ->
+        val role = line.role.uppercase()
+        val ts = lineTimesMs[i]
+        if (role == "ROLE_HANDOFF") {
+            val baseIdx = handoffLineToBaseIdx[i]
+            val scheduled = scheduledByLineIdx[i]
+            if (baseIdx != null) {
+                val seg = ensureCurrentSegment(ts)
+                touchSegTime(seg, ts)
+                handoffStartSegIdx[baseIdx] = segments.lastIndex
+            }
+            scheduled?.forEach { sh ->
+                appendOrMergeAssistant(sh.assistant, "voice_h_${i}_${sh.assistant.id}", ts)
+                handoffEndSegIdx[sh.baseOriginalIndex] = segments.lastIndex
+                val bt = extractAssistantPlainTextCompat(sh.assistant)
+                if (bt.isNotBlank()) {
+                    consumedBackendTexts.add(bt)
+                    consumedHandoffInTurn = true
+                }
+            }
+            return@forEachIndexed
+        }
+        if (role == "ROLE_USER") {
+            consumedHandoffInTurn = false
+            val clean = cleanLiveVoiceTextCompat(line.text)
+            if (clean.isNotEmpty()) {
+                val seg = startNewSegment(ts)
+                seg.messages.add(ChatMessage.UserMessage(id = "voice_u_$i", text = clean, timestamp = ts))
+            }
+            return@forEachIndexed
+        }
+        val scheduled = scheduledByLineIdx[i]
+        if (!scheduled.isNullOrEmpty()) {
+            scheduled.forEach { sh ->
+                appendOrMergeAssistant(sh.assistant, "voice_h_${i}_${sh.assistant.id}", ts)
+                handoffEndSegIdx[sh.baseOriginalIndex] = segments.lastIndex
+                val bt = extractAssistantPlainTextCompat(sh.assistant)
+                if (bt.isNotBlank()) {
+                    consumedBackendTexts.add(bt)
+                    consumedHandoffInTurn = true
+                }
+            }
+            return@forEachIndexed
+        }
+        val clean = if (line.isBackendWritten) line.text.trim() else cleanLiveVoiceTextCompat(line.text)
+        if (clean.isEmpty()) return@forEachIndexed
+        if (role == "ROLE_VOICE") {
+            if (consumedHandoffInTurn) return@forEachIndexed
+            if (consumedBackendTexts.any { isNearDuplicateVoiceTextCompat(it, clean) }) return@forEachIndexed
+            val plainA = ChatMessage.AssistantMessage(
+                id = "voice_a_$i",
+                blocks = listOf(AssistantBlock.TextBlock(clean)),
+                isStreaming = false,
+                timestamp = ts
+            )
+            appendOrMergeAssistant(plainA, "voice_a_$i", ts)
+        } else {
+            val block = voiceLineToAssistantBlockCompat(line, i, callStartedAtMs, stableBlockStartMs)
+                ?: return@forEachIndexed
+            val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
+            val nextA = ChatMessage.AssistantMessage(
+                id = "voice_a_$i",
+                blocks = listOf(block),
+                isStreaming = isBlockStreaming,
+                timestamp = ts
+            )
+            appendOrMergeAssistant(nextA, "voice_a_$i", ts)
+        }
+    }
+
+    // Re-index segments if any empty placeholder segment slipped in
+    val nonEmptySegments = mutableListOf<VoiceTimelineSegmentCompat>()
+    val oldToNewSegIdx = IntArray(segments.size) { -1 }
+    for (idx in segments.indices) {
+        if (segments[idx].messages.isNotEmpty()) {
+            oldToNewSegIdx[idx] = nonEmptySegments.size
+            nonEmptySegments.add(segments[idx])
+        }
+    }
+    if (nonEmptySegments.isEmpty()) {
+        return ensureUniqueMessageIdsCompat(sanitizeVoiceHandoffMessagesCompat(baseMessages))
+    }
+
+    fun remapSegIdx(oldIdx: Int?): Int? {
+        if (oldIdx == null || oldIdx !in oldToNewSegIdx.indices) return null
+        if (oldToNewSegIdx[oldIdx] >= 0) return oldToNewSegIdx[oldIdx]
+        for (k in oldIdx downTo 0) if (oldToNewSegIdx[k] >= 0) return oldToNewSegIdx[k]
+        for (k in oldIdx until oldToNewSegIdx.size) if (oldToNewSegIdx[k] >= 0) return oldToNewSegIdx[k]
+        return null
+    }
+
+    val remappedStart = mutableMapOf<Int, Int>()
+    val remappedEnd = mutableMapOf<Int, Int>()
+    handoffStartSegIdx.forEach { (bIdx, sIdx) -> remapSegIdx(sIdx)?.let { remappedStart[bIdx] = it } }
+    handoffEndSegIdx.forEach { (bIdx, sIdx) -> remapSegIdx(sIdx)?.let { remappedEnd[bIdx] = it } }
+    // Ensure every paired handoff with a start has an end (and vice versa)
+    for (bIdx in (remappedStart.keys + remappedEnd.keys)) {
+        val s = remappedStart[bIdx] ?: remappedEnd[bIdx]!!
+        val e = (remappedEnd[bIdx] ?: s).coerceAtLeast(s)
+        remappedStart[bIdx] = s
+        remappedEnd[bIdx] = e
+    }
+
+    // Propagate missing timestamps inside nonEmptySegments so sparse missing line timestamps remain ordered
+    val hasAnyVoiceTimestamp = nonEmptySegments.any { it.startTimeMs > 0L || it.endTimeMs > 0L }
+    if (hasAnyVoiceTimestamp) {
+        var lastKnown = 0L
+        for (seg in nonEmptySegments) {
+            if (seg.startTimeMs > 0L) {
+                lastKnown = seg.endTimeMs.takeIf { it > 0L } ?: seg.startTimeMs
+            } else if (lastKnown > 0L) {
+                seg.startTimeMs = lastKnown
+                seg.endTimeMs = lastKnown
+            }
+        }
+        var nextKnown = 0L
+        for (idx in nonEmptySegments.lastIndex downTo 0) {
+            val seg = nonEmptySegments[idx]
+            if (seg.startTimeMs > 0L) {
+                nextKnown = seg.startTimeMs
+            } else if (nextKnown > 0L) {
+                seg.startTimeMs = nextKnown
+                seg.endTimeMs = nextKnown
+            }
+        }
+    }
+
+    // Collect non-handoff base turns + any unmatched leftover handoff turns in original base order
+    val turnsToInsert = mutableListOf<NonHandoffInsertItem>()
+    for (turn in baseTurns) {
+        if (!turn.isVoiceHandoff) {
+            val msgs = buildList<ChatMessage> {
+                turn.user?.let(::add)
+                addAll(turn.assistants)
+            }
+            if (msgs.isNotEmpty()) {
+                turnsToInsert.add(NonHandoffInsertItem(turn.originalIndex, turn.timestampMs, msgs))
+            }
+        }
+    }
+    for (hTurn in unmatchedHandoffs) {
+        val rawMsgs = buildList<ChatMessage> {
+            hTurn.user?.let(::add)
+            addAll(hTurn.assistants)
+        }
+        val cleaned = sanitizeVoiceHandoffMessagesCompat(rawMsgs)
+        if (cleaned.isNotEmpty()) {
+            turnsToInsert.add(NonHandoffInsertItem(hTurn.originalIndex, hTurn.timestampMs, cleaned))
+        }
+    }
+    turnsToInsert.sortBy { it.originalIndex }
+
+    val slots = Array(nonEmptySegments.size + 1) { mutableListOf<ChatMessage>() }
+    var cursor = 0
+    for (item in turnsToInsert) {
+        val prevAnchorEnd = remappedEnd.entries
+            .filter { it.key < item.originalIndex }
+            .maxOfOrNull { it.value }
+        val nextAnchorStart = remappedStart.entries
+            .filter { it.key > item.originalIndex }
+            .minOfOrNull { it.value }
+
+        val minSlot = maxOf(cursor, if (prevAnchorEnd != null) prevAnchorEnd + 1 else 0)
+            .coerceAtMost(nonEmptySegments.size)
+        val maxSlot = (nextAnchorStart ?: nonEmptySegments.size)
+            .coerceIn(minSlot, nonEmptySegments.size)
+
+        val chosenSlot = if (item.timestampMs > 0L && hasAnyVoiceTimestamp) {
+            var pos = minSlot
+            while (pos < maxSlot) {
+                val segTs = nonEmptySegments[pos].startTimeMs.takeIf { it > 0L }
+                    ?: nonEmptySegments[pos].endTimeMs
+                if (segTs > 0L && segTs > item.timestampMs) {
+                    break
+                }
+                pos++
+            }
+            pos
+        } else {
+            when {
+                prevAnchorEnd == null && nextAnchorStart != null -> minSlot
+                prevAnchorEnd != null && nextAnchorStart == null -> maxSlot
+                prevAnchorEnd != null && nextAnchorStart != null -> minSlot
+                else -> minSlot
+            }
+        }
+
+        cursor = chosenSlot
+        slots[chosenSlot].addAll(item.messages)
+    }
+
+    val merged = buildList<ChatMessage> {
+        for (sIdx in nonEmptySegments.indices) {
+            addAll(slots[sIdx])
+            addAll(nonEmptySegments[sIdx].messages)
+        }
+        addAll(slots[nonEmptySegments.size])
+    }
+    return ensureUniqueMessageIdsCompat(merged)
+}
+
+internal fun matchReplayUserTurnIndex(
+    userMsg: ChatMessage.UserMessage,
+    turnMedia: List<AgyCliManager.SessionTurnMedia>,
+    startCursor: Int
+): Int {
+    if (startCursor !in turnMedia.indices) return -1
+    val trimmedText = userMsg.text.trim()
+    val mIsHandoff = isVoiceHandoffRawTextCompat(userMsg.text)
+
+    if (trimmedText.isNotEmpty()) {
+        for (ti in startCursor until turnMedia.size) {
+            if (turnMedia[ti].userText == trimmedText) return ti
+        }
+    }
+    if (trimmedText.isEmpty() && userMsg.audioPreviews.isNotEmpty()) {
+        for (ti in startCursor until turnMedia.size) {
+            if (turnMedia[ti].audios.isNotEmpty() && turnMedia[ti].userText.isBlank()) return ti
+        }
+    }
+    if (trimmedText.isEmpty() && (userMsg.imagePreviews.isNotEmpty() || userMsg.videoPreviews.isNotEmpty())) {
+        for (ti in startCursor until turnMedia.size) {
+            if (turnMedia[ti].userText.isBlank() &&
+                (turnMedia[ti].images.isNotEmpty() || turnMedia[ti].videos.isNotEmpty())
+            ) {
+                return ti
+            }
+        }
+    }
+    if (!mIsHandoff && trimmedText.isNotEmpty()) {
+        val collapseWs = Regex("\\s+")
+        val normM = collapseWs.replace(trimmedText, " ").trim()
+        for (ti in startCursor until turnMedia.size) {
+            val tm = turnMedia[ti]
+            if (tm.isVoiceHandoff || tm.userText.isBlank()) continue
+            val normTm = collapseWs.replace(tm.userText, " ").trim()
+            val minLen = minOf(normM.length, normTm.length)
+            if (normTm == normM || (minLen >= 8 && (normTm.contains(normM) || normM.contains(normTm)))) {
+                return ti
+            }
+        }
+        for (ti in startCursor until turnMedia.size) {
+            val tm = turnMedia[ti]
+            if (!tm.isVoiceHandoff && tm.userText.isNotBlank()) return ti
+        }
+    }
+    if (mIsHandoff) {
+        for (ti in startCursor until turnMedia.size) {
+            if (turnMedia[ti].isVoiceHandoff) return ti
+        }
+    }
+    return -1
 }

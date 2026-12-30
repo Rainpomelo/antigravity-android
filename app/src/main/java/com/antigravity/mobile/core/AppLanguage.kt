@@ -53,30 +53,49 @@ object AppI18n {
 
     fun tr(zh: String, en: String): String = if (isEnglish) en else zh
 
+    val DEFAULT_SLASH_COMMANDS: List<SlashCommand> = listOf(
+        SlashCommand("plan", ""),
+        SlashCommand("grill-me", ""),
+        SlashCommand("goal", ""),
+        SlashCommand("boost", ""),
+        SlashCommand("schedule", ""),
+        SlashCommand("teamwork", ""),
+        SlashCommand("swarm", ""),
+        SlashCommand("learn", ""),
+        SlashCommand("browser", ""),
+        SlashCommand("compact", ""),
+        SlashCommand("clear", ""),
+        SlashCommand("diff", ""),
+        SlashCommand("usage", ""),
+        SlashCommand("context", ""),
+        SlashCommand("credits", ""),
+        SlashCommand("model", "")
+    )
+
     /**
      * Bilingual dictionary for built-in and official Antigravity CLI / skill slash commands.
      * Falls back to the server-provided description for custom/user-installed skills.
      */
     private val SLASH_COMMAND_DESCRIPTIONS: Map<String, Pair<String, String>> = mapOf(
         // App local & default commands
-        "clear" to ("清空当前画面并开启新对话" to "Clear current view and start a new conversation"),
-        "compact" to ("压缩当前对话上下文（摘要历史以释放窗口空间）" to "Compact the conversation now (summarize history to free up the context window)."),
-        "diff" to ("查看当前工作区文件变更" to "Show uncommitted file changes in the current workspace."),
-        "usage" to ("查看会话 Token 用量与账号配额" to "Show session token usage and account quota."),
-        "context" to ("查看当前上下文窗口占用情况" to "Inspect current context window usage."),
-        "credits" to ("查看或管理 AI Credits 额度" to "View or manage AI Credits balance."),
-        "model" to ("查看当前模型详情" to "Inspect current model details."),
+        "clear" to ("清空当前画面并开启新对话" to "Clear current chat and start a new conversation"),
+        "compact" to ("压缩当前对话上下文，释放窗口空间" to "Compact conversation history to free up the context window"),
+        "diff" to ("查看当前工作区未提交的文件变更" to "Show uncommitted file changes in the workspace"),
+        "usage" to ("查看会话 Token 用量与账号额度" to "Show session token usage and account quota"),
+        "context" to ("查看当前上下文窗口占用情况" to "Inspect current context window usage"),
+        "credits" to ("查看或管理 AI Credits 余额" to "View or manage AI Credits balance"),
+        "model" to ("查看当前模型与思考强度详情" to "Inspect current model and reasoning details"),
 
-        // Core Antigravity CLI slash commands
-        "goal" to ("持续执行直到指定目标彻底完成" to "Run until the specified goal is completely finished."),
-        "schedule" to ("创建定时循环任务或一次性倒计时提醒" to "Run an instruction on a recurring schedule or as a one-time timer."),
-        "plan" to ("执行任务前先进行细致的分步规划" to "Plan carefully before executing a task."),
-        "grill-me" to ("通过多轮问答访谈对齐方案细节" to "Interview me to align on a plan."),
-        "teamwork" to ("组建多智能体团队协同完成大型项目" to "Invoke a team of agents to autonomously tackle large projects."),
-        "learn" to ("复盘近期经验或纠正，沉淀为可复用技能或规则" to "Reflect on recent successes or corrections to capture reusable skills or rules."),
-        "boost" to ("启动 Boost 多智能体深度编排流水线处理复杂任务" to "Invoke the Boost multi-agent orchestrator for complex tasks."),
-        "swarm" to ("开启共享看板的多智能体并行协作" to "Run a swarm of agents collaborating on a shared message board."),
-        "browser" to ("打开内置浏览器执行网页交互与自动化任务" to "Browse and interact with web pages using the browser agent."),
+        // Core Antigravity CLI task-mode slash commands
+        "plan" to ("规划模式：先分析并制定分步方案，确认后再执行" to "Plan mode: analyze and outline steps before executing"),
+        "grill-me" to ("多轮问答澄清需求细节，对齐方案后再动手" to "Interview me with clarifying questions to align on a plan"),
+        "goal" to ("目标模式：持续推进直到指定目标彻底完成" to "Goal mode: keep working until the specified goal is done"),
+        "boost" to ("复杂任务多步编排，自动拆解并深度执行" to "Multi-step orchestration for complex tasks"),
+        "schedule" to ("创建定时循环任务或一次性倒计时提醒" to "Run a task on a recurring schedule or one-time timer"),
+        "teamwork" to ("多智能体协同分工完成大型任务" to "Coordinate multiple agents on a large task"),
+        "swarm" to ("开启共享看板的多智能体并行协作" to "Run a parallel agent swarm on a shared board"),
+        "learn" to ("复盘近期经验与纠正，沉淀为可复用技能或规则" to "Reflect on recent work to capture reusable skills or rules"),
+        "browser" to ("调用浏览器执行网页访问、交互与自动化" to "Browse and interact with web pages using the browser agent"),
         "automation" to ("设计、创建或排查定时后台自动化任务" to "Design, create, or troubleshoot scheduled background automations."),
         "theme" to ("创建、自定义或调整界面配色主题插件" to "Create, customize, or package UI theme plugins."),
         "plugin" to ("管理、安装、启用或创建插件包" to "Manage, enable, disable, install, or create plugins."),
@@ -118,13 +137,38 @@ object AppI18n {
     )
 
     fun localizeSlashCommand(cmd: SlashCommand, isEn: Boolean = isEnglish): SlashCommand {
-        val key = cmd.name.trim().lowercase(Locale.ROOT)
-        val pair = SLASH_COMMAND_DESCRIPTIONS[key] ?: return cmd
-        return cmd.copy(description = if (isEn) pair.second else pair.first)
+        val cleanName = cmd.name.trim().removePrefix("/")
+        val key = cleanName.lowercase(Locale.ROOT)
+        val pair = SLASH_COMMAND_DESCRIPTIONS[key]
+        return if (pair != null) {
+            cmd.copy(name = cleanName, description = if (isEn) pair.second else pair.first)
+        } else if (cleanName != cmd.name) {
+            cmd.copy(name = cleanName)
+        } else {
+            cmd
+        }
     }
 
     fun localizeSlashCommands(list: List<SlashCommand>, isEn: Boolean = isEnglish): List<SlashCommand> =
         list.map { localizeSlashCommand(it, isEn) }
+
+    fun mergeRawSlashCommands(serverCommands: List<SlashCommand>): List<SlashCommand> {
+        val normalizedServer = serverCommands.mapNotNull { cmd ->
+            val cleanName = cmd.name.trim().removePrefix("/")
+            if (cleanName.isEmpty() || cleanName.equals("rewind", ignoreCase = true)) {
+                null
+            } else {
+                cmd.copy(name = cleanName)
+            }
+        }
+        return (normalizedServer + DEFAULT_SLASH_COMMANDS)
+            .distinctBy { it.name.trim().lowercase(Locale.ROOT) }
+    }
+
+    fun mergeAndLocalizeSlashCommands(
+        serverCommands: List<SlashCommand>,
+        isEn: Boolean = isEnglish
+    ): List<SlashCommand> = localizeSlashCommands(mergeRawSlashCommands(serverCommands), isEn)
 }
 
 @Composable

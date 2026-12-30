@@ -27,6 +27,9 @@ class AcpClient(private val context: Context) {
     private val nextId = AtomicLong(1)
     private val processGeneration = AtomicLong(0)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
+    private val suppressedToolCalls = ConcurrentHashMap<String, String>()
+    private val exitPlanToolCalls = ConcurrentHashMap<String, String>()
+    private val exitPlanApprovalEmitted = ConcurrentHashMap<String, Boolean>()
 
     private var process: Process? = null
     private var writer: BufferedWriter? = null
@@ -353,6 +356,9 @@ class AcpClient(private val context: Context) {
             }
         }
         failAllPending("ACP stopped")
+        suppressedToolCalls.clear()
+        exitPlanToolCalls.clear()
+        exitPlanApprovalEmitted.clear()
         if (releaseWakeLock && modeAtStop == ExecutionMode.ROOT) {
             if (immediateKill) {
                 val cleanup = Thread {
@@ -513,23 +519,107 @@ class AcpClient(private val context: Context) {
                 }
                 "tool_call", "tool_call_update" -> {
                     val block = parseToolCallBlock(update)
-                    _events.emit(AcpEvent.ToolCallEvent(sid, isUpdate = (kind == "tool_call_update"), block = block))
-                }
-                "plan", "plan_update" -> {
-                    val entries = update.optJSONArray("entries") ?: JSONArray()
-                    val items = buildList {
-                        for (i in 0 until entries.length()) {
-                            val e = entries.optJSONObject(i) ?: continue
-                            add(
-                                PlanItem(
-                                    content = e.optString("content"),
-                                    status = e.optString("status", "pending"),
-                                    priority = e.optString("priority", "")
-                                )
+                    val tcId = block.toolCallId
+                    val rawName = update.optNonNullString("name")
+                    val knownSuppressed = if (tcId.isNotEmpty()) suppressedToolCalls[tcId] else null
+                    val effectiveTitle = block.title.ifBlank { rawName.ifBlank { knownSuppressed.orEmpty() } }
+                    val stepsTitleHint = when {
+                        isUpdateStepsToolTitle(effectiveTitle) -> effectiveTitle
+                        isUpdateStepsToolTitle(rawName) -> rawName
+                        else -> effectiveTitle
+                    }
+                    val focusTitleHint = when {
+                        isUpdateFocusToolTitle(effectiveTitle) -> effectiveTitle
+                        isUpdateFocusToolTitle(rawName) -> rawName
+                        else -> effectiveTitle
+                    }
+                    val isUpdateSteps = knownSuppressed == "update_steps" ||
+                        isUpdateStepsToolCall(effectiveTitle, block.input, rawName)
+                    val isUpdateFocus = !isUpdateSteps && (
+                        knownSuppressed == "update_focus" ||
+                            isUpdateFocusToolCall(effectiveTitle, block.input, rawName)
+                        )
+                    val isExitPlan = !isUpdateSteps && !isUpdateFocus && (
+                        (tcId.isNotEmpty() && exitPlanToolCalls.containsKey(tcId)) ||
+                            isExitPlanModeToolCall(effectiveTitle, block.input) ||
+                            (rawName.isNotEmpty() && isExitPlanModeToolCall(rawName, block.input))
+                        )
+                    when {
+                        isUpdateSteps -> {
+                            if (tcId.isNotEmpty()) {
+                                if (suppressedToolCalls.size > 500) suppressedToolCalls.clear()
+                                suppressedToolCalls[tcId] = "update_steps"
+                            }
+                            val items = parseUpdateStepsFromToolCall(stepsTitleHint.ifBlank { "update_steps" }, block.input)
+                                ?: parseUpdateStepsFromToolCall(stepsTitleHint.ifBlank { "update_steps" }, block.output)
+                                ?: if (knownSuppressed == "update_steps" || rawName.isNotEmpty()) {
+                                    parseUpdateStepsFromToolCall("update_steps", block.input)
+                                        ?: parseUpdateStepsFromToolCall("update_steps", block.output)
+                                } else null
+                            if (!items.isNullOrEmpty()) {
+                                _events.emit(AcpEvent.PlanEvent(sid, items))
+                            }
+                        }
+                        isUpdateFocus -> {
+                            if (tcId.isNotEmpty()) {
+                                if (suppressedToolCalls.size > 500) suppressedToolCalls.clear()
+                                suppressedToolCalls[tcId] = "update_focus"
+                            }
+                            val focus = parseUpdateFocusFromToolCall(focusTitleHint.ifBlank { "update_focus" }, block.input)
+                                ?: if (knownSuppressed == "update_focus" || rawName.isNotEmpty()) {
+                                    parseUpdateFocusFromToolCall("update_focus", block.input)
+                                } else null
+                            if (!focus.isNullOrBlank()) {
+                                _events.emit(AcpEvent.FocusUpdated(sid, focus))
+                            }
+                        }
+                        isExitPlan -> {
+                            val summary = parseExitPlanSummary(block.input)
+                                .ifBlank { parseExitPlanSummary(block.output) }
+                            val cleanBlock = if (summary.isNotBlank() && block.output.isBlank()) {
+                                block.copy(output = summary)
+                            } else {
+                                block
+                            }
+                            _events.emit(AcpEvent.ToolCallEvent(sid, isUpdate = (kind == "tool_call_update"), block = cleanBlock))
+                            val shouldEmitApproval = shouldEmitExitPlanApproval(
+                                toolCallId = tcId,
+                                summary = summary,
+                                isUpdate = (kind == "tool_call_update"),
+                                seenToolCalls = exitPlanToolCalls,
+                                emittedWithSummary = exitPlanApprovalEmitted
                             )
+                            if (tcId.isNotEmpty()) {
+                                if (exitPlanToolCalls.size > 200) {
+                                    exitPlanToolCalls.clear()
+                                    exitPlanApprovalEmitted.clear()
+                                }
+                                exitPlanToolCalls[tcId] = effectiveTitle.ifBlank { "exit_plan_mode" }
+                            }
+                            if (shouldEmitApproval) {
+                                _events.emit(AcpEvent.PlanApprovalRequested(sid, summary))
+                            }
+                        }
+                        else -> {
+                            _events.emit(AcpEvent.ToolCallEvent(sid, isUpdate = (kind == "tool_call_update"), block = block))
                         }
                     }
-                    _events.emit(AcpEvent.PlanEvent(sid, items))
+                }
+                "plan", "plan_update" -> {
+                    val entries = update.optJSONArray("entries") ?: update.optJSONArray("steps")
+                    val items = parsePlanItemsFromJsonArray(entries)
+                    if (items.isNotEmpty()) {
+                        _events.emit(AcpEvent.PlanEvent(sid, items))
+                    }
+                }
+                "focus_update", "agent_focus_update" -> {
+                    val focus = update.optNonNullString("focus")
+                        .ifBlank { update.optNonNullString("text") }
+                        .replace('\n', ' ')
+                        .trim()
+                    if (focus.isNotEmpty()) {
+                        _events.emit(AcpEvent.FocusUpdated(sid, focus))
+                    }
                 }
                 "available_commands_update" -> {
                     val cmdsArr = update.optJSONArray("availableCommands") ?: JSONArray()
@@ -712,9 +802,11 @@ class AcpClient(private val context: Context) {
             }
         }
 
-        val rawIn = u.opt("rawInput")?.let {
-            if (it == JSONObject.NULL || it.toString() == "{}") "" else it.toString()
-        } ?: ""
+        val rawIn = (u.opt("rawInput")?.takeUnless { it == JSONObject.NULL || it.toString() == "{}" }
+            ?: u.opt("input")?.takeUnless { it == JSONObject.NULL || it.toString() == "{}" }
+            ?: u.opt("arguments")?.takeUnless { it == JSONObject.NULL || it.toString() == "{}" })
+            ?.toString()
+            ?: ""
 
         var locationPath = ""
         var locationLine = 0
@@ -1628,3 +1720,201 @@ class AcpClient(private val context: Context) {
 }
 
 class AcpRpcException(val code: Int, message: String) : Exception(message)
+
+private val UPDATE_STEPS_TITLE_REGEX =
+    Regex("""(?:^|[:.\s/])update[\s_-]*steps(?:$|[\s(:])""", RegexOption.IGNORE_CASE)
+private val UPDATE_FOCUS_TITLE_REGEX =
+    Regex("""(?:^|[:.\s/])update[\s_-]*focus(?:$|[\s(:])""", RegexOption.IGNORE_CASE)
+private val EXIT_PLAN_MODE_TITLE_REGEX =
+    Regex("""(?:^|[:.\s/])exit[\s_-]*plan[\s_-]*mode(?:$|[\s(:])""", RegexOption.IGNORE_CASE)
+
+private fun JSONObject.optNonNullString(key: String): String {
+    if (!has(key) || isNull(key)) return ""
+    val v = opt(key) ?: return ""
+    if (v == JSONObject.NULL || v is JSONObject || v is JSONArray) return ""
+    return v.toString().trim()
+}
+
+private fun parseJsonObjectFlexible(raw: String): JSONObject? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("{")) {
+        return runCatching { JSONObject(trimmed) }.getOrNull()
+    }
+    if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+        val unwrapped = runCatching { JSONArray("[$trimmed]").optString(0, "") }.getOrNull().orEmpty().trim()
+        if (unwrapped.startsWith("{")) {
+            return runCatching { JSONObject(unwrapped) }.getOrNull()
+        }
+    }
+    return null
+}
+
+private fun unwrapNestedPayloadObject(obj: JSONObject): JSONObject {
+    for (wrapperKey in listOf("arguments", "input", "params")) {
+        val nested = obj.opt(wrapperKey) ?: continue
+        when (nested) {
+            is JSONObject -> return nested
+            is String -> parseJsonObjectFlexible(nested)?.let { return it }
+        }
+    }
+    return obj
+}
+
+internal fun isUpdateStepsToolTitle(title: String): Boolean =
+    UPDATE_STEPS_TITLE_REGEX.containsMatchIn(title.trim())
+
+internal fun isUpdateFocusToolTitle(title: String): Boolean =
+    UPDATE_FOCUS_TITLE_REGEX.containsMatchIn(title.trim())
+
+private fun extractToolNameFromRawInput(rawInput: String): String {
+    val root = parseJsonObjectFlexible(rawInput) ?: return ""
+    return root.optNonNullString("tool")
+        .ifBlank { root.optNonNullString("name") }
+        .ifBlank { root.optNonNullString("toolName") }
+        .ifBlank { root.optNonNullString("tool_name") }
+}
+
+internal fun isUpdateStepsToolCall(title: String, rawInput: String, rawName: String = ""): Boolean {
+    if (isUpdateStepsToolTitle(title) || (rawName.isNotEmpty() && isUpdateStepsToolTitle(rawName))) return true
+    val embeddedTool = extractToolNameFromRawInput(rawInput)
+    if (embeddedTool.isNotEmpty() && isUpdateStepsToolTitle(embeddedTool)) return true
+    return false
+}
+
+internal fun isUpdateFocusToolCall(title: String, rawInput: String, rawName: String = ""): Boolean {
+    if (isUpdateFocusToolTitle(title) || (rawName.isNotEmpty() && isUpdateFocusToolTitle(rawName))) return true
+    val embeddedTool = extractToolNameFromRawInput(rawInput)
+    if (embeddedTool.isNotEmpty() && isUpdateFocusToolTitle(embeddedTool)) return true
+    return false
+}
+
+internal fun shouldEmitExitPlanApproval(
+    toolCallId: String,
+    summary: String,
+    isUpdate: Boolean,
+    seenToolCalls: Map<String, String>,
+    emittedWithSummary: MutableMap<String, Boolean>
+): Boolean {
+    if (toolCallId.isEmpty()) return !isUpdate
+    val alreadySeen = seenToolCalls.containsKey(toolCallId)
+    if (!alreadySeen) {
+        emittedWithSummary[toolCallId] = summary.isNotBlank()
+        return true
+    }
+    val hadSummary = emittedWithSummary[toolCallId] == true
+    if (!hadSummary && summary.isNotBlank()) {
+        emittedWithSummary[toolCallId] = true
+        return true
+    }
+    return false
+}
+
+internal fun parsePlanItemsFromJsonArray(arr: JSONArray?): List<PlanItem> {
+    if (arr == null || arr.length() == 0) return emptyList()
+    return buildList {
+        for (i in 0 until arr.length()) {
+            val rawItem = arr.opt(i) ?: continue
+            when (rawItem) {
+                is JSONObject -> {
+                    val content = rawItem.optNonNullString("content")
+                        .ifBlank { rawItem.optNonNullString("title") }
+                        .ifBlank { rawItem.optNonNullString("label") }
+                        .ifBlank { rawItem.optNonNullString("description") }
+                    if (content.isBlank()) continue
+                    val status = normalizePlanStepStatus(
+                        rawItem.optNonNullString("status")
+                            .ifBlank { rawItem.optNonNullString("state") }
+                            .ifBlank { "pending" }
+                    )
+                    val priority = rawItem.optNonNullString("priority")
+                    add(PlanItem(content = content, status = status, priority = priority))
+                }
+                is String -> {
+                    val clean = rawItem.trim()
+                    if (clean.isNotEmpty()) {
+                        add(PlanItem(content = clean, status = "pending"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun parseUpdateStepsFromToolCall(title: String, rawInput: String): List<PlanItem>? {
+    if (!isUpdateStepsToolCall(title, rawInput)) return null
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("[")) {
+        val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return null
+        return parsePlanItemsFromJsonArray(arr).takeIf { it.isNotEmpty() }
+    }
+    val root = parseJsonObjectFlexible(trimmed) ?: return null
+    val candidates = listOf(root, unwrapNestedPayloadObject(root))
+    for (obj in candidates) {
+        val arr = obj.optJSONArray("steps")
+            ?: obj.optJSONArray("entries")
+            ?: obj.optJSONArray("plan")
+            ?: obj.optJSONArray("items")
+        if (arr != null) {
+            val parsed = parsePlanItemsFromJsonArray(arr)
+            if (parsed.isNotEmpty()) return parsed
+        }
+    }
+    return null
+}
+
+internal fun parseUpdateFocusFromToolCall(title: String, rawInput: String): String? {
+    if (!isUpdateFocusToolCall(title, rawInput)) return null
+    val root = parseJsonObjectFlexible(rawInput)
+    if (root != null) {
+        val candidates = listOf(root, unwrapNestedPayloadObject(root))
+        for (obj in candidates) {
+            for (k in listOf("focus", "text", "status", "message", "label", "summary")) {
+                val v = obj.optNonNullString(k).replace('\n', ' ').trim()
+                if (v.isNotEmpty()) return v
+            }
+        }
+    }
+    val trimmedInput = rawInput.trim()
+    if (trimmedInput.isNotEmpty() && !trimmedInput.startsWith("{") && !trimmedInput.startsWith("[")) {
+        return trimmedInput.replace('\n', ' ').trim().takeIf { it.isNotEmpty() }
+    }
+    val match = UPDATE_FOCUS_TITLE_REGEX.find(title.trim())
+    if (match != null) {
+        val rawTail = title.trim().substring(match.range.last + 1)
+            .trimStart(':', '-', ' ', '·', '—')
+            .trim()
+        val tail = if (match.value.endsWith("(") && rawTail.endsWith(")")) {
+            rawTail.dropLast(1).trim()
+        } else {
+            rawTail
+        }
+        if (tail.isNotEmpty()) return tail
+    }
+    return null
+}
+
+internal fun isExitPlanModeToolCall(title: String, rawInput: String): Boolean {
+    if (EXIT_PLAN_MODE_TITLE_REGEX.containsMatchIn(title.trim())) return true
+    val embeddedTool = extractToolNameFromRawInput(rawInput)
+    return embeddedTool.isNotEmpty() && EXIT_PLAN_MODE_TITLE_REGEX.containsMatchIn(embeddedTool)
+}
+
+internal fun parseExitPlanSummary(rawInput: String): String {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) return ""
+    val root = parseJsonObjectFlexible(trimmed)
+    if (root != null) {
+        val candidates = listOf(root, unwrapNestedPayloadObject(root))
+        for (obj in candidates) {
+            for (k in listOf("summary", "planSummary", "plan_summary", "plan", "message", "reason", "description", "title")) {
+                val v = obj.optNonNullString(k)
+                if (v.isNotEmpty()) return v
+            }
+        }
+        return ""
+    }
+    if (trimmed.startsWith("[")) return ""
+    return trimmed
+}

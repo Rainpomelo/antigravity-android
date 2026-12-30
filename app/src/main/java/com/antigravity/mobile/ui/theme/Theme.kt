@@ -2,6 +2,8 @@ package com.antigravity.mobile.ui.theme
 
 import android.os.Build
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
@@ -45,11 +47,18 @@ object AgyMotion {
     val AppleTabScaleSpring = spring<Float>(dampingRatio = 0.66f, stiffness = 380f)
     val ApplePopupScaleSpring = spring<Float>(dampingRatio = 0.60f, stiffness = 390f)
     val ApplePopupExitSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 540f)
-    val AppleExpandSizeSpring = spring<IntSize>(dampingRatio = 0.65f, stiffness = 380f)
+    val AppleExpandSizeSpring = spring<IntSize>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = 450f,
+        visibilityThreshold = IntSize.VisibilityThreshold
+    )
     val AppleDialogScaleSpring = spring<Float>(dampingRatio = 0.58f, stiffness = 420f)
     val AppleSheetSpring = spring<Float>(dampingRatio = 0.64f, stiffness = 360f)
     val ApplePressScaleSpring = spring<Float>(dampingRatio = 0.48f, stiffness = 500f)
-    val AppleChevronSpring = spring<Float>(dampingRatio = 0.56f, stiffness = 440f)
+    val AppleChevronSpring = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = 480f
+    )
     val AppleDrawerOpenSpring = spring<Float>(dampingRatio = 0.62f, stiffness = 280f)
     val AppleDrawerCloseSpring = spring<Float>(dampingRatio = 0.68f, stiffness = 340f)
     val AppleSheetOpenSpring = spring<Float>(dampingRatio = 0.68f, stiffness = 330f)

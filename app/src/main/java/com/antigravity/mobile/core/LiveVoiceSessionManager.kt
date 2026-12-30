@@ -61,6 +61,7 @@ data class LiveVoiceState(
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = true,
     val isFullDuplex: Boolean = true,
+    val isPausedForCall: Boolean = false,
     val startedAtMs: Long = 0L,
     val conversationId: String? = null,
     val requestedResumeId: String? = null,
@@ -80,7 +81,9 @@ data class LiveVoiceState(
     val isActive: Boolean
         get() = phase != LiveVoicePhase.IDLE && phase != LiveVoicePhase.ERROR
 
-    fun phaseLabel(isEn: Boolean): String = when (phase) {
+    fun phaseLabel(isEn: Boolean): String = if (isPausedForCall && isActive) {
+        if (isEn) "Paused (call)" else "来电暂停"
+    } else when (phase) {
         LiveVoicePhase.IDLE -> ""
         LiveVoicePhase.CONNECTING -> if (isEn) "Connecting" else "连接中"
         LiveVoicePhase.LISTENING -> if (isEn) "Listening" else "聆听中"
@@ -99,6 +102,19 @@ data class LiveVoiceState(
         LiveVoicePhase.SPEAKING -> if (isEn) "Replying" else "回复中"
         LiveVoicePhase.ERROR -> if (isEn) "Call failed" else "通话失败"
     }
+}
+
+internal fun shouldStopOnVoiceSessionEnd(
+    activeCallInFlight: Boolean,
+    voiceSessionStarted: Boolean,
+    activeSessionId: String?,
+    endSessionId: String?
+): Boolean {
+    if (!activeCallInFlight || !voiceSessionStarted) return false
+    if (!activeSessionId.isNullOrBlank() && !endSessionId.isNullOrBlank() && activeSessionId != endSessionId) {
+        return false
+    }
+    return true
 }
 
 internal fun normalizeVoiceQueryKey(raw: String): String {
@@ -271,6 +287,7 @@ object LiveVoiceSessionManager {
     @Volatile private var speakerConnected = false
     @Volatile private var micConnected = false
     @Volatile private var voiceSessionStarted = false
+    @Volatile private var activeVoiceSessionId: String? = null
     @Volatile private var activeCallUsingStandby = false
     @Volatile private var callRequestedResumeId: String? = null
     @Volatile private var callBaselineLines: List<LiveVoiceTranscriptLine> = emptyList()
@@ -296,6 +313,8 @@ object LiveVoiceSessionManager {
     private val CONV_ID_REGEX = Regex("""conversation_id:([A-Za-z0-9-]+)""")
     private val STREAMING_CONV_REGEX = Regex("""Streaming conversation ([A-Za-z0-9-]+)""")
     private val VOICE_NAME_REGEX = Regex("""voice:([A-Za-z0-9_-]+)""")
+    private val SESSION_ID_REGEX = Regex("""session_id:([A-Za-z0-9_-]+)""")
+    private val END_REASON_REGEX = Regex("""end_reason:([A-Za-z0-9_-]+)""")
     private val SYNTHETIC_USER_LINE_REGEX = Regex("""^user\s*:\s*"(.*)"\s*$""", RegexOption.IGNORE_CASE)
 
     fun dismissError() {
@@ -350,14 +369,12 @@ object LiveVoiceSessionManager {
             val alive = standbyProc?.isAlive == true && standbyBridge != null
             if (alive && standbyMode == mode &&
                 standbyWorkspace == desiredWorkspace &&
+                standbyModel == desiredModel &&
                 (standbyReady || standbyWarmingJob?.isActive == true)
             ) {
-                // Keep idle standby model/speaker/duplex synced in place without rebooting PTY
+                // Keep idle standby speaker/duplex synced in place without rebooting PTY or touching settings.json via /model
                 if (standbyReady && !activeCallInFlight) {
                     scope.launch {
-                        if (standbyModel != desiredModel) {
-                            switchStandbyModelInPlace(desiredModel)
-                        }
                         syncStandbyVoiceSettings(desiredDuplex, desiredSpeaker)
                     }
                 }
@@ -375,29 +392,24 @@ object LiveVoiceSessionManager {
         }
     }
 
-    /** Switches the warm standby PTY's active model in place via `/model` without restarting. */
+    /** Re-warms standby PTY with `--model` when target model changes so global settings.json is never overwritten by `/model`. */
     fun syncStandbyModel(context: Context, mode: ExecutionMode, targetModel: String?) {
         val appCtx = context.applicationContext
         val prefs = AppPrefs(appCtx)
         if (!prefs.liveVoicePrewarm || activeCallInFlight) return
         val desiredModel = resolveVoiceModel(prefs, targetModel)
         val desiredWorkspace = prefs.workspaceCwd.ifBlank { "/sdcard" }
-        val shouldSwitch = synchronized(standbyLock) {
+        val needsRestart = synchronized(standbyLock) {
             standbyProc?.isAlive == true &&
                 standbyMode == mode &&
                 standbyWorkspace == desiredWorkspace &&
-                standbyReady &&
                 standbyModel != desiredModel
         }
-        if (!shouldSwitch) return
-        scope.launch {
-            if (!activeCallInFlight) {
-                switchStandbyModelInPlace(desiredModel)
-            }
-        }
+        if (!needsRestart) return
+        prewarmStandby(appCtx, mode, desiredModel)
     }
 
-    /** Updates model/speaker/duplex setting on an already-warm idle standby without restarting it. */
+    /** Updates speaker/duplex in place when model matches; re-warms with `--model` if model changed. */
     fun notifySettingsChanged(context: Context, mode: ExecutionMode, preferredModel: String? = null) {
         val appCtx = context.applicationContext
         val prefs = AppPrefs(appCtx)
@@ -410,13 +422,10 @@ object LiveVoiceSessionManager {
         val desiredDuplex = prefs.liveVoiceFullDuplex
         val desiredWorkspace = prefs.workspaceCwd.ifBlank { "/sdcard" }
         if (standbyProc?.isAlive == true && standbyMode == mode &&
-            standbyWorkspace == desiredWorkspace && standbyReady
+            standbyWorkspace == desiredWorkspace && standbyModel == desiredModel && standbyReady
         ) {
             if (!activeCallInFlight) {
                 scope.launch {
-                    if (standbyModel != desiredModel) {
-                        switchStandbyModelInPlace(desiredModel)
-                    }
                     syncStandbyVoiceSettings(desiredDuplex, desiredSpeaker)
                 }
             }
@@ -557,7 +566,7 @@ object LiveVoiceSessionManager {
                         if (activeCallInFlight) {
                             speakIdleJob?.cancel()
                             _state.update { cur ->
-                                if (!cur.isActive) cur else cur.copy(
+                                if (!cur.isActive || cur.isPausedForCall) cur else cur.copy(
                                     phase = LiveVoicePhase.USER_SPEAKING,
                                     aiAmplitude = 0f,
                                     isToolRunning = false,
@@ -566,9 +575,32 @@ object LiveVoiceSessionManager {
                             }
                         }
                     },
-                    onAudioFocusLost = {
+                    onPhoneCallPauseChanged = { paused ->
                         if (activeCallInFlight) {
-                            stopSession(appCtx)
+                            if (paused) {
+                                speakIdleJob?.cancel()
+                                val detail = AppI18n.tr("来电暂停", "Paused (call)")
+                                _state.update { cur ->
+                                    if (!cur.isActive) cur else cur.copy(
+                                        isPausedForCall = true,
+                                        phase = if (cur.phase == LiveVoicePhase.CONNECTING) cur.phase else LiveVoicePhase.LISTENING,
+                                        userAmplitude = 0f,
+                                        aiAmplitude = 0f,
+                                        statusDetail = detail
+                                    )
+                                }
+                                AgyEngineService.updateLiveVoiceNotification(appCtx, detail)
+                            } else {
+                                val detail = AppI18n.tr("聆听中", "Listening")
+                                _state.update { cur ->
+                                    if (!cur.isActive) cur else cur.copy(
+                                        isPausedForCall = false,
+                                        phase = if (cur.phase == LiveVoicePhase.CONNECTING) cur.phase else LiveVoicePhase.LISTENING,
+                                        statusDetail = detail
+                                    )
+                                }
+                                AgyEngineService.updateLiveVoiceNotification(appCtx, detail)
+                            }
                         }
                     },
                     onError = { msg ->
@@ -831,6 +863,7 @@ object LiveVoiceSessionManager {
         speakerConnected = false
         micConnected = false
         voiceSessionStarted = false
+        activeVoiceSessionId = null
         callRequestedResumeId = safeResumeId
         callBaselineLines = emptyList()
         callBaselineLineCount = 0
@@ -860,11 +893,12 @@ object LiveVoiceSessionManager {
         callDriverJob?.cancel()
         callDriverJob = scope.launch {
             try {
-                // Ensure a matching standby is running (reuse warm PTY across model changes!)
+                // Ensure a matching standby is running (restart with session-only --model on mismatch so global settings.json stays untouched)
                 val matchingAlive = standbyProc?.isAlive == true &&
                     standbyBridge != null &&
                     standbyMode == mode &&
-                    standbyWorkspace == desiredWorkspace
+                    standbyWorkspace == desiredWorkspace &&
+                    standbyModel == voiceModel
 
                 if (!matchingAlive) {
                     shutdownStandbySync(appCtx)
@@ -929,11 +963,7 @@ object LiveVoiceSessionManager {
                     }
                 }
 
-                // Ensure latest model, duplex & speaker settings are applied in place
-                if (standbyModel != voiceModel) {
-                    switchStandbyModelInPlace(voiceModel, allowDuringCall = true)
-                    if (callGen.get() != myCallGen) return@launch
-                }
+                // Ensure latest duplex & speaker settings are applied in place (model is already pinned via --model)
                 if (standbyConfiguredDuplex != fullDuplex) {
                     sendSlashCommand(stdin, if (fullDuplex) "/voice duplex on" else "/voice duplex off")
                     standbyConfiguredDuplex = fullDuplex
@@ -1041,8 +1071,23 @@ object LiveVoiceSessionManager {
                     return@launch
                 }
                 if (_state.value.phase == LiveVoicePhase.CONNECTING) {
-                    _state.update { it.copy(phase = LiveVoicePhase.LISTENING, statusDetail = AppI18n.tr("聆听中", "Listening")) }
-                    AgyEngineService.updateLiveVoiceNotification(appCtx, AppI18n.tr("聆听中", "Listening"))
+                    _state.update { cur ->
+                        if (cur.phase != LiveVoicePhase.CONNECTING) cur
+                        else {
+                            val detail = if (cur.isPausedForCall) {
+                                AppI18n.tr("来电暂停", "Paused (call)")
+                            } else {
+                                AppI18n.tr("聆听中", "Listening")
+                            }
+                            cur.copy(phase = LiveVoicePhase.LISTENING, statusDetail = detail)
+                        }
+                    }
+                    val notifDetail = if (_state.value.isPausedForCall) {
+                        AppI18n.tr("来电暂停", "Paused (call)")
+                    } else {
+                        AppI18n.tr("聆听中", "Listening")
+                    }
+                    AgyEngineService.updateLiveVoiceNotification(appCtx, notifDetail)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1221,21 +1266,24 @@ object LiveVoiceSessionManager {
             line.contains("voice_session_start") -> {
                 if (!activeCallInFlight) return
                 voiceSessionStarted = true
+                activeVoiceSessionId = SESSION_ID_REGEX.find(line)?.groupValues?.get(1)
                 val cid = CONV_ID_REGEX.find(line)?.groupValues?.get(1)
                 if (!cid.isNullOrBlank()) {
                     standbyActiveConvId = cid
                 }
                 val vName = VOICE_NAME_REGEX.find(line)?.groupValues?.get(1).orEmpty()
-                Log.i(TAG, "voice_session_start conv=$cid voice=$vName")
+                Log.i(TAG, "voice_session_start conv=$cid sessionId=$activeVoiceSessionId voice=$vName")
+                val pausedNow = _state.value.isPausedForCall
+                val detail = if (pausedNow) AppI18n.tr("来电暂停", "Paused (call)") else AppI18n.tr("聆听中", "Listening")
                 _state.update { cur ->
                     if (!cur.isActive) cur else cur.copy(
                         phase = LiveVoicePhase.LISTENING,
                         conversationId = cid ?: cur.conversationId,
                         voiceName = vName.ifBlank { cur.voiceName },
-                        statusDetail = AppI18n.tr("聆听中", "Listening")
+                        statusDetail = detail
                     )
                 }
-                AgyEngineService.updateLiveVoiceNotification(appCtx, AppI18n.tr("聆听中", "Listening"))
+                AgyEngineService.updateLiveVoiceNotification(appCtx, detail)
                 if (!cid.isNullOrBlank()) {
                     startTranscriptPolling(appCtx, cid, activeCallGenSnapshot)
                 }
@@ -1244,7 +1292,7 @@ object LiveVoiceSessionManager {
                 if (!activeCallInFlight) return
                 speakIdleJob?.cancel()
                 _state.update { cur ->
-                    if (!cur.isActive) cur else cur.copy(
+                    if (!cur.isActive || cur.isPausedForCall) cur else cur.copy(
                         phase = LiveVoicePhase.USER_SPEAKING,
                         isToolRunning = false,
                         activeToolKind = "",
@@ -1255,7 +1303,7 @@ object LiveVoiceSessionManager {
             line.contains("type:SPEECH_ENDED") -> {
                 if (!activeCallInFlight) return
                 _state.update { cur ->
-                    if (!cur.isActive) cur else cur.copy(
+                    if (!cur.isActive || cur.isPausedForCall) cur else cur.copy(
                         phase = LiveVoicePhase.THINKING,
                         statusDetail = AppI18n.tr("思考中", "Thinking")
                     )
@@ -1273,7 +1321,7 @@ object LiveVoiceSessionManager {
                         activeToolKind = "",
                         hasNewInteraction = true,
                         hadToolHandoff = true,
-                        statusDetail = AppI18n.tr("准备回复", "Preparing reply")
+                        statusDetail = if (cur.isPausedForCall) cur.statusDetail else AppI18n.tr("准备回复", "Preparing reply")
                     )
                 }
                 refreshTranscriptOnce(appCtx, activeCallGenSnapshot)
@@ -1282,7 +1330,7 @@ object LiveVoiceSessionManager {
                 if (!activeCallInFlight) return
                 speakIdleJob?.cancel()
                 _state.update { cur ->
-                    if (!cur.isActive) cur else cur.copy(
+                    if (!cur.isActive || cur.isPausedForCall) cur else cur.copy(
                         phase = LiveVoicePhase.USER_SPEAKING,
                         isToolRunning = false,
                         activeToolKind = "",
@@ -1305,9 +1353,15 @@ object LiveVoiceSessionManager {
                     killStandby = false
                 )
             }
-            line.contains("voice_session_end") && voiceSessionStarted && activeCallInFlight -> {
-                Log.i(TAG, "Remote voice_session_end received; stopping call")
-                stopSession(appCtx)
+            line.contains("voice_session_end") -> {
+                val endSid = SESSION_ID_REGEX.find(line)?.groupValues?.get(1)
+                val endReason = END_REASON_REGEX.find(line)?.groupValues?.get(1).orEmpty()
+                if (shouldStopOnVoiceSessionEnd(activeCallInFlight, voiceSessionStarted, activeVoiceSessionId, endSid)) {
+                    Log.i(TAG, "Remote voice_session_end received (sessionId=$endSid, reason=$endReason); stopping call")
+                    stopSession(appCtx)
+                } else {
+                    Log.i(TAG, "Ignoring stale/inactive voice_session_end (sessionId=$endSid, active=$activeVoiceSessionId, reason=$endReason)")
+                }
             }
         }
     }
@@ -1498,7 +1552,7 @@ object LiveVoiceSessionManager {
     private fun onAiSpeakingFrame(myCallGen: Long) {
         if (callGen.get() != myCallGen || !activeCallInFlight) return
         _state.update { cur ->
-            if (!cur.isActive || cur.phase == LiveVoicePhase.SPEAKING) cur
+            if (!cur.isActive || cur.isPausedForCall || cur.phase == LiveVoicePhase.SPEAKING) cur
             else cur.copy(
                 phase = LiveVoicePhase.SPEAKING,
                 isToolRunning = false,
@@ -1511,7 +1565,7 @@ object LiveVoiceSessionManager {
             delay(SPEAKING_HOLD_MS)
             if (callGen.get() == myCallGen && activeCallInFlight) {
                 _state.update { cur ->
-                    if (cur.phase == LiveVoicePhase.SPEAKING) {
+                    if (cur.phase == LiveVoicePhase.SPEAKING && !cur.isPausedForCall) {
                         cur.copy(
                             phase = LiveVoicePhase.LISTENING,
                             aiAmplitude = 0f,
@@ -1539,8 +1593,10 @@ object LiveVoiceSessionManager {
 
     private fun failCallAndReset(appCtx: Context, myCallGen: Long, message: String, killStandby: Boolean) {
         if (callGen.get() != myCallGen) return
-        callGen.incrementAndGet()
+        val failToken = callGen.incrementAndGet()
         activeCallInFlight = false
+        voiceSessionStarted = false
+        activeVoiceSessionId = null
         val convId = _state.value.conversationId
         callDriverJob?.cancel(); callDriverJob = null
         speakIdleJob?.cancel(); speakIdleJob = null
@@ -1555,8 +1611,9 @@ object LiveVoiceSessionManager {
         )
         AgyEngineService.setLiveVoiceActive(appCtx, active = false)
         scope.launch {
+            if (callGen.get() != failToken) return@launch
             standbyBridge?.deactivateAudio()
-            if (killStandby || !AppPrefs(appCtx).liveVoicePrewarm) {
+            if (callGen.get() == failToken && (killStandby || !AppPrefs(appCtx).liveVoicePrewarm)) {
                 shutdownStandbySync(appCtx)
             }
         }
@@ -1578,8 +1635,10 @@ object LiveVoiceSessionManager {
         val keepStandby = AppPrefs(appCtx).liveVoicePrewarm && standbyReady && standbyProc?.isAlive == true
 
         // Synchronously invalidate current call and collapse UI immediately (0ms!)
-        callGen.incrementAndGet()
+        val stopToken = callGen.incrementAndGet()
         activeCallInFlight = false
+        voiceSessionStarted = false
+        activeVoiceSessionId = null
         callDriverJob?.cancel(); callDriverJob = null
         speakIdleJob?.cancel(); speakIdleJob = null
         transcriptPollJob?.cancel(); transcriptPollJob = null
@@ -1592,28 +1651,32 @@ object LiveVoiceSessionManager {
         if (!wasInCall) return
 
         scope.launch {
-            // Immediately release mic, speaker, and AudioManager mode (< 50ms)
-            runCatching { standbyBridge?.deactivateAudio() }
+            // Immediately release mic, speaker, and AudioManager mode (< 50ms) unless a new call started
+            if (callGen.get() == stopToken) {
+                runCatching { standbyBridge?.deactivateAudio() }
+            }
 
-            if (keepStandby && standbyProc?.isAlive == true) {
-                // Gracefully hang up /voice live (F7) while leaving the warm PTY ready at '>'
-                val os = standbyStdin
-                if (os != null) {
-                    runCatching {
-                        os.write("\u001b[18~".toByteArray(StandardCharsets.UTF_8))
-                        os.flush()
+            if (callGen.get() == stopToken) {
+                if (keepStandby && standbyProc?.isAlive == true) {
+                    // Gracefully hang up /voice live (F7) while leaving the warm PTY ready at '>'
+                    val os = standbyStdin
+                    if (os != null) {
+                        runCatching {
+                            os.write("\u001b[18~".toByteArray(StandardCharsets.UTF_8))
+                            os.flush()
+                        }
                     }
-                }
-                delay(420L)
-            } else {
-                // Either cancelled during boot or prewarm disabled: send F7 and let transcript flush
-                val os = standbyStdin
-                if (os != null) {
-                    runCatching {
-                        os.write("\u001b[18~".toByteArray(StandardCharsets.UTF_8))
-                        os.flush()
+                    delay(420L)
+                } else {
+                    // Either cancelled during boot or prewarm disabled: send F7 and let transcript flush
+                    val os = standbyStdin
+                    if (os != null) {
+                        runCatching {
+                            os.write("\u001b[18~".toByteArray(StandardCharsets.UTF_8))
+                            os.flush()
+                        }
+                        delay(260L)
                     }
-                    delay(260L)
                 }
             }
 
@@ -1634,7 +1697,7 @@ object LiveVoiceSessionManager {
                 }
             }
 
-            if (!keepStandby || standbyProc?.isAlive != true) {
+            if (callGen.get() == stopToken && (!keepStandby || standbyProc?.isAlive != true)) {
                 shutdownStandbySync(appCtx)
                 if (activeCallUsingStandby && AppPrefs(appCtx).liveVoicePrewarm) {
                     prewarmStandby(appCtx, modeSnapshot)
@@ -1647,14 +1710,14 @@ object LiveVoiceSessionManager {
             if (finalHadInteraction || reqResumeId != null) {
                 standbyConversationDirty = true
                 // Proactively rotate warm standby onto a brand-new conversation UUID for the next fresh call
-                if (keepStandby && standbyProc?.isAlive == true && !activeCallInFlight) {
+                if (callGen.get() == stopToken && keepStandby && standbyProc?.isAlive == true && !activeCallInFlight) {
                     val prevCid = standbyActiveConvId
                     sendSlashCommand(standbyStdin, "/new")
                     val rotDeadline = System.currentTimeMillis() + 1_600L
-                    while (!activeCallInFlight && standbyActiveConvId == prevCid && System.currentTimeMillis() < rotDeadline) {
+                    while (callGen.get() == stopToken && !activeCallInFlight && standbyActiveConvId == prevCid && System.currentTimeMillis() < rotDeadline) {
                         delay(80L)
                     }
-                    if (!activeCallInFlight) {
+                    if (callGen.get() == stopToken && !activeCallInFlight) {
                         standbyConversationDirty = false
                     }
                 }
@@ -1663,7 +1726,7 @@ object LiveVoiceSessionManager {
                 deleteEmptyVoiceChatFiles(appCtx, modeSnapshot, convId)
             }
 
-            if (keepStandby && standbyProc?.isAlive != true) {
+            if (callGen.get() == stopToken && keepStandby && standbyProc?.isAlive != true) {
                 shutdownStandbySync(appCtx)
                 if (AppPrefs(appCtx).liveVoicePrewarm) {
                     prewarmStandby(appCtx, modeSnapshot)

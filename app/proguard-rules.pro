@@ -28,3 +28,27 @@
 -dontwarn android.app.Notification$ProgressStyle
 -dontwarn android.app.IActivityTaskManager
 -dontwarn android.os.ServiceManager
+
+# Keep com.github.mwiede:jsch (com.jcraft.jsch.*): ciphers/KEX/signatures/userauth are
+# instantiated reflectively via Class.forName(JSch.getConfig(...)), so R8 cannot trace them.
+-keep class com.jcraft.jsch.** { *; }
+# BouncyCastle backs JSch's Ed25519 / X25519 / ChaCha20 (com.jcraft.jsch.bc.*) on Android,
+# where the JDK15+ jce EdDSA path is unavailable. Keep lightweight crypto params & engines.
+-keep class org.bouncycastle.crypto.** { *; }
+-keep class org.bouncycastle.math.ec.rfc7748.** { *; }
+-keep class org.bouncycastle.math.ec.rfc8032.** { *; }
+# Optional JSch logger bridges (not shipped)
+-dontwarn org.apache.logging.log4j.**
+-dontwarn org.slf4j.**
+-dontwarn com.jcraft.jsch.bc.**
+-dontwarn com.jcraft.jsch.jgss.**
+-dontwarn com.jcraft.jsch.juz.**
+-dontwarn com.jcraft.jsch.jzlib.**
+-dontwarn org.bouncycastle.jsse.**
+-dontwarn org.bouncycastle.pqc.**
+-dontwarn org.ietf.jgss.**
+-dontwarn com.jcraft.jzlib.**
+-dontwarn com.sun.jna.**
+-dontwarn org.newsclub.net.unix.**
+-dontwarn javax.security.auth.kerberos.**
+-dontwarn java.lang.invoke.MethodHandles**

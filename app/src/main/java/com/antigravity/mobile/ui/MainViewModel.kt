@@ -18,15 +18,7 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.roundToLong
 
-private val DEFAULT_SLASH_COMMANDS = listOf(
-    SlashCommand("clear", ""),
-    SlashCommand("compact", ""),
-    SlashCommand("diff", ""),
-    SlashCommand("usage", ""),
-    SlashCommand("context", ""),
-    SlashCommand("credits", ""),
-    SlashCommand("model", "")
-)
+private val DEFAULT_SLASH_COMMANDS: List<SlashCommand> = AppI18n.DEFAULT_SLASH_COMMANDS
 
 data class MainUiState(
     val mode: ExecutionMode = ExecutionMode.NORMAL,
@@ -45,12 +37,18 @@ data class MainUiState(
     val isStreaming: Boolean = false,
     val runningSessionIds: Set<String> = emptySet(),
     val unreadCompletedSessionIds: Set<String> = emptySet(),
+    val liveVoiceSessionIds: Set<String> = emptySet(),
     val configOptions: List<ConfigOption> = emptyList(),
     val slashCommands: List<SlashCommand> = AppI18n.localizeSlashCommands(DEFAULT_SLASH_COMMANDS),
     val attachedImages: List<AttachedImage> = emptyList(),
     val attachedFiles: List<AttachedFile> = emptyList(),
     val pendingPermission: PermissionRequest? = null,
     val pendingElicitation: ElicitationRequest? = null,
+    val focusText: String = "",
+    val currentModeId: String = "",
+    val pendingPlanApproval: PlanApprovalState? = null,
+    val quotedSnippets: List<QuotedSnippet> = emptyList(),
+    val sideQuestion: SideQuestionState = SideQuestionState(),
     val contextUsedTokens: Long = 0L,
     val contextMaxTokens: Long = 0L,
     val usageStats: TurnUsageStats = TurnUsageStats(),
@@ -200,6 +198,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val sessionTurnTokens = mutableMapOf<String, Long>()
     private val inFlightPrompts = mutableMapOf<String, Int>()
     private val backgroundSessions = mutableMapOf<String, BackgroundSession>()
+    private val pendingElicitationsBySession = mutableMapOf<String, ElicitationRequest>()
+    private val pendingPlanApprovalsBySession = mutableMapOf<String, PlanApprovalState>()
+    private val dismissedPlanApprovalSessionTurns = mutableSetOf<Pair<String, Long>>()
+    private val ephemeralSideSessionIds = mutableSetOf<String>()
+    private var sideQuestionActiveAssistantId: String? = null
+    private var sideQuestionTurnJob: Job? = null
     private var rawSessions: List<SessionSummary> = emptyList()
     private var connectJob: Job? = null
     private var cachedManifest: CliUpdateManifest? = null
@@ -238,6 +242,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val liveVoiceBlockStartMs = mutableMapOf<String, Long>()
     private var liveVoiceBlockStartCallMs: Long = 0L
     private var lastAllocatedLiveBlockMs: Long = 0L
+    @Volatile private var lastEndedLiveVoiceStartedAtMs: Long = 0L
+    private val lastEndedLiveVoiceStartedAtBySession = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    companion object {
+        private const val PENDING_LIVE_VOICE_SESSION_ID = "__live_voice_pending__"
+    }
 
     private fun stableLiveVoiceBlockStartMs(key: String, callStartedAtMs: Long): Long {
         if (callStartedAtMs != liveVoiceBlockStartCallMs) {
@@ -252,26 +262,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun activeLiveVoiceSessionIds(): Set<String> {
-        val lv = LiveVoiceSessionManager.state.value
+    private fun activeLiveVoiceSessionIds(lv: LiveVoiceState = LiveVoiceSessionManager.state.value): Set<String> {
         if (!lv.isActive) return emptySet()
-        return buildSet {
-            lv.conversationId?.takeIf { it.isNotBlank() }?.let(::add)
+        val ids = buildSet {
             lv.requestedResumeId?.takeIf { it.isNotBlank() }?.let(::add)
+            lv.conversationId?.takeIf { it.isNotBlank() }?.let(::add)
         }
+        return if (ids.isNotEmpty()) ids else setOf(PENDING_LIVE_VOICE_SESSION_ID)
     }
 
-    private fun activeLiveVoicePrimaryId(): String? {
-        val lv = LiveVoiceSessionManager.state.value
+    private fun activeLiveVoicePrimaryId(lv: LiveVoiceState = LiveVoiceSessionManager.state.value): String? {
         if (!lv.isActive) return null
         return lv.requestedResumeId?.takeIf { it.isNotBlank() }
             ?: lv.conversationId?.takeIf { it.isNotBlank() }
+            ?: PENDING_LIVE_VOICE_SESSION_ID
     }
 
     private fun withActiveLiveVoiceSession(sessions: List<SessionSummary>): List<SessionSummary> {
         val lv = LiveVoiceSessionManager.state.value
-        if (!lv.isActive || !lv.hasNewInteraction) return sessions
-        val primaryId = activeLiveVoicePrimaryId() ?: return sessions
+        if (!lv.isActive) return sessions
+        val primaryId = activeLiveVoicePrimaryId(lv) ?: return sessions
         val firstUserTitle = lv.transcriptLines
             .firstOrNull { it.role.equals("ROLE_USER", ignoreCase = true) && it.text.isNotBlank() }
             ?.text
@@ -282,12 +292,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val liveTitle = firstUserTitle?.takeIf { it.isNotBlank() }
             ?: AppI18n.tr("实时语音", "Live voice")
         val placeholders = setOf("", "新对话", "New chat", "Untitled", "未命名")
-        val nowIso = java.time.Instant.now().toString()
+        val callIso = if (lv.startedAtMs > 0L) {
+            java.time.Instant.ofEpochMilli(lv.startedAtMs).toString()
+        } else {
+            java.time.Instant.now().toString()
+        }
         val existingIdx = sessions.indexOfFirst { it.sessionId == primaryId }
         if (existingIdx >= 0) {
+            if (!lv.hasNewInteraction) return sessions
             val existing = sessions[existingIdx]
             val nextTitle = if (existing.title.trim() in placeholders) liveTitle else existing.title
-            val patched = existing.copy(title = nextTitle, updatedAt = nowIso)
+            val patched = existing.copy(title = nextTitle, updatedAt = callIso)
             val others = sessions.toMutableList().apply { removeAt(existingIdx) }
             return if (patched.isPinned) {
                 listOf(patched) + others
@@ -300,7 +315,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sessionId = primaryId,
             title = liveTitle,
             cwd = _uiState.value.workspaceCwd.ifBlank { normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" }) },
-            updatedAt = nowIso,
+            updatedAt = callIso,
             isPinned = false
         )
         val pinnedCount = sessions.count { it.isPinned }
@@ -328,8 +343,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val turnBurstIntervals: Int,
         val turnToolRunning: Boolean,
         val turnHadToolCall: Boolean,
-        val isStreaming: Boolean = true
+        val isStreaming: Boolean = true,
+        val focusText: String = "",
+        val currentModeId: String = "",
+        val pendingElicitation: ElicitationRequest? = null,
+        val pendingPlanApproval: PlanApprovalState? = null
     )
+
+    private fun extractModeId(options: List<ConfigOption>, fallback: String = ""): String {
+        val modeOpt = options.firstOrNull { it.id == "mode" || it.category == "mode" }
+        return modeOpt?.currentValue?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+    }
+
+    private fun isPlanModeId(modeId: String): Boolean =
+        modeId.contains("plan", ignoreCase = true)
+
+    private fun resolveNonPlanModeId(options: List<ConfigOption>): String {
+        val modeOpt = options.firstOrNull { it.id == "mode" || it.category == "mode" }
+        val choices = modeOpt?.choices.orEmpty()
+        val preferred = choices.firstOrNull { it.value.equals("auto", ignoreCase = true) }
+            ?: choices.firstOrNull {
+                it.value.equals("default", ignoreCase = true) ||
+                    it.value.contains("default", ignoreCase = true) ||
+                    it.value.contains("ask", ignoreCase = true)
+            }
+            ?: choices.firstOrNull { it.value.contains("accept", ignoreCase = true) }
+            ?: choices.firstOrNull { !it.value.contains("plan", ignoreCase = true) }
+        return preferred?.value ?: "default"
+    }
+
+    private fun latestPlanItemsFromMessages(messages: List<ChatMessage>): List<PlanItem> {
+        val lastAssistant = messages.lastOrNull() as? ChatMessage.AssistantMessage ?: return emptyList()
+        val planBlock = lastAssistant.blocks.lastOrNull { it is AssistantBlock.PlanBlock } as? AssistantBlock.PlanBlock
+        return planBlock?.items.orEmpty()
+    }
 
     private fun nextTurnToken(sessionId: String): Long {
         val next = (sessionTurnTokens[sessionId] ?: 0L) + 1L
@@ -340,7 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun detachCurrentSessionIfStreaming() {
         val st = _uiState.value
         val sid = st.currentSessionId ?: return
-        val isLiveVoice = sid in activeLiveVoiceSessionIds() && LiveVoiceSessionManager.state.value.hasNewInteraction
+        val isLiveVoice = sid in activeLiveVoiceSessionIds()
         if (!st.isStreaming && !isLiveVoice) return
         backgroundSessions[sid] = BackgroundSession(
             sessionId = sid,
@@ -363,11 +410,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             turnBurstIntervals = turnBurstIntervals,
             turnToolRunning = turnToolRunning,
             turnHadToolCall = turnHadToolCall,
-            isStreaming = st.isStreaming
+            isStreaming = st.isStreaming,
+            focusText = st.focusText,
+            currentModeId = st.currentModeId,
+            pendingElicitation = st.pendingElicitation?.takeIf { it.sessionId.isBlank() || it.sessionId == sid },
+            pendingPlanApproval = st.pendingPlanApproval?.takeIf { it.sessionId == sid }
         )
         _uiState.update { cur ->
             cur.copy(
-                runningSessionIds = cur.runningSessionIds + sid,
+                runningSessionIds = if (st.isStreaming) cur.runningSessionIds + sid else cur.runningSessionIds,
                 unreadCompletedSessionIds = cur.unreadCompletedSessionIds - sid
             )
         }
@@ -390,12 +441,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         replayingHistory = false
         replayBuffer.clear()
         val lv = LiveVoiceSessionManager.state.value
-        val restoredMessages = if (bg.sessionId in activeLiveVoiceSessionIds() && lv.transcriptLines.isNotEmpty()) {
+        val restoredMessages = if (bg.sessionId in activeLiveVoiceSessionIds(lv) && lv.transcriptLines.isNotEmpty()) {
             mergeVoiceChatLines(bg.messages, lv.transcriptLines, replaceLivePrefix = true, callStartedAtMs = lv.startedAtMs)
         } else {
             bg.messages
         }
-        val keepInRunning = bg.sessionId in activeLiveVoiceSessionIds() && lv.hasNewInteraction
+        val keepInRunning = bg.isStreaming || bg.sessionId in inFlightPrompts
+        val restoredElicitation = bg.pendingElicitation
+            ?: pendingElicitationsBySession[bg.sessionId]
+        val restoredModeId = bg.currentModeId.ifBlank { extractModeId(bg.configOptions, "") }
+        val restoredPlanApproval = (bg.pendingPlanApproval ?: pendingPlanApprovalsBySession[bg.sessionId])
+            ?.takeIf { it.sessionId == bg.sessionId }
         _uiState.update { st ->
             st.copy(
                 currentSessionId = bg.sessionId,
@@ -411,7 +467,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 contextUsedTokens = bg.contextUsedTokens,
                 contextMaxTokens = bg.contextMaxTokens,
                 usageStats = bg.usageStats,
-                pendingElicitation = null,
+                pendingElicitation = restoredElicitation,
+                focusText = bg.focusText,
+                currentModeId = restoredModeId,
+                pendingPlanApproval = restoredPlanApproval,
                 sessionLoadedVersion = st.sessionLoadedVersion + 1,
                 statusText = if (bg.isStreaming) {
                     "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("生成中", "Generating")}"
@@ -866,6 +925,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.onStopLiveVoiceRequested = { stopLiveVoice() }
         AgyEngineService.onLiveVoiceHangupRequested = { stopLiveVoice() }
         AgyEngineService.onFocusLiveVoiceSessionRequested = { focusActiveLiveVoiceSession() }
+        AgyEngineService.onRespondElicitationFromOverlay = { rpcId, action, content ->
+            respondElicitationByRpcId(rpcId, action, if (action == "accept") content else null)
+        }
+        AgyEngineService.onExitPlanModeFromOverlay = { exitPlanMode() }
+        AgyEngineService.onApprovePlanFromOverlay = { approvePlanAndExecute() }
+        AgyEngineService.onDismissPlanApprovalFromOverlay = { dismissPlanApproval() }
+        AgyEngineService.onAddQuotedSnippetFromOverlay = { text, sourceRole -> addQuotedSnippet(text, sourceRole) }
+        AgyEngineService.onRemoveQuotedSnippetFromOverlay = { id -> removeQuotedSnippet(id) }
         LiveVoiceSessionManager.onSessionEnded = onEnd@{ event ->
             if (!event.hadNewInteraction) {
                 return@onEnd
@@ -874,9 +941,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val targetId = event.conversationId?.takeIf { it.isNotBlank() }
                 ?: event.requestedResumeId?.takeIf { it.isNotBlank() }
                 ?: return@onEnd
+            val endedCallStartedAtMs = lastEndedLiveVoiceStartedAtBySession[targetId]
+                ?: event.requestedResumeId?.let { lastEndedLiveVoiceStartedAtBySession[it] }
+                ?: lastEndedLiveVoiceStartedAtMs
+            // Do not overwrite/strip a newer call's live overlay if user rapidly started Call #2 during F7 flush
+            if (LiveVoiceSessionManager.state.value.isActive) {
+                return@onEnd
+            }
             viewModelScope.launch {
                 val activeMode = _uiState.value.mode
                 val flushedVoice = cliManager.loadVoiceChatLines(activeMode, targetId)
+                if (LiveVoiceSessionManager.state.value.isActive) return@launch
                 val hasAnyHandoff = event.hadToolHandoff ||
                     flushedVoice.any { it.role.equals("ROLE_HANDOFF", ignoreCase = true) }
                 val curBeforeSync = _uiState.value
@@ -891,15 +966,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (willSyncHistory) {
                     if (isBlankNewVoiceBefore && curBeforeSync.currentSessionId == null) {
                         _uiState.update { st ->
+                            if (LiveVoiceSessionManager.state.value.isActive) return@update st
                             if (st.currentSessionId == null && st.messages.isEmpty()) {
                                 st.copy(currentSessionId = targetId)
                             } else st
                         }
                     }
+                    if (LiveVoiceSessionManager.state.value.isActive) return@launch
                     val synced = syncVoiceSessionSilently(targetId, flushedVoice)
-                    if (!synced && flushedVoice.isNotEmpty()) {
+                    if (!synced && flushedVoice.isNotEmpty() && !LiveVoiceSessionManager.state.value.isActive) {
                         val diskHandoffs = cliManager.loadTranscriptHandoffTurns(activeMode, targetId)
+                        if (LiveVoiceSessionManager.state.value.isActive) return@launch
                         _uiState.update { st ->
+                            if (LiveVoiceSessionManager.state.value.isActive) return@update st
                             val sameConv = st.currentSessionId == targetId ||
                                 (event.requestedResumeId != null && st.currentSessionId == event.requestedResumeId)
                             val isBlankNewVoice = event.requestedResumeId == null && st.messages.isEmpty()
@@ -912,9 +991,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 st.messages
                             }
                             val merged = mergeVoiceChatLines(
-                                base,
-                                flushedVoice,
-                                replaceLivePrefix = !useDiskBase
+                                baseMessages = base,
+                                voiceLines = flushedVoice,
+                                replaceLivePrefix = !useDiskBase,
+                                callStartedAtMs = endedCallStartedAtMs
                             )
                             st.copy(
                                 currentSessionId = if (isBlankNewVoice) targetId else st.currentSessionId,
@@ -931,11 +1011,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ?.trim()
                         ?.take(36)
                     _uiState.update { st ->
+                        if (LiveVoiceSessionManager.state.value.isActive) return@update st
                         val sameConv = st.currentSessionId == targetId ||
                             (event.requestedResumeId != null && st.currentSessionId == event.requestedResumeId)
                         val isBlankNewVoice = event.requestedResumeId == null && st.messages.isEmpty()
                         if (!sameConv && !isBlankNewVoice) return@update st
-                        val merged = mergeVoiceChatLines(st.messages, flushedVoice, replaceLivePrefix = true)
+                        val merged = mergeVoiceChatLines(
+                            baseMessages = st.messages,
+                            voiceLines = flushedVoice,
+                            replaceLivePrefix = true,
+                            callStartedAtMs = endedCallStartedAtMs
+                        )
                         val nextTitle = if (
                             isBlankNewVoice &&
                             !firstUserTitle.isNullOrBlank() &&
@@ -956,6 +1042,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     // Keep the live-streamed messages already visible if voice_chats JSON wasn't flushed yet
                     _uiState.update { st ->
+                        if (LiveVoiceSessionManager.state.value.isActive) return@update st
                         val sameConv = st.currentSessionId == targetId ||
                             (event.requestedResumeId != null && st.currentSessionId == event.requestedResumeId)
                         val isBlankNewVoice = event.requestedResumeId == null && st.messages.isEmpty()
@@ -969,43 +1056,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             var lastSyncedKey = ""
+            var lastPresenceKey = ""
             var refreshedCallKey = ""
-            var lastActiveLiveId: String? = null
+            var lastActiveLiveIds: Set<String> = emptySet()
+            var activeCallStartedAtMs = 0L
+            var activeCallHadInteraction = false
+            var activeCallSummary: SessionSummary? = null
             LiveVoiceSessionManager.state.collect { lv ->
-                val cid = lv.conversationId
-                if (!lv.isActive || cid.isNullOrBlank()) {
-                    if (!lv.isActive) {
-                        val endedId = lastActiveLiveId
-                        lastActiveLiveId = null
-                        lastSyncedKey = ""
-                        refreshedCallKey = ""
-                        liveVoiceBlockStartMs.clear()
-                        liveVoiceBlockStartCallMs = 0L
-                        lastAllocatedLiveBlockMs = 0L
-                        if (endedId != null) {
-                            backgroundSessions.remove(endedId)
-                            _uiState.update { st ->
-                                val keepRun = endedId in inFlightPrompts || (st.currentSessionId == endedId && st.isStreaming)
-                                st.copy(
-                                    runningSessionIds = if (keepRun) st.runningSessionIds else st.runningSessionIds - endedId,
-                                    sessions = applySessionMetadata(rawSessions)
-                                )
+                if (!lv.isActive) {
+                    val endedIds = lastActiveLiveIds
+                    val endedStartedAt = activeCallStartedAtMs
+                    val endedHadInteraction = activeCallHadInteraction
+                    val endedSummary = activeCallSummary
+                    lastActiveLiveIds = emptySet()
+                    activeCallStartedAtMs = 0L
+                    activeCallHadInteraction = false
+                    activeCallSummary = null
+                    lastSyncedKey = ""
+                    lastPresenceKey = ""
+                    refreshedCallKey = ""
+                    liveVoiceBlockStartMs.clear()
+                    liveVoiceBlockStartCallMs = 0L
+                    lastAllocatedLiveBlockMs = 0L
+                    if (endedStartedAt > 0L) {
+                        lastEndedLiveVoiceStartedAtMs = endedStartedAt
+                        endedIds.forEach { eid ->
+                            if (eid != PENDING_LIVE_VOICE_SESSION_ID) {
+                                lastEndedLiveVoiceStartedAtBySession[eid] = endedStartedAt
                             }
+                        }
+                    }
+                    if (endedIds.isNotEmpty() || _uiState.value.liveVoiceSessionIds.isNotEmpty()) {
+                        endedIds.forEach { eid ->
+                            val bg = backgroundSessions[eid]
+                            if (bg != null && !bg.isStreaming) {
+                                backgroundSessions.remove(eid)
+                            }
+                        }
+                        // Prevent sidebar / floating picker flicker while onSessionEnded finishes flushing voice_chats JSON
+                        if (endedHadInteraction &&
+                            endedSummary != null &&
+                            endedSummary.sessionId != PENDING_LIVE_VOICE_SESSION_ID &&
+                            rawSessions.none { it.sessionId == endedSummary.sessionId }
+                        ) {
+                            rawSessions = listOf(endedSummary) + rawSessions
+                        }
+                        var needResetSyntheticCurrent = false
+                        _uiState.update { st ->
+                            val nextRunning = st.runningSessionIds.filterTo(mutableSetOf()) { rid ->
+                                rid !in endedIds || rid in inFlightPrompts || (st.currentSessionId == rid && st.isStreaming)
+                            }
+                            val nextSessions = applySessionMetadata(rawSessions)
+                            val curSid = st.currentSessionId
+                            if (curSid == PENDING_LIVE_VOICE_SESSION_ID ||
+                                (curSid != null && curSid in endedIds && st.messages.isEmpty() && nextSessions.none { it.sessionId == curSid })
+                            ) {
+                                needResetSyntheticCurrent = true
+                            }
+                            st.copy(
+                                liveVoiceSessionIds = emptySet(),
+                                runningSessionIds = nextRunning,
+                                sessions = nextSessions
+                            )
+                        }
+                        if (needResetSyntheticCurrent && _uiState.value.connectionState == ConnectionState.READY) {
+                            newConversation()
                         }
                     }
                     return@collect
                 }
-                if (!lv.hasNewInteraction || lv.transcriptLines.isEmpty()) {
-                    return@collect
+
+                if (lv.startedAtMs > 0L) {
+                    activeCallStartedAtMs = lv.startedAtMs
                 }
-                val primaryId = lv.requestedResumeId?.takeIf { it.isNotBlank() } ?: cid
-                lastActiveLiveId = primaryId
-                val callKey = "${lv.startedAtMs}:$cid"
-                val key = "$callKey:" + lv.transcriptLines.joinToString("\u001F") {
-                    "${it.role}:${it.text}:${it.durationMs}:${it.toolKind}:${it.isActive}"
+                if (lv.hasNewInteraction) {
+                    activeCallHadInteraction = true
                 }
-                if (key == lastSyncedKey) return@collect
-                lastSyncedKey = key
+                val activeIds = activeLiveVoiceSessionIds(lv)
+                val primaryId = activeLiveVoicePrimaryId(lv) ?: PENDING_LIVE_VOICE_SESSION_ID
+                lastActiveLiveIds = activeIds
+
                 val firstUserTitle = lv.transcriptLines
                     .firstOrNull { it.role.equals("ROLE_USER", ignoreCase = true) && it.text.isNotBlank() }
                     ?.text
@@ -1013,16 +1143,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?.replace(Regex("\\s+"), " ")
                     ?.trim()
                     ?.take(36)
+                val liveTitleNow = firstUserTitle?.takeIf { it.isNotBlank() }
+                    ?: AppI18n.tr("实时语音", "Live voice")
+                if (primaryId != PENDING_LIVE_VOICE_SESSION_ID) {
+                    val callIso = if (lv.startedAtMs > 0L) {
+                        java.time.Instant.ofEpochMilli(lv.startedAtMs).toString()
+                    } else {
+                        java.time.Instant.now().toString()
+                    }
+                    val resolvedCwd = _uiState.value.workspaceCwd.ifBlank {
+                        normalizeWorkspacePath(prefs.workspaceCwd.ifBlank { "/sdcard" })
+                    }
+                    activeCallSummary = SessionSummary(
+                        sessionId = primaryId,
+                        title = liveTitleNow,
+                        cwd = resolvedCwd,
+                        updatedAt = callIso,
+                        isPinned = primaryId in prefs.pinnedSessionIds
+                    )
+                }
+                val presenceKey = "${lv.startedAtMs}|${activeIds.sorted().joinToString(",")}|${lv.hasNewInteraction}|${firstUserTitle.orEmpty()}"
+                if (presenceKey != lastPresenceKey) {
+                    lastPresenceKey = presenceKey
+                    _uiState.update { st ->
+                        val updatedSessions = applySessionMetadata(rawSessions)
+                        val upgradedCurrentId = if (
+                            st.currentSessionId == PENDING_LIVE_VOICE_SESSION_ID &&
+                            primaryId != PENDING_LIVE_VOICE_SESSION_ID
+                        ) primaryId else st.currentSessionId
+                        st.copy(
+                            currentSessionId = upgradedCurrentId,
+                            liveVoiceSessionIds = activeIds,
+                            unreadCompletedSessionIds = st.unreadCompletedSessionIds - activeIds,
+                            sessions = updatedSessions
+                        )
+                    }
+                }
+
+                val cid = lv.conversationId
+                if (cid.isNullOrBlank() || !lv.hasNewInteraction || lv.transcriptLines.isEmpty()) {
+                    return@collect
+                }
+                val callKey = "${lv.startedAtMs}:$cid"
+                val key = "$callKey:" + lv.transcriptLines.joinToString("\u001F") {
+                    "${it.role}:${it.text}:${it.durationMs}:${it.toolKind}:${it.isActive}"
+                }
+                if (key == lastSyncedKey) return@collect
+                lastSyncedKey = key
                 val liveTitleFallback = firstUserTitle?.takeIf { it.isNotBlank() }
                     ?: AppI18n.tr("实时语音", "Live voice")
                 _uiState.update { st ->
                     val isMatchingExisting = lv.requestedResumeId != null && st.currentSessionId == lv.requestedResumeId
                     val isBlankOrSameVoice = st.currentSessionId == null ||
+                        st.currentSessionId == PENDING_LIVE_VOICE_SESSION_ID ||
                         st.currentSessionId == cid ||
                         st.messages.isEmpty() ||
                         st.messages.all { isLiveVoiceMsgId(it.id) }
                     val updatedSessions = applySessionMetadata(rawSessions)
-                    val updatedRunning = st.runningSessionIds + primaryId
                     if (!isMatchingExisting && !isBlankOrSameVoice) {
                         val prevBg = backgroundSessions[primaryId]
                         val baseBgMsgs = prevBg?.messages.orEmpty()
@@ -1060,7 +1237,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         return@update st.copy(
                             sessions = updatedSessions,
-                            runningSessionIds = updatedRunning
+                            liveVoiceSessionIds = activeIds,
+                            unreadCompletedSessionIds = st.unreadCompletedSessionIds - activeIds
                         )
                     }
                     val merged = mergeVoiceChatLines(
@@ -1074,7 +1252,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         !firstUserTitle.isNullOrBlank() &&
                         (st.currentSessionTitle.isBlank() ||
                             st.currentSessionTitle == "新对话" ||
-                            st.currentSessionTitle == "New chat")
+                            st.currentSessionTitle == "New chat" ||
+                            st.currentSessionTitle == "实时语音" ||
+                            st.currentSessionTitle == "Live voice")
                     ) {
                         firstUserTitle
                     } else {
@@ -1085,7 +1265,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         currentSessionTitle = nextTitle,
                         messages = merged,
                         sessions = updatedSessions,
-                        runningSessionIds = updatedRunning
+                        liveVoiceSessionIds = activeIds,
+                        unreadCompletedSessionIds = st.unreadCompletedSessionIds - activeIds
                     )
                 }
                 if (callKey != refreshedCallKey) {
@@ -1117,7 +1298,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sessions = st.sessions,
                     currentSessionId = st.currentSessionId,
                     isLoadingSession = st.isLoadingSession,
-                    hasAnyRunningTask = st.isStreaming || st.runningSessionIds.isNotEmpty()
+                    hasAnyRunningTask = st.isStreaming || st.runningSessionIds.isNotEmpty() || st.liveVoiceSessionIds.isNotEmpty(),
+                    runningSessionIds = st.runningSessionIds,
+                    unreadCompletedSessionIds = st.unreadCompletedSessionIds,
+                    liveVoiceSessionIds = st.liveVoiceSessionIds
+                )
+                LiveTaskStateHolder.updateTaskModeState(
+                    focusText = st.focusText,
+                    planItems = latestPlanItemsFromMessages(st.messages),
+                    currentModeId = st.currentModeId,
+                    pendingElicitation = st.pendingElicitation,
+                    pendingPlanApproval = st.pendingPlanApproval,
+                    slashCommands = st.slashCommands
                 )
             }
         }
@@ -1180,6 +1372,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             appendAssistantText(ev.text)
+                        } else if (ev.sessionId == _uiState.value.sideQuestion.tempSessionId) {
+                            appendSideQuestionText(ev.text)
                         } else {
                             val bg = backgroundSessions[ev.sessionId]
                             if (bg != null) {
@@ -1210,6 +1404,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             appendAssistantThought(ev.text)
+                        } else if (ev.sessionId == _uiState.value.sideQuestion.tempSessionId) {
+                            appendSideQuestionThought(ev.text)
                         } else {
                             val bg = backgroundSessions[ev.sessionId]
                             if (bg != null) {
@@ -1249,6 +1445,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                             upsertToolCall(ev.block)
+                        } else if (ev.sessionId == _uiState.value.sideQuestion.tempSessionId) {
+                            upsertSideQuestionToolCall(ev.block)
                         } else {
                             val bg = backgroundSessions[ev.sessionId]
                             if (bg != null) {
@@ -1269,6 +1467,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is AcpEvent.PlanEvent -> {
                         if (ev.sessionId == _uiState.value.currentSessionId && (replayingHistory || _uiState.value.isStreaming)) {
                             upsertPlan(ev.items)
+                            if (!replayingHistory) {
+                                LiveTaskStateHolder.updatePlanItems(ev.items)
+                            }
+                        } else if (ev.sessionId == _uiState.value.sideQuestion.tempSessionId) {
+                            upsertSideQuestionPlan(ev.items)
                         } else {
                             val bg = backgroundSessions[ev.sessionId]
                             if (bg != null) {
@@ -1279,26 +1482,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     }
+                    is AcpEvent.FocusUpdated -> {
+                        val cleanFocus = ev.focus.replace('\n', ' ').trim()
+                        if (ev.sessionId == _uiState.value.currentSessionId) {
+                            if (!replayingHistory && _uiState.value.isStreaming) {
+                                _uiState.update { it.copy(focusText = cleanFocus) }
+                                LiveTaskStateHolder.updateFocus(cleanFocus)
+                            }
+                        } else if (ev.sessionId == _uiState.value.sideQuestion.tempSessionId) {
+                            _uiState.update { st ->
+                                if (st.sideQuestion.tempSessionId == ev.sessionId) {
+                                    st.copy(sideQuestion = st.sideQuestion.copy(focusText = cleanFocus))
+                                } else st
+                            }
+                        } else {
+                            backgroundSessions[ev.sessionId]?.let { bg ->
+                                backgroundSessions[ev.sessionId] = bg.copy(focusText = cleanFocus)
+                            }
+                        }
+                    }
+                    is AcpEvent.PlanApprovalRequested -> {
+                        val turnKey = ev.sessionId to (sessionTurnTokens[ev.sessionId] ?: 0L)
+                        if (turnKey in dismissedPlanApprovalSessionTurns) {
+                            // User already dismissed approval for this turn; ignore trailing tool_call_update frames
+                        } else if (ev.sessionId == _uiState.value.currentSessionId) {
+                            if (!replayingHistory) {
+                                _uiState.update { st ->
+                                    val summary = ev.summary.ifBlank { st.pendingPlanApproval?.summary.orEmpty() }
+                                    val nextApproval = PlanApprovalState(sessionId = ev.sessionId, summary = summary)
+                                    pendingPlanApprovalsBySession[ev.sessionId] = nextApproval
+                                    st.copy(pendingPlanApproval = nextApproval)
+                                }
+                            }
+                        } else {
+                            val existingSummary = backgroundSessions[ev.sessionId]?.pendingPlanApproval?.summary
+                                ?: pendingPlanApprovalsBySession[ev.sessionId]?.summary
+                                ?: ""
+                            val nextApproval = PlanApprovalState(
+                                sessionId = ev.sessionId,
+                                summary = ev.summary.ifBlank { existingSummary }
+                            )
+                            pendingPlanApprovalsBySession[ev.sessionId] = nextApproval
+                            backgroundSessions[ev.sessionId]?.let { bg ->
+                                backgroundSessions[ev.sessionId] = bg.copy(pendingPlanApproval = nextApproval)
+                            }
+                        }
+                    }
                     is AcpEvent.CommandsUpdated -> {
                         if (ev.sessionId == _uiState.value.currentSessionId) {
-                            rawSlashCommands = (ev.commands + DEFAULT_SLASH_COMMANDS)
-                                .filterNot { it.name.equals("rewind", ignoreCase = true) }
-                                .distinctBy { it.name }
+                            rawSlashCommands = AppI18n.mergeRawSlashCommands(ev.commands)
                             _uiState.update { it.copy(slashCommands = AppI18n.localizeSlashCommands(rawSlashCommands)) }
                         }
                     }
                     is AcpEvent.ConfigOptionsUpdated -> {
                         if (ev.sessionId == _uiState.value.currentSessionId && activeConfigOptionSwitchCount == 0) {
-                            _uiState.update { it.copy(configOptions = ev.options) }
+                            _uiState.update { st ->
+                                val nextMode = extractModeId(ev.options, st.currentModeId)
+                                if (!isPlanModeId(nextMode)) pendingPlanApprovalsBySession.remove(ev.sessionId)
+                                st.copy(
+                                    configOptions = ev.options,
+                                    currentModeId = nextMode,
+                                    pendingPlanApproval = if (isPlanModeId(nextMode)) st.pendingPlanApproval else null
+                                )
+                            }
+                        } else if (ev.sessionId == _uiState.value.sideQuestion.tempSessionId) {
+                            _uiState.update { st ->
+                                st.copy(sideQuestion = st.sideQuestion.copy(configOptions = ev.options))
+                            }
+                        } else {
+                            backgroundSessions[ev.sessionId]?.let { bg ->
+                                val nextMode = extractModeId(ev.options, bg.currentModeId)
+                                if (!isPlanModeId(nextMode)) pendingPlanApprovalsBySession.remove(ev.sessionId)
+                                backgroundSessions[ev.sessionId] = bg.copy(
+                                    configOptions = ev.options,
+                                    currentModeId = nextMode,
+                                    pendingPlanApproval = if (isPlanModeId(nextMode)) bg.pendingPlanApproval else null
+                                )
+                            }
                         }
                     }
                     is AcpEvent.ModeUpdated -> {
+                        if (!isPlanModeId(ev.modeId)) pendingPlanApprovalsBySession.remove(ev.sessionId)
                         if (ev.sessionId == _uiState.value.currentSessionId) {
                             _uiState.update { st ->
                                 val updatedOpts = st.configOptions.map { o ->
-                                    if (o.id == "mode") o.copy(currentValue = ev.modeId) else o
+                                    if (o.id == "mode" || o.category == "mode") o.copy(currentValue = ev.modeId) else o
                                 }
-                                st.copy(configOptions = updatedOpts)
+                                st.copy(
+                                    configOptions = updatedOpts,
+                                    currentModeId = ev.modeId,
+                                    pendingPlanApproval = if (isPlanModeId(ev.modeId)) st.pendingPlanApproval else null
+                                )
+                            }
+                        } else {
+                            backgroundSessions[ev.sessionId]?.let { bg ->
+                                val updatedOpts = bg.configOptions.map { o ->
+                                    if (o.id == "mode" || o.category == "mode") o.copy(currentValue = ev.modeId) else o
+                                }
+                                backgroundSessions[ev.sessionId] = bg.copy(
+                                    configOptions = updatedOpts,
+                                    currentModeId = ev.modeId,
+                                    pendingPlanApproval = if (isPlanModeId(ev.modeId)) bg.pendingPlanApproval else null
+                                )
                             }
                         }
                     }
@@ -1317,7 +1602,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(pendingPermission = ev.request) }
                     }
                     is AcpEvent.ElicitationRequested -> {
-                        _uiState.update { it.copy(pendingElicitation = ev.request) }
+                        val reqSid = ev.request.sessionId.trim()
+                        val curSid = _uiState.value.currentSessionId
+                        if (reqSid.isNotEmpty()) {
+                            pendingElicitationsBySession[reqSid] = ev.request
+                        }
+                        if (reqSid.isEmpty() || reqSid == curSid) {
+                            _uiState.update { it.copy(pendingElicitation = ev.request) }
+                        } else {
+                            backgroundSessions[reqSid]?.let { bg ->
+                                backgroundSessions[reqSid] = bg.copy(pendingElicitation = ev.request)
+                            }
+                        }
                     }
                     is AcpEvent.UsageUpdated -> {
                         if (ev.sessionId == _uiState.value.currentSessionId) {
@@ -1346,6 +1642,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is AcpEvent.ProcessExited -> {
                         activeAssistantId = null
                         backgroundSessions.clear()
+                        pendingElicitationsBySession.clear()
+                        pendingPlanApprovalsBySession.clear()
+                        dismissedPlanApprovalSessionTurns.clear()
                         sessionTurnTokens.clear()
                         inFlightPrompts.clear()
                         LiveTaskStateHolder.clear()
@@ -1354,8 +1653,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 connectionState = ConnectionState.ERROR,
                                 isStreaming = false,
+                                focusText = "",
+                                currentModeId = "",
+                                pendingPlanApproval = null,
                                 runningSessionIds = emptySet(),
                                 unreadCompletedSessionIds = emptySet(),
+                                liveVoiceSessionIds = activeLiveVoiceSessionIds(),
                                 lastErrorCode = "E_PROCESS_EXIT_${ev.exitCode}",
                                 statusText = AppI18n.tr(
                                     "引擎已退出 (code=${ev.exitCode})",
@@ -1544,6 +1847,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             currentSessionTitle = if (preserveLiveVoice) it.currentSessionTitle else AppI18n.tr("新对话", "New chat"),
                             messages = if (preserveLiveVoice) it.messages else emptyList(),
                             configOptions = appliedOpts,
+                            focusText = "",
+                            currentModeId = extractModeId(appliedOpts, ""),
+                            pendingPlanApproval = null,
                             contextUsedTokens = 0L,
                             contextMaxTokens = 0L,
                             usageStats = TurnUsageStats(),
@@ -1649,6 +1955,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastQuotaRefreshMs = 0L
         accountQuotaJob?.cancel()
         backgroundSessions.clear()
+        pendingElicitationsBySession.clear()
+        pendingPlanApprovalsBySession.clear()
+        dismissedPlanApprovalSessionTurns.clear()
         sessionTurnTokens.clear()
         inFlightPrompts.clear()
         val cachedProfile = prefs.loadCachedAccountProfile(target)
@@ -1658,6 +1967,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mode = target,
                 runningSessionIds = emptySet(),
                 unreadCompletedSessionIds = emptySet(),
+                liveVoiceSessionIds = emptySet(),
                 overlayConflictMode = prefs.getOverlayConflictMode(target),
                 isSwitchingMode = true,
                 accountProfile = cachedProfile,
@@ -1665,7 +1975,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 connectionState = ConnectionState.CONNECTING,
                 workspaceCwd = suggestedCwd,
                 currentSessionId = null,
-                messages = emptyList()
+                messages = emptyList(),
+                focusText = "",
+                currentModeId = "",
+                pendingPlanApproval = null
             )
         }
         connectAndReady()
@@ -1982,6 +2295,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     contextMaxTokens = 0L,
                     usageStats = TurnUsageStats(),
                     pendingElicitation = null,
+                    focusText = "",
+                    currentModeId = "",
+                    pendingPlanApproval = null,
+                    quotedSnippets = emptyList(),
                     bannerMessage = null
                 )
             }
@@ -1996,6 +2313,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         currentSessionId = sid,
                         currentSessionTitle = AppI18n.tr("新对话", "New chat"),
                         configOptions = appliedOpts,
+                        currentModeId = extractModeId(appliedOpts, ""),
                         statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
                     )
                 }
@@ -2074,12 +2392,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val wasCurrent = _uiState.value.currentSessionId == sessionId
         rawSessions = rawSessions.filterNot { it.sessionId == sessionId }
         backgroundSessions.remove(sessionId)
+        pendingElicitationsBySession.remove(sessionId)
+        pendingPlanApprovalsBySession.remove(sessionId)
+        dismissedPlanApprovalSessionTurns.removeAll { it.first == sessionId }
         sessionTurnTokens.remove(sessionId)
         inFlightPrompts.remove(sessionId)
         _uiState.update {
             it.copy(
                 runningSessionIds = it.runningSessionIds - sessionId,
-                unreadCompletedSessionIds = it.unreadCompletedSessionIds - sessionId
+                unreadCompletedSessionIds = it.unreadCompletedSessionIds - sessionId,
+                liveVoiceSessionIds = it.liveVoiceSessionIds - sessionId
             )
         }
         if (wasCurrent) {
@@ -2105,6 +2427,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     contextMaxTokens = 0L,
                     usageStats = TurnUsageStats(),
                     pendingElicitation = null,
+                    focusText = "",
+                    currentModeId = "",
+                    pendingPlanApproval = null,
+                    quotedSnippets = emptyList(),
                     bannerMessage = null,
                     statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
                 )
@@ -2137,6 +2463,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val voiceList = cliManager.listVoiceChatSessions(mode, fallbackCwd)
             val merged = mergeSessionLists(acpList, voiceList)
+                .filterNot { it.sessionId in ephemeralSideSessionIds }
             rawSessions = merged
             _uiState.update { it.copy(sessions = applySessionMetadata(merged)) }
         }
@@ -2177,6 +2504,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return replayed + diskHandoffs.drop(replayedHandoffCount).flatMap { (u, a) -> listOf(u, a) }
     }
 
+    private fun hydrateReplayedMessages(
+        sessionId: String,
+        replayed: List<ChatMessage>,
+        transcriptMeta: AgyCliManager.SessionTranscriptMeta
+    ): List<ChatMessage> {
+        val turnMedia = transcriptMeta.turns
+        val savedDurs = prefs.loadSessionTurnDurations(sessionId)
+        val replayedUserCount = replayed.count { it is ChatMessage.UserMessage }
+        val userCountsAligned = replayedUserCount == turnMedia.size
+        val hasMedia = turnMedia.any {
+            it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
+        }
+        val hasDurations = savedDurs.any { it > 0L } || turnMedia.any { it.durationMs > 0L }
+        val hasTimestamps = turnMedia.any { it.createdAtMs > 0L }
+        val mappedMessages = if (hasMedia || hasDurations || hasTimestamps) {
+            var uIdx = 0
+            var tmCursor = 0
+            var lastMatchedTurn: AgyCliManager.SessionTurnMedia? = null
+            var aIdx = 0
+            replayed.map { m ->
+                when (m) {
+                    is ChatMessage.UserMessage -> {
+                        val curIdx = uIdx++
+                        val matched = if (userCountsAligned) {
+                            turnMedia.getOrNull(curIdx)
+                        } else {
+                            val foundIdx = matchReplayUserTurnIndex(m, turnMedia, tmCursor)
+                            if (foundIdx >= 0) {
+                                tmCursor = foundIdx + 1
+                                turnMedia[foundIdx]
+                            } else {
+                                null
+                            }
+                        }
+                        lastMatchedTurn = matched
+                        if (matched != null) {
+                            val nextTs = if (matched.createdAtMs > 0L) matched.createdAtMs else m.timestamp
+                            val needsAudioRestore = m.audioPreviews.isEmpty() || m.audioPreviews.any {
+                                it.localPath.isBlank() || !java.io.File(it.localPath).canRead()
+                            }
+                            val nextAudios = when {
+                                matched.audios.isEmpty() -> m.audioPreviews
+                                m.audioPreviews.isEmpty() -> matched.audios
+                                needsAudioRestore -> matched.audios
+                                else -> m.audioPreviews
+                            }
+                            val nextImages = m.imagePreviews.ifEmpty { matched.images }
+                            val nextVideos = m.videoPreviews.ifEmpty { matched.videos }
+                            if (nextTs != m.timestamp ||
+                                nextImages !== m.imagePreviews ||
+                                nextVideos !== m.videoPreviews ||
+                                nextAudios !== m.audioPreviews
+                            ) {
+                                m.copy(
+                                    imagePreviews = nextImages,
+                                    videoPreviews = nextVideos,
+                                    audioPreviews = nextAudios,
+                                    timestamp = nextTs
+                                )
+                            } else m
+                        } else m
+                    }
+                    is ChatMessage.AssistantMessage -> {
+                        val curAIdx = aIdx++
+                        val restoredDur = if (m.durationMs <= 0L) {
+                            savedDurs.getOrNull(curAIdx)?.takeIf { it > 0L }
+                                ?: lastMatchedTurn?.durationMs?.takeIf { it > 0L }
+                                ?: 0L
+                        } else m.durationMs
+                        val nextTs = if (m.timestamp <= 0L && (lastMatchedTurn?.createdAtMs ?: 0L) > 0L) {
+                            lastMatchedTurn!!.createdAtMs
+                        } else m.timestamp
+                        if (restoredDur != m.durationMs || nextTs != m.timestamp) {
+                            m.copy(durationMs = restoredDur, timestamp = nextTs)
+                        } else m
+                    }
+                }
+            }
+        } else {
+            replayed
+        }
+        // Recover pure-audio user turns that agy acp omitted (and split merged assistant replies)
+        val splitMessages = if (turnMedia.any { it.audios.isNotEmpty() }) {
+            val userCount = mappedMessages.count { it is ChatMessage.UserMessage }
+            if (userCount < turnMedia.size) {
+                recoverMissingAudioTurns(mappedMessages, turnMedia, savedDurs)
+            } else {
+                mappedMessages
+            }
+        } else {
+            mappedMessages
+        }
+        // Hydrate invoke_subagent conversationId/logAbsoluteUri stripped by agy acp replay
+        val hydratedMessages = if (transcriptMeta.subagents.isNotEmpty()) {
+            val remainingRefs = transcriptMeta.subagents.toMutableList()
+            splitMessages.map { msg ->
+                if (msg !is ChatMessage.AssistantMessage || remainingRefs.isEmpty()) {
+                    msg
+                } else {
+                    var changed = false
+                    val updatedBlocks = msg.blocks.map { b ->
+                        if (b is AssistantBlock.ToolCallBlock &&
+                            SubagentInspector.isInvokeSubagentTool(b) &&
+                            !b.output.contains("conversationId") &&
+                            remainingRefs.isNotEmpty()
+                        ) {
+                            val matchedIdx = remainingRefs.indexOfFirst { ref ->
+                                ref.role.isNotBlank() && ref.role != "子智能体" && ref.role != "Subagent" && b.input.contains(ref.role)
+                            }.takeIf { it >= 0 } ?: 0
+                            val ref = remainingRefs.removeAt(matchedIdx)
+                            changed = true
+                            val hydratedOut = buildString {
+                                append("Created the following subagent:\n{\n")
+                                append("  \"conversationId\": \"${ref.conversationId}\"")
+                                if (ref.logPath.isNotBlank()) {
+                                    append(",\n  \"logAbsoluteUri\": \"file://${ref.logPath}\"")
+                                }
+                                append("\n}")
+                            }
+                            b.copy(output = hydratedOut)
+                        } else b
+                    }
+                    if (changed) msg.copy(blocks = updatedBlocks) else msg
+                }
+            }
+        } else {
+            splitMessages
+        }
+        val savedElicitations = prefs.loadSessionElicitationSteps(sessionId)
+        return if (savedElicitations.isNotEmpty()) {
+            mergePersistedElicitationSteps(hydratedMessages, savedElicitations)
+        } else {
+            hydratedMessages
+        }
+    }
+
     private suspend fun syncVoiceSessionSilently(
         sessionId: String,
         flushedVoice: List<LiveVoiceTranscriptLine>
@@ -2191,18 +2654,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = client.loadSession(sessionId, cwd, _uiState.value.additionalDirs)
             client.awaitEventsDrained()
             if (replayGeneration == gen && res.isSuccess) {
+                val transcriptMeta = cliManager.loadSessionTranscriptMeta(activeMode, sessionId)
                 val loadedOpts = res.getOrNull().orEmpty()
                 if (loadedOpts.isNotEmpty()) {
                     val restored = restoreSessionConfig(
                         sid = sessionId,
                         initialOpts = loadedOpts,
-                        fallbackLastModel = null
+                        fallbackLastModel = transcriptMeta.lastModel
                     )
                     if (_uiState.value.currentSessionId == sessionId) {
-                        _uiState.update { it.copy(configOptions = restored) }
+                        _uiState.update {
+                            val nextMode = extractModeId(restored, it.currentModeId)
+                            it.copy(
+                                configOptions = restored,
+                                currentModeId = nextMode,
+                                pendingPlanApproval = if (isPlanModeId(nextMode)) it.pendingPlanApproval else null
+                            )
+                        }
                     }
                 }
-                val replayed = replayBuffer.toList()
+                val replayed = hydrateReplayedMessages(sessionId, replayBuffer.toList(), transcriptMeta)
                 val diskHandoffs = cliManager.loadTranscriptHandoffTurns(activeMode, sessionId)
                 val hydratedReplayed = appendMissingDiskVoiceHandoffs(replayed, diskHandoffs)
                 val merged = if (flushedVoice.isNotEmpty()) {
@@ -2260,7 +2731,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         (turn.userText.isBlank() || (msgs[idx] as ChatMessage.UserMessage).text.trim() == turn.userText)
                 }
                 if (uIdx != null) {
-                    matchedUserIds += msgs[uIdx].id
+                    val existingU = msgs[uIdx] as ChatMessage.UserMessage
+                    if (existingU.timestamp <= 0L && turn.createdAtMs > 0L) {
+                        msgs[uIdx] = existingU.copy(timestamp = turn.createdAtMs)
+                    }
+                    matchedUserIds += existingU.id
                     searchMsgIdx = uIdx + 1
                     searchBlockIdx = 0
                     searchCharIdx = 0
@@ -2278,7 +2753,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     m.audioPreviews.any { it.localPath == targetPath }
             }
             if (alreadyIdx != null) {
-                matchedUserIds += msgs[alreadyIdx].id
+                val existingU = msgs[alreadyIdx] as ChatMessage.UserMessage
+                if (existingU.timestamp <= 0L && turn.createdAtMs > 0L) {
+                    msgs[alreadyIdx] = existingU.copy(timestamp = turn.createdAtMs)
+                }
+                matchedUserIds += existingU.id
                 searchMsgIdx = alreadyIdx + 1
                 searchBlockIdx = 0
                 searchCharIdx = 0
@@ -2391,7 +2870,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val restoredUser = ChatMessage.UserMessage(
                 id = UUID.randomUUID().toString(),
                 text = "",
-                audioPreviews = turn.audios
+                audioPreviews = turn.audios,
+                timestamp = turn.createdAtMs
             )
             matchedUserIds += restoredUser.id
 
@@ -2414,7 +2894,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (leftBlocks.isEmpty()) {
                     val prev = msgs.getOrNull(splitMsgIdx - 1)
                     if (prev is ChatMessage.UserMessage && prev.text.isBlank() && prev.audioPreviews.isEmpty()) {
-                        msgs[splitMsgIdx - 1] = prev.copy(audioPreviews = turn.audios)
+                        msgs[splitMsgIdx - 1] = prev.copy(
+                            audioPreviews = turn.audios,
+                            timestamp = if (prev.timestamp > 0L) prev.timestamp else turn.createdAtMs
+                        )
                         matchedUserIds += prev.id
                         searchMsgIdx = splitMsgIdx
                     } else {
@@ -2472,566 +2955,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun isVoiceHandoffRawText(text: String): Boolean =
-        text.contains("<voice_instructions>") || text.contains("<talker_agent_context>")
+        isVoiceHandoffRawTextCompat(text)
 
-    private fun cleanLiveVoiceText(raw: String): String {
-        var s = raw.replace(Regex("[ \\t]+"), " ").trim()
-        if (s.isEmpty()) return s
-        val cjk = "[\\u4E00-\\u9FFF\\u3400-\\u4DBF]"
-        s = Regex("(?<=$cjk)\\s+,\\s+(?=$cjk)").replace(s, "，")
-        val betweenCjk = Regex("(?<=$cjk)\\s+(?=$cjk)")
-        var prev: String
-        do {
-            prev = s
-            s = betweenCjk.replace(s, "")
-        } while (s != prev)
-        s = Regex("(?<=$cjk)\\s+(?=[，。？！：；、,.?!:;])").replace(s, "")
-        s = Regex("(?<=[，。？！：；、])\\s+(?=$cjk)").replace(s, "")
-        return s.trim()
-    }
+    private fun cleanLiveVoiceText(raw: String): String =
+        cleanLiveVoiceTextCompat(raw)
 
-    private fun normalizeVoiceCompareKey(raw: String): String {
-        val noParens = raw.replace(Regex("""（[^）]{1,24}）|\([^)]{1,24}\)"""), "")
-        return noParens.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
-    }
-
-    private fun isNearDuplicateVoiceText(a: String, b: String): Boolean {
-        val ka = normalizeVoiceCompareKey(a)
-        val kb = normalizeVoiceCompareKey(b)
-        if (ka.isEmpty() || kb.isEmpty()) return false
-        if (ka == kb) return true
-        val minLen = minOf(ka.length, kb.length)
-        if (minLen >= 6 && (ka.contains(kb) || kb.contains(ka))) return true
-        if (minLen >= 10) {
-            val bigramsA = HashMap<String, Int>()
-            for (i in 0 until ka.length - 1) {
-                val bg = ka.substring(i, i + 2)
-                bigramsA[bg] = (bigramsA[bg] ?: 0) + 1
-            }
-            val totalB = kb.length - 1
-            var overlap = 0
-            for (i in 0 until totalB) {
-                val bg = kb.substring(i, i + 2)
-                val cnt = bigramsA[bg] ?: 0
-                if (cnt > 0) {
-                    overlap++
-                    bigramsA[bg] = cnt - 1
-                }
-            }
-            val dice = (2.0 * overlap) / ((ka.length - 1) + totalB)
-            if (dice >= 0.78) return true
-        }
-        return false
-    }
-
-    private data class TalkerContextEntry(
-        val isUser: Boolean,
-        val text: String,
-        val hasTimestamp: Boolean
-    )
-
-    private fun extractTalkerContextEntries(raw: String): List<TalkerContextEntry> {
-        val startTag = "<talker_agent_context>"
-        val endTag = "</talker_agent_context>"
-        val startIdx = raw.indexOf(startTag)
-        if (startIdx < 0) return emptyList()
-        val bodyStart = startIdx + startTag.length
-        val endIdx = raw.indexOf(endTag, startIndex = bodyStart)
-        val body = if (endIdx >= 0) raw.substring(bodyStart, endIdx) else raw.substring(bodyStart)
-        val lineRegex = Regex("""^(\[[^\]]+\]\s*)?(user|talker)\s*:\s*"(.*)"\s*$""", RegexOption.IGNORE_CASE)
-        return buildList {
-            body.lineSequence().forEach { line ->
-                val m = lineRegex.matchEntire(line.trim()) ?: return@forEach
-                val hasTs = m.groupValues[1].isNotBlank()
-                val isUser = m.groupValues[2].equals("user", ignoreCase = true)
-                val cleaned = cleanLiveVoiceText(m.groupValues[3])
-                if (cleaned.isNotEmpty()) add(TalkerContextEntry(isUser = isUser, text = cleaned, hasTimestamp = hasTs))
-            }
-        }
-    }
-
-    private fun extractAssistantPlainText(msg: ChatMessage.AssistantMessage): String =
-        msg.blocks
-            .filterIsInstance<AssistantBlock.TextBlock>()
-            .joinToString("\n") { it.text }
-            .trim()
-
-    private fun mergeAssistantTurns(
-        first: ChatMessage.AssistantMessage,
-        second: ChatMessage.AssistantMessage,
-        mergedId: String
-    ): ChatMessage.AssistantMessage {
-        val mergedBlocks = first.blocks.toMutableList()
-        val firstLastTextIdx = mergedBlocks.indexOfLast { it is AssistantBlock.TextBlock }
-        val secondBlocks = second.blocks
-        val secondFirstTextIdx = secondBlocks.indexOfFirst { it is AssistantBlock.TextBlock }
-        var skipSecondIdx = -1
-        if (firstLastTextIdx >= 0 && secondFirstTextIdx == 0) {
-            val firstText = (mergedBlocks[firstLastTextIdx] as AssistantBlock.TextBlock).text
-            val secondText = (secondBlocks[0] as AssistantBlock.TextBlock).text
-            if (isNearDuplicateVoiceText(firstText, secondText)) {
-                val richer = if (secondText.length >= firstText.length) secondText else firstText
-                mergedBlocks[firstLastTextIdx] = AssistantBlock.TextBlock(richer)
-                skipSecondIdx = 0
-            }
-        }
-        secondBlocks.forEachIndexed { idx, block ->
-            if (idx == skipSecondIdx) return@forEachIndexed
-            val last = mergedBlocks.lastOrNull()
-            if (last is AssistantBlock.TextBlock && block is AssistantBlock.TextBlock) {
-                val lastTrim = last.text.trim()
-                val blockTrim = block.text.trim()
-                if (isNearDuplicateVoiceText(lastTrim, blockTrim)) {
-                    val richer = if (blockTrim.length >= lastTrim.length) blockTrim else lastTrim
-                    mergedBlocks[mergedBlocks.lastIndex] = AssistantBlock.TextBlock(richer)
-                } else {
-                    val combined = listOf(lastTrim, blockTrim)
-                        .filter { it.isNotEmpty() }
-                        .joinToString("\n\n")
-                    mergedBlocks[mergedBlocks.lastIndex] = AssistantBlock.TextBlock(combined)
-                }
-            } else {
-                mergedBlocks.add(block)
-            }
-        }
-        val mergedStartedAt = when {
-            first.startedAtMs > 0L && second.startedAtMs > 0L -> minOf(first.startedAtMs, second.startedAtMs)
-            first.startedAtMs > 0L -> first.startedAtMs
-            else -> second.startedAtMs
-        }
-        val hasInProgressTool = mergedBlocks.any { it is AssistantBlock.ToolCallBlock && it.status == "in_progress" }
-        val mergedStreaming = hasInProgressTool || if (secondBlocks.isNotEmpty()) second.isStreaming else first.isStreaming
-        return first.copy(
-            id = mergedId,
-            blocks = mergedBlocks,
-            isStreaming = mergedStreaming,
-            startedAtMs = mergedStartedAt,
-            durationMs = maxOf(first.durationMs, second.durationMs)
-        )
-    }
-
-    private fun sanitizeVoiceHandoffMessages(messages: List<ChatMessage>): List<ChatMessage> {
-        if (messages.none { it is ChatMessage.UserMessage && isVoiceHandoffRawText(it.text) }) {
-            return messages
-        }
-        val emittedUserTexts = mutableListOf<String>()
-        return buildList {
-            messages.forEach { msg ->
-                if (msg is ChatMessage.UserMessage && isVoiceHandoffRawText(msg.text)) {
-                    val entries = extractTalkerContextEntries(msg.text)
-                    val spokenUsers = entries.filter { it.isUser && it.hasTimestamp }.map { it.text }
-                    val hasOnlySyntheticUser = spokenUsers.isEmpty() && entries.any { it.isUser && !it.hasTimestamp }
-                    if (hasOnlySyntheticUser) return@forEach
-                    val newUsers = spokenUsers.filter { u ->
-                        emittedUserTexts.none { prev -> isNearDuplicateVoiceText(prev, u) }
-                    }
-                    val chosenText = when {
-                        newUsers.isNotEmpty() -> newUsers.last()
-                        spokenUsers.isNotEmpty() -> spokenUsers.last()
-                        entries.isNotEmpty() -> ""
-                        else -> msg.text
-                            .replace(Regex("""<voice_instructions>[\s\S]*?</voice_instructions>"""), "")
-                            .replace(Regex("""</?talker_agent_context>"""), "")
-                            .let(::cleanLiveVoiceText)
-                    }
-                    if (chosenText.isNotEmpty()) {
-                        emittedUserTexts.add(chosenText)
-                        add(msg.copy(text = chosenText, audioPreviews = emptyList()))
-                    }
-                } else {
-                    if (msg is ChatMessage.UserMessage && msg.text.isNotBlank()) {
-                        emittedUserTexts.add(msg.text)
-                    }
-                    add(msg)
-                }
-            }
-        }
-    }
-
-    private data class BaseConversationTurn(
-        val user: ChatMessage.UserMessage?,
-        val assistants: List<ChatMessage.AssistantMessage>,
-        val isVoiceHandoff: Boolean
-    )
-
-    private fun combineAssistantList(list: List<ChatMessage.AssistantMessage>): ChatMessage.AssistantMessage? {
-        if (list.isEmpty()) return null
-        var acc = list.first()
-        for (i in 1 until list.size) {
-            acc = mergeAssistantTurns(acc, list[i], mergedId = acc.id)
-        }
-        return acc
-    }
+    private fun sanitizeVoiceHandoffMessages(messages: List<ChatMessage>): List<ChatMessage> =
+        sanitizeVoiceHandoffMessagesCompat(messages)
 
     private fun isLiveVoiceMsgId(id: String): Boolean =
-        id.startsWith("voice_u_") || id.startsWith("voice_a_") ||
-            id.startsWith("voice_live_u_") || id.startsWith("voice_live_a_")
-
-    private fun ensureUniqueMessageIds(messages: List<ChatMessage>): List<ChatMessage> {
-        if (messages.size <= 1) return messages
-        val seen = HashSet<String>(messages.size * 2)
-        var changed = false
-        val out = ArrayList<ChatMessage>(messages.size)
-        for (msg in messages) {
-            val id = msg.id
-            if (seen.add(id)) {
-                out.add(msg)
-            } else {
-                changed = true
-                var suffix = 2
-                while (!seen.add("${id}_$suffix")) suffix++
-                val uniqueId = "${id}_$suffix"
-                out.add(
-                    when (msg) {
-                        is ChatMessage.UserMessage -> msg.copy(id = uniqueId)
-                        is ChatMessage.AssistantMessage -> msg.copy(id = uniqueId)
-                    }
-                )
-            }
-        }
-        return if (changed) out else messages
-    }
-
-    private fun voiceLineToAssistantBlock(
-        line: LiveVoiceTranscriptLine,
-        idx: Int,
-        callStartedAtMs: Long
-    ): AssistantBlock? {
-        val role = line.role.uppercase()
-        val clean = cleanLiveVoiceText(line.text)
-        return when (role) {
-            "ROLE_THOUGHT" -> {
-                val stableMs = stableLiveVoiceBlockStartMs("thought_$idx", callStartedAtMs)
-                AssistantBlock.ThoughtBlock(
-                    text = clean,
-                    startedAtMs = stableMs,
-                    durationMs = line.durationMs
-                )
-            }
-            "ROLE_TOOL" -> {
-                val stableMs = stableLiveVoiceBlockStartMs("tool_$idx", callStartedAtMs)
-                val kind = line.toolKind.ifBlank { "other" }
-                val inputJson = if (kind == "search" && clean.isNotEmpty()) {
-                    org.json.JSONObject().put("query", clean).toString()
-                } else ""
-                AssistantBlock.ToolCallBlock(
-                    toolCallId = "voice_tool_${callStartedAtMs}_$idx",
-                    title = clean,
-                    kind = kind,
-                    status = if (line.isActive) "in_progress" else "completed",
-                    input = inputJson,
-                    startedAtMs = stableMs
-                )
-            }
-            "ROLE_VOICE" -> {
-                val text = if (line.isBackendWritten) line.text.trim() else clean
-                if (text.isNotEmpty()) AssistantBlock.TextBlock(text) else null
-            }
-            else -> null
-        }
-    }
+        isLiveVoiceMsgIdCompat(id)
 
     private fun mergeVoiceChatLines(
         baseMessages: List<ChatMessage>,
         voiceLines: List<LiveVoiceTranscriptLine>,
         replaceLivePrefix: Boolean = false,
         callStartedAtMs: Long = LiveVoiceSessionManager.state.value.startedAtMs
-    ): List<ChatMessage> {
-        if (voiceLines.isEmpty()) return sanitizeVoiceHandoffMessages(baseMessages)
-
-        // Incremental live-call update path
-        if (replaceLivePrefix) {
-            val lastHandoffIdx = baseMessages.indexOfLast { it.id.startsWith("voice_h_") }
-            if (lastHandoffIdx >= 0) {
-                val prefix = baseMessages.subList(0, lastHandoffIdx + 1)
-                val prefixTexts = prefix.mapNotNull { msg ->
-                    when (msg) {
-                        is ChatMessage.UserMessage -> msg.text.takeIf { it.isNotBlank() }
-                        is ChatMessage.AssistantMessage -> extractAssistantPlainText(msg).takeIf { it.isNotBlank() }
-                    }
-                }
-                var cutIdx = -1
-                voiceLines.forEachIndexed { idx, line ->
-                    val r = line.role.uppercase()
-                    if (r == "ROLE_HANDOFF" || r == "ROLE_THOUGHT" || r == "ROLE_TOOL") return@forEachIndexed
-                    val clean = cleanLiveVoiceText(line.text)
-                    if (clean.isNotEmpty() && prefixTexts.any { isNearDuplicateVoiceText(it, clean) }) {
-                        cutIdx = idx
-                    }
-                }
-                val tailMsgs = mutableListOf<ChatMessage>()
-                for (i in (cutIdx + 1) until voiceLines.size) {
-                    val line = voiceLines[i]
-                    val role = line.role.uppercase()
-                    if (role == "ROLE_HANDOFF") continue
-                    if (role == "ROLE_USER") {
-                        val clean = cleanLiveVoiceText(line.text)
-                        if (clean.isNotEmpty()) {
-                            tailMsgs.add(ChatMessage.UserMessage(id = "voice_live_u_$i", text = clean))
-                        }
-                    } else {
-                        val block = voiceLineToAssistantBlock(line, i, callStartedAtMs) ?: continue
-                        val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
-                        val nextA = ChatMessage.AssistantMessage(
-                            id = "voice_live_a_$i",
-                            blocks = listOf(block),
-                            isStreaming = isBlockStreaming
-                        )
-                        val prev = tailMsgs.lastOrNull()
-                        if (prev is ChatMessage.AssistantMessage) {
-                            tailMsgs[tailMsgs.lastIndex] = mergeAssistantTurns(prev, nextA, mergedId = prev.id)
-                        } else {
-                            tailMsgs.add(nextA)
-                        }
-                    }
-                }
-                return ensureUniqueMessageIds(prefix + tailMsgs)
-            }
-
-            val nonLiveBase = sanitizeVoiceHandoffMessages(
-                baseMessages.filterNot { isLiveVoiceMsgId(it.id) }
-            )
-            val voiceMsgs = mutableListOf<ChatMessage>()
-            voiceLines.forEachIndexed { idx, line ->
-                val role = line.role.uppercase()
-                if (role == "ROLE_HANDOFF") return@forEachIndexed
-                if (role == "ROLE_USER") {
-                    val clean = cleanLiveVoiceText(line.text)
-                    if (clean.isNotEmpty()) {
-                        voiceMsgs.add(ChatMessage.UserMessage(id = "voice_u_$idx", text = clean))
-                    }
-                } else {
-                    val block = voiceLineToAssistantBlock(line, idx, callStartedAtMs) ?: return@forEachIndexed
-                    val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
-                    val nextA = ChatMessage.AssistantMessage(
-                        id = "voice_a_$idx",
-                        blocks = listOf(block),
-                        isStreaming = isBlockStreaming
-                    )
-                    val prev = voiceMsgs.lastOrNull()
-                    if (prev is ChatMessage.AssistantMessage) {
-                        voiceMsgs[voiceMsgs.lastIndex] = mergeAssistantTurns(prev, nextA, mergedId = prev.id)
-                    } else {
-                        voiceMsgs.add(nextA)
-                    }
-                }
-            }
-            return ensureUniqueMessageIds(if (voiceMsgs.isEmpty()) nonLiveBase else nonLiveBase + voiceMsgs)
-        }
-
-        // Full history merge path: group base messages into turns and interleave handoffs at ROLE_HANDOFF anchors
-        val baseTurns = mutableListOf<BaseConversationTurn>()
-        var curUser: ChatMessage.UserMessage? = null
-        val curAssistants = mutableListOf<ChatMessage.AssistantMessage>()
-        fun flushBaseTurn() {
-            if (curUser != null || curAssistants.isNotEmpty()) {
-                val isHandoff = curUser != null && isVoiceHandoffRawText(curUser!!.text)
-                baseTurns.add(
-                    BaseConversationTurn(
-                        user = curUser,
-                        assistants = curAssistants.toList(),
-                        isVoiceHandoff = isHandoff
-                    )
-                )
-                curUser = null
-                curAssistants.clear()
-            }
-        }
-        baseMessages.forEach { msg ->
-            when (msg) {
-                is ChatMessage.UserMessage -> {
-                    flushBaseTurn()
-                    curUser = msg
-                }
-                is ChatMessage.AssistantMessage -> {
-                    curAssistants.add(msg)
-                }
-            }
-        }
-        flushBaseTurn()
-
-        val firstHandoffIdx = baseTurns.indexOfFirst { it.isVoiceHandoff }
-        val lastHandoffIdx = baseTurns.indexOfLast { it.isVoiceHandoff }
-        if (firstHandoffIdx < 0) {
-            val existingTexts = baseMessages.mapNotNull { msg ->
-                when (msg) {
-                    is ChatMessage.UserMessage -> msg.text.takeIf { it.isNotBlank() }
-                    is ChatMessage.AssistantMessage -> extractAssistantPlainText(msg).takeIf { it.isNotBlank() }
-                }
-            }
-            val voiceMsgs = mutableListOf<ChatMessage>()
-            voiceLines.forEachIndexed { idx, line ->
-                val role = line.role.uppercase()
-                if (role == "ROLE_HANDOFF") return@forEachIndexed
-                if (role == "ROLE_USER") {
-                    val clean = cleanLiveVoiceText(line.text)
-                    if (clean.isEmpty()) return@forEachIndexed
-                    if (existingTexts.any { isNearDuplicateVoiceText(it, clean) }) return@forEachIndexed
-                    voiceMsgs.add(ChatMessage.UserMessage(id = "voice_u_$idx", text = clean))
-                } else {
-                    val clean = cleanLiveVoiceText(line.text)
-                    if (role == "ROLE_VOICE" && (clean.isEmpty() || existingTexts.any { isNearDuplicateVoiceText(it, clean) })) {
-                        return@forEachIndexed
-                    }
-                    val block = voiceLineToAssistantBlock(line, idx, callStartedAtMs) ?: return@forEachIndexed
-                    val isBlockStreaming = line.isActive && (role == "ROLE_THOUGHT" || role == "ROLE_TOOL")
-                    val nextA = ChatMessage.AssistantMessage(
-                        id = "voice_a_$idx",
-                        blocks = listOf(block),
-                        isStreaming = isBlockStreaming
-                    )
-                    val prev = voiceMsgs.lastOrNull()
-                    if (prev is ChatMessage.AssistantMessage) {
-                        voiceMsgs[voiceMsgs.lastIndex] = mergeAssistantTurns(prev, nextA, mergedId = prev.id)
-                    } else {
-                        voiceMsgs.add(nextA)
-                    }
-                }
-            }
-            return ensureUniqueMessageIds(if (voiceMsgs.isEmpty()) baseMessages else baseMessages + voiceMsgs)
-        }
-
-        val preMsgs = buildList<ChatMessage> {
-            for (t in 0 until firstHandoffIdx) {
-                val turn = baseTurns[t]
-                turn.user?.let(::add)
-                addAll(turn.assistants)
-            }
-        }
-        val postMsgs = buildList<ChatMessage> {
-            for (t in (firstHandoffIdx + 1) until baseTurns.size) {
-                val turn = baseTurns[t]
-                if (!turn.isVoiceHandoff && t > lastHandoffIdx) {
-                    turn.user?.let(::add)
-                    addAll(turn.assistants)
-                }
-            }
-        }
-        val midNonHandoffMsgs = buildList<ChatMessage> {
-            for (t in (firstHandoffIdx + 1) until lastHandoffIdx) {
-                val turn = baseTurns[t]
-                if (!turn.isVoiceHandoff) {
-                    turn.user?.let(::add)
-                    addAll(turn.assistants)
-                }
-            }
-        }
-
-        val handoffQueue = ArrayDeque<BaseConversationTurn>()
-        baseTurns.filter { it.isVoiceHandoff }.forEach { handoffQueue.addLast(it) }
-
-        val scheduledByLineIdx = mutableMapOf<Int, MutableList<ChatMessage.AssistantMessage>>()
-        voiceLines.forEachIndexed { hIdx, line ->
-            if (!line.role.equals("ROLE_HANDOFF", ignoreCase = true) || handoffQueue.isEmpty()) return@forEachIndexed
-            val hTurn = handoffQueue.removeFirst()
-            val hAsst = combineAssistantList(hTurn.assistants) ?: return@forEachIndexed
-            val backendText = extractAssistantPlainText(hAsst)
-            var matchIdx = -1
-            if (backendText.isNotBlank()) {
-                for (k in (hIdx + 1) until voiceLines.size) {
-                    val cand = voiceLines[k]
-                    if (cand.role.equals("ROLE_HANDOFF", ignoreCase = true)) break
-                    if (cand.role.equals("ROLE_VOICE", ignoreCase = true) &&
-                        isNearDuplicateVoiceText(cand.text, backendText)
-                    ) {
-                        matchIdx = k
-                        break
-                    }
-                }
-            }
-            val targetIdx = if (matchIdx >= 0) matchIdx else hIdx
-            scheduledByLineIdx.getOrPut(targetIdx) { mutableListOf() }.add(hAsst)
-        }
-
-        val timeline = mutableListOf<ChatMessage>()
-        val consumedBackendTexts = mutableListOf<String>()
-        var consumedHandoffInTurn = false
-        fun appendOrMergeAssistant(a: ChatMessage.AssistantMessage, id: String) {
-            val prev = timeline.lastOrNull()
-            if (prev is ChatMessage.AssistantMessage) {
-                timeline[timeline.lastIndex] = mergeAssistantTurns(prev, a, mergedId = id)
-            } else {
-                timeline.add(a.copy(id = id))
-            }
-        }
-
-        voiceLines.forEachIndexed { i, line ->
-            val role = line.role.uppercase()
-            if (role == "ROLE_HANDOFF") {
-                scheduledByLineIdx[i]?.forEach { hAsst ->
-                    appendOrMergeAssistant(hAsst, "voice_h_${i}_${hAsst.id}")
-                    val bt = extractAssistantPlainText(hAsst)
-                    if (bt.isNotBlank()) {
-                        consumedBackendTexts.add(bt)
-                        consumedHandoffInTurn = true
-                    }
-                }
-                return@forEachIndexed
-            }
-            if (role == "ROLE_USER") {
-                consumedHandoffInTurn = false
-                val clean = cleanLiveVoiceText(line.text)
-                if (clean.isNotEmpty()) {
-                    timeline.add(ChatMessage.UserMessage(id = "voice_u_$i", text = clean))
-                }
-                return@forEachIndexed
-            }
-            val scheduled = scheduledByLineIdx[i]
-            if (!scheduled.isNullOrEmpty()) {
-                scheduled.forEach { hAsst ->
-                    appendOrMergeAssistant(hAsst, "voice_h_${i}_${hAsst.id}")
-                    val bt = extractAssistantPlainText(hAsst)
-                    if (bt.isNotBlank()) {
-                        consumedBackendTexts.add(bt)
-                        consumedHandoffInTurn = true
-                    }
-                }
-                return@forEachIndexed
-            }
-            val clean = if (line.isBackendWritten) line.text.trim() else cleanLiveVoiceText(line.text)
-            if (clean.isEmpty()) return@forEachIndexed
-            if (consumedHandoffInTurn) return@forEachIndexed
-            if (consumedBackendTexts.any { isNearDuplicateVoiceText(it, clean) }) return@forEachIndexed
-            val plainA = ChatMessage.AssistantMessage(
-                id = "voice_a_$i",
-                blocks = listOf(AssistantBlock.TextBlock(clean)),
-                isStreaming = false
-            )
-            appendOrMergeAssistant(plainA, "voice_a_$i")
-        }
-
-        // Append any leftover ACP handoff turns that lacked a matching ROLE_HANDOFF anchor
-        while (handoffQueue.isNotEmpty()) {
-            val hTurn = handoffQueue.removeFirst()
-            val cleanedMsgs = sanitizeVoiceHandoffMessages(
-                buildList {
-                    hTurn.user?.let(::add)
-                    addAll(hTurn.assistants)
-                }
-            )
-            cleanedMsgs.forEach { m ->
-                if (m is ChatMessage.UserMessage) {
-                    val lastU = timeline.lastOrNull { it is ChatMessage.UserMessage } as? ChatMessage.UserMessage
-                    if (lastU == null || !isNearDuplicateVoiceText(lastU.text, m.text)) {
-                        timeline.add(m)
-                    }
-                } else if (m is ChatMessage.AssistantMessage) {
-                    appendOrMergeAssistant(m, "voice_h_tail_${m.id}")
-                }
-            }
-        }
-
-        return ensureUniqueMessageIds(preMsgs + timeline + midNonHandoffMsgs + postMsgs)
-    }
+    ): List<ChatMessage> = mergeVoiceHistoryMessages(
+        baseMessages = baseMessages,
+        voiceLines = voiceLines,
+        replaceLivePrefix = replaceLivePrefix,
+        callStartedAtMs = callStartedAtMs,
+        stableBlockStartMs = ::stableLiveVoiceBlockStartMs
+    )
 
     fun openSession(session: SessionSummary, forceReload: Boolean = false) {
         if (!forceReload && session.sessionId == _uiState.value.currentSessionId && !_uiState.value.isLoadingSession) {
+            if (session.sessionId in _uiState.value.unreadCompletedSessionIds) {
+                _uiState.update { it.copy(unreadCompletedSessionIds = it.unreadCompletedSessionIds - session.sessionId) }
+            }
             return
         }
         openSessionJob?.cancel()
         val gen = ++replayGeneration
         // Preserve the outgoing session if it is still streaming so returning does not interrupt or reload it
         detachCurrentSessionIfStreaming()
+        if (session.sessionId == PENDING_LIVE_VOICE_SESSION_ID) {
+            activeAssistantId = null
+            pendingSteeringQueue.clear()
+            replayingHistory = false
+            replayBuffer.clear()
+            val lvNow = LiveVoiceSessionManager.state.value
+            val liveMsgs = if (lvNow.transcriptLines.isNotEmpty()) {
+                mergeVoiceChatLines(emptyList(), lvNow.transcriptLines, replaceLivePrefix = true, callStartedAtMs = lvNow.startedAtMs)
+            } else emptyList()
+            _uiState.update { st ->
+                st.copy(
+                    currentSessionId = activeLiveVoicePrimaryId(lvNow) ?: PENDING_LIVE_VOICE_SESSION_ID,
+                    currentSessionTitle = session.title.ifBlank { AppI18n.tr("实时语音", "Live voice") },
+                    messages = liveMsgs,
+                    isLoadingSession = false,
+                    isStreaming = false,
+                    unreadCompletedSessionIds = st.unreadCompletedSessionIds - session.sessionId,
+                    pendingElicitation = null,
+                    focusText = "",
+                    currentModeId = "",
+                    pendingPlanApproval = null,
+                    quotedSnippets = emptyList(),
+                    bannerMessage = null,
+                    sessionLoadedVersion = st.sessionLoadedVersion + 1,
+                    statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
+                )
+            }
+            return
+        }
         val liveBg = backgroundSessions.remove(session.sessionId)
         if (liveBg != null) {
             restoreBackgroundSession(liveBg)
@@ -3055,7 +3042,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     contextUsedTokens = 0L,
                     contextMaxTokens = 0L,
                     usageStats = prefs.loadSessionUsageStats(session.sessionId),
-                    pendingElicitation = null,
+                    pendingElicitation = pendingElicitationsBySession[session.sessionId],
+                    focusText = "",
+                    currentModeId = "",
+                    pendingPlanApproval = pendingPlanApprovalsBySession[session.sessionId],
+                    quotedSnippets = emptyList(),
                     bannerMessage = null,
                     statusText = AppI18n.tr("正在加载历史消息...", "Loading history...")
                 )
@@ -3071,130 +3062,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     res.onSuccess { opts ->
                         val activeMode = _uiState.value.mode
                         val transcriptMeta = cliManager.loadSessionTranscriptMeta(activeMode, session.sessionId)
-                        val turnMedia = transcriptMeta.turns
-                        val savedDurs = prefs.loadSessionTurnDurations(session.sessionId)
-                        val baseOpts = opts.ifEmpty { _uiState.value.configOptions }
+                        val baseOpts = if (opts.isNotEmpty()) {
+                            opts
+                        } else {
+                            val liveMode = _uiState.value.currentModeId
+                            val fallbackNonPlan = resolveNonPlanModeId(_uiState.value.configOptions)
+                            _uiState.value.configOptions.map { o ->
+                                if (o.id == "mode" || o.category == "mode") {
+                                    o.copy(currentValue = liveMode.ifBlank { fallbackNonPlan })
+                                } else o
+                            }
+                        }
                         val restoredOpts = restoreSessionConfig(
                             sid = session.sessionId,
                             initialOpts = baseOpts,
                             fallbackLastModel = transcriptMeta.lastModel
                         )
-                        val replayed = replayBuffer.toList()
-                        val replayedUserCount = replayed.count { it is ChatMessage.UserMessage }
-                        val userCountsAligned = replayedUserCount == turnMedia.size
-                        val hasMedia = turnMedia.any {
-                            it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
-                        }
-                        val hasDurations = savedDurs.any { it > 0L } || turnMedia.any { it.durationMs > 0L }
-                        val mappedMessages = if (hasMedia || hasDurations) {
-                            var uIdx = 0
-                            var lastUserIdx = -1
-                            var aIdx = 0
-                            replayed.map { m ->
-                                when (m) {
-                                    is ChatMessage.UserMessage -> {
-                                        val curIdx = uIdx++
-                                        lastUserIdx = curIdx
-                                        if (hasMedia) {
-                                            val needsAudioRestore = m.audioPreviews.isEmpty() || m.audioPreviews.any {
-                                                it.localPath.isBlank() || !java.io.File(it.localPath).canRead()
-                                            }
-                                            val needsImgOrVid = m.imagePreviews.isEmpty() || m.videoPreviews.isEmpty()
-                                            if (needsImgOrVid || needsAudioRestore) {
-                                                // Only match by positional index when agy acp did not drop pure-audio user turns
-                                                val byIdx = if (userCountsAligned) {
-                                                    turnMedia.getOrNull(curIdx)?.takeIf {
-                                                        it.images.isNotEmpty() || it.videos.isNotEmpty() || it.audios.isNotEmpty()
-                                                    }
-                                                } else null
-                                                val matched = byIdx ?: turnMedia.firstOrNull { tm ->
-                                                    (tm.images.isNotEmpty() || tm.videos.isNotEmpty() || tm.audios.isNotEmpty()) &&
-                                                        tm.userText.isNotBlank() &&
-                                                        tm.userText == m.text.trim()
-                                                }
-                                                if (matched != null) {
-                                                    val nextAudios = when {
-                                                        matched.audios.isEmpty() -> m.audioPreviews
-                                                        m.audioPreviews.isEmpty() -> matched.audios
-                                                        m.audioPreviews.any { it.localPath.isBlank() || !java.io.File(it.localPath).canRead() } -> matched.audios
-                                                        else -> m.audioPreviews
-                                                    }
-                                                    m.copy(
-                                                        imagePreviews = m.imagePreviews.ifEmpty { matched.images },
-                                                        videoPreviews = m.videoPreviews.ifEmpty { matched.videos },
-                                                        audioPreviews = nextAudios
-                                                    )
-                                                } else m
-                                            } else m
-                                        } else m
-                                    }
-                                    is ChatMessage.AssistantMessage -> {
-                                        val curAIdx = aIdx++
-                                        if (m.durationMs <= 0L) {
-                                            val restoredDur = savedDurs.getOrNull(curAIdx)?.takeIf { it > 0L }
-                                                ?: turnMedia.getOrNull(lastUserIdx)?.durationMs?.takeIf { it > 0L }
-                                                ?: 0L
-                                            if (restoredDur > 0L) m.copy(durationMs = restoredDur) else m
-                                        } else m
-                                    }
-                                }
-                            }
-                        } else {
-                            replayed
-                        }
-                        // Recover pure-audio user turns that agy acp omitted (and split merged assistant replies)
-                        val splitMessages = if (turnMedia.any { it.audios.isNotEmpty() }) {
-                            val userCount = mappedMessages.count { it is ChatMessage.UserMessage }
-                            if (userCount < turnMedia.size) {
-                                recoverMissingAudioTurns(mappedMessages, turnMedia, savedDurs)
-                            } else {
-                                mappedMessages
-                            }
-                        } else {
-                            mappedMessages
-                        }
-                        // Hydrate invoke_subagent conversationId/logAbsoluteUri stripped by agy acp replay
-                        val hydratedMessages = if (transcriptMeta.subagents.isNotEmpty()) {
-                            val remainingRefs = transcriptMeta.subagents.toMutableList()
-                            splitMessages.map { msg ->
-                                if (msg !is ChatMessage.AssistantMessage || remainingRefs.isEmpty()) {
-                                    msg
-                                } else {
-                                    var changed = false
-                                    val updatedBlocks = msg.blocks.map { b ->
-                                        if (b is AssistantBlock.ToolCallBlock &&
-                                            SubagentInspector.isInvokeSubagentTool(b) &&
-                                            !b.output.contains("conversationId") &&
-                                            remainingRefs.isNotEmpty()
-                                        ) {
-                                            val matchedIdx = remainingRefs.indexOfFirst { ref ->
-                                                ref.role.isNotBlank() && ref.role != "子智能体" && ref.role != "Subagent" && b.input.contains(ref.role)
-                                            }.takeIf { it >= 0 } ?: 0
-                                            val ref = remainingRefs.removeAt(matchedIdx)
-                                            changed = true
-                                            val hydratedOut = buildString {
-                                                append("Created the following subagent:\n{\n")
-                                                append("  \"conversationId\": \"${ref.conversationId}\"")
-                                                if (ref.logPath.isNotBlank()) {
-                                                    append(",\n  \"logAbsoluteUri\": \"file://${ref.logPath}\"")
-                                                }
-                                                append("\n}")
-                                            }
-                                            b.copy(output = hydratedOut)
-                                        } else b
-                                    }
-                                    if (changed) msg.copy(blocks = updatedBlocks) else msg
-                                }
-                            }
-                        } else {
-                            splitMessages
-                        }
-                        val savedElicitations = prefs.loadSessionElicitationSteps(session.sessionId)
-                        val elicitationMerged = if (savedElicitations.isNotEmpty()) {
-                            mergePersistedElicitationSteps(hydratedMessages, savedElicitations)
-                        } else {
-                            hydratedMessages
-                        }
+                        val elicitationMerged = hydrateReplayedMessages(
+                            sessionId = session.sessionId,
+                            replayed = replayBuffer.toList(),
+                            transcriptMeta = transcriptMeta
+                        )
                         val voiceLines = cliManager.loadVoiceChatLines(activeMode, session.sessionId)
                         val historyMerged = if (voiceLines.isNotEmpty()) {
                             val diskHandoffs = cliManager.loadTranscriptHandoffTurns(activeMode, session.sessionId)
@@ -3205,7 +3093,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         val lvNow = LiveVoiceSessionManager.state.value
                         val nextMessages = if (
-                            session.sessionId in activeLiveVoiceSessionIds() &&
+                            session.sessionId in activeLiveVoiceSessionIds(lvNow) &&
                             lvNow.transcriptLines.isNotEmpty()
                         ) {
                             mergeVoiceChatLines(
@@ -3220,9 +3108,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (replayGeneration == gen) {
                             replayingHistory = false
                             _uiState.update { st ->
+                                val nextMode = if (opts.isNotEmpty()) {
+                                    extractModeId(restoredOpts, st.currentModeId)
+                                } else {
+                                    st.currentModeId
+                                }
+                                val storedApproval = pendingPlanApprovalsBySession[session.sessionId]
+                                val nextApproval = when {
+                                    isPlanModeId(nextMode) -> st.pendingPlanApproval ?: storedApproval
+                                    storedApproval != null -> storedApproval
+                                    else -> null
+                                }
                                 st.copy(
                                     messages = nextMessages,
                                     configOptions = restoredOpts,
+                                    currentModeId = nextMode,
+                                    pendingElicitation = pendingElicitationsBySession[session.sessionId],
+                                    pendingPlanApproval = nextApproval,
                                     isLoadingSession = false,
                                     sessionLoadedVersion = st.sessionLoadedVersion + 1,
                                     statusText = "${st.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
@@ -3240,17 +3142,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val activeMode = _uiState.value.mode
                         val lvNow = LiveVoiceSessionManager.state.value
                         val voiceOnlyLines = cliManager.loadVoiceChatLines(activeMode, session.sessionId)
-                        val useLiveOverlay = session.sessionId in activeLiveVoiceSessionIds() && lvNow.transcriptLines.isNotEmpty()
-                        if ((useLiveOverlay || voiceOnlyLines.isNotEmpty()) && replayGeneration == gen) {
-                            val voiceMsgs = if (useLiveOverlay) {
-                                mergeVoiceChatLines(
+                        val isActiveLiveSession = session.sessionId in activeLiveVoiceSessionIds(lvNow)
+                        val useLiveOverlay = isActiveLiveSession && lvNow.transcriptLines.isNotEmpty()
+                        if ((isActiveLiveSession || voiceOnlyLines.isNotEmpty()) && replayGeneration == gen) {
+                            val voiceMsgs = when {
+                                useLiveOverlay -> mergeVoiceChatLines(
                                     baseMessages = emptyList(),
                                     voiceLines = lvNow.transcriptLines,
                                     replaceLivePrefix = true,
                                     callStartedAtMs = lvNow.startedAtMs
                                 )
-                            } else {
-                                mergeVoiceChatLines(emptyList(), voiceOnlyLines, replaceLivePrefix = false)
+                                voiceOnlyLines.isNotEmpty() -> mergeVoiceChatLines(
+                                    baseMessages = emptyList(),
+                                    voiceLines = voiceOnlyLines,
+                                    replaceLivePrefix = false
+                                )
+                                else -> emptyList()
                             }
                             _uiState.update { st ->
                                 st.copy(
@@ -3291,15 +3198,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val imgs = st.attachedImages
         val files = st.attachedFiles
-        if (text.isBlank() && imgs.isEmpty() && files.isEmpty()) return
+        val quotes = st.quotedSnippets
+        if (text.isBlank() && imgs.isEmpty() && files.isEmpty() && quotes.isEmpty()) return
+        if (text.trim().equals("/clear", ignoreCase = true) && imgs.isEmpty() && files.isEmpty() && quotes.isEmpty()) {
+            newConversation()
+            return
+        }
         val sid = st.currentSessionId ?: run {
             _uiState.update {
                 it.copy(bannerMessage = AppI18n.tr("尚未建立会话，请先登录或重启引擎", "No active session. Sign in or restart the engine first."))
             }
             return
         }
+        val combinedText = formatPromptWithQuotes(quotes, text)
+        if (quotes.isNotEmpty()) {
+            clearQuotedSnippets()
+        }
         persistSessionConfig(sid, st.configOptions)
-        dispatchPromptTurn(sid, text, imgs, files, appendUserMessage = true)
+        dispatchPromptTurn(sid, combinedText, imgs, files, appendUserMessage = true)
     }
 
     private fun dispatchPromptTurn(
@@ -3311,6 +3227,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         audios: List<AttachedAudio> = emptyList()
     ) {
         val myToken = nextTurnToken(sid)
+        pendingPlanApprovalsBySession.remove(sid)
+        dismissedPlanApprovalSessionTurns.removeAll { it.first == sid }
         inFlightPrompts[sid] = 1
         val now = System.currentTimeMillis()
         val assistantId = UUID.randomUUID().toString()
@@ -3394,6 +3312,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attachedImages = if (appendUserMessage) emptyList() else cur.attachedImages,
                     attachedFiles = if (appendUserMessage) emptyList() else cur.attachedFiles,
                     isStreaming = true,
+                    focusText = "",
+                    pendingPlanApproval = null,
+                    runningSessionIds = cur.runningSessionIds + sid,
+                    unreadCompletedSessionIds = cur.unreadCompletedSessionIds - sid,
                     bannerMessage = null,
                     statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("生成中", "Generating")}"
                 )
@@ -3407,6 +3329,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 messages = finishedPrev + placeholder,
                 activeAssistantId = assistantId,
                 pendingSteeringQueue = emptyList(),
+                focusText = "",
+                pendingPlanApproval = null,
                 turnStartMs = now,
                 turnFirstTokenMs = 0L,
                 turnLastChunkMs = 0L,
@@ -3418,6 +3342,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 turnToolRunning = false,
                 turnHadToolCall = false
             )
+            _uiState.update { cur ->
+                cur.copy(
+                    runningSessionIds = cur.runningSessionIds + sid,
+                    unreadCompletedSessionIds = cur.unreadCompletedSessionIds - sid
+                )
+            }
         }
 
         launchTrackedPromptRpc(
@@ -3529,7 +3459,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         dispatchPromptTurn(sid, combinedText, combinedImgs, combinedFiles, appendUserMessage = false, audios = combinedAudios)
                     } else {
                         _uiState.update { it.copy(statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}") }
-                        if (backgroundSessions.isEmpty()) {
+                        if (backgroundSessions.values.none { it.isStreaming }) {
                             val replyHint = AppI18n.tr("点击查看回复", "Tap to view reply")
                             LiveTaskStateHolder.finishTurn(replyHint)
                             AgyEngineService.finishLiveTask(getApplication(), replyHint)
@@ -3556,6 +3486,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 } else m
                             }
                             persistTurnDurations(sid, finalized)
+                            val finishedAssistant = finalized.lastOrNull { m ->
+                                m is ChatMessage.AssistantMessage && (it.activeAssistantId == null || m.id == it.activeAssistantId)
+                            } as? ChatMessage.AssistantMessage
+                            val hasOutput = finishedAssistant?.blocks?.any { b ->
+                                (b is AssistantBlock.TextBlock && b.text.isNotBlank()) ||
+                                    (b is AssistantBlock.PlanBlock && b.items.isNotEmpty())
+                            } == true
+                            val turnKey = sid to (sessionTurnTokens[sid] ?: 0L)
+                            if (turnKey !in dismissedPlanApprovalSessionTurns) {
+                                val bgApproval = it.pendingPlanApproval
+                                    ?: if (isPlanModeId(it.currentModeId) && hasOutput) {
+                                        PlanApprovalState(sessionId = sid, summary = "")
+                                    } else null
+                                if (bgApproval != null) {
+                                    pendingPlanApprovalsBySession[sid] = bgApproval
+                                }
+                            }
                         }
                         _uiState.update { st ->
                             st.copy(
@@ -3567,7 +3514,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             )
                         }
-                        if (backgroundSessions.isEmpty() && !_uiState.value.isStreaming) {
+                        if (backgroundSessions.values.none { it.isStreaming } && !_uiState.value.isStreaming) {
                             val replyHint = AppI18n.tr("点击查看回复", "Tap to view reply")
                             LiveTaskStateHolder.finishTurn(replyHint)
                             AgyEngineService.finishLiveTask(getApplication(), replyHint)
@@ -3606,12 +3553,383 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sendSteeringInternal(sid = sid, clean = "", imgs = emptyList(), files = emptyList(), audios = listOf(audio))
     }
 
+    fun addQuotedSnippet(text: String, sourceRole: String = "assistant") {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        _uiState.update { st ->
+            val current = st.quotedSnippets
+            if (current.lastOrNull()?.text == clean) return@update st
+            val next = (current + QuotedSnippet(text = clean, sourceRole = sourceRole)).takeLast(8)
+            LiveTaskStateHolder.updateQuotedSnippets(next)
+            st.copy(quotedSnippets = next)
+        }
+    }
+
+    fun removeQuotedSnippet(id: String) {
+        _uiState.update { st ->
+            val next = st.quotedSnippets.filterNot { it.id == id }
+            if (next.size == st.quotedSnippets.size) return@update st
+            LiveTaskStateHolder.updateQuotedSnippets(next)
+            st.copy(quotedSnippets = next)
+        }
+    }
+
+    fun clearQuotedSnippets() {
+        _uiState.update { st ->
+            if (st.quotedSnippets.isEmpty()) return@update st
+            LiveTaskStateHolder.updateQuotedSnippets(emptyList())
+            st.copy(quotedSnippets = emptyList())
+        }
+    }
+
+    private fun appendSideQuestionText(chunk: String) {
+        val now = System.currentTimeMillis()
+        _uiState.update { st ->
+            val sq = st.sideQuestion
+            if (!sq.isOpen) return@update st
+            val (nextMsgs, nextAid) = appendAssistantTextTo(
+                sq.messages, sideQuestionActiveAssistantId, chunk, replaying = false, now = now
+            )
+            sideQuestionActiveAssistantId = nextAid
+            st.copy(sideQuestion = sq.copy(messages = nextMsgs))
+        }
+    }
+
+    private fun appendSideQuestionThought(chunk: String) {
+        val now = System.currentTimeMillis()
+        _uiState.update { st ->
+            val sq = st.sideQuestion
+            if (!sq.isOpen) return@update st
+            val (nextMsgs, nextAid) = appendAssistantThoughtTo(
+                sq.messages, sideQuestionActiveAssistantId, chunk, replaying = false, now = now
+            )
+            sideQuestionActiveAssistantId = nextAid
+            st.copy(sideQuestion = sq.copy(messages = nextMsgs))
+        }
+    }
+
+    private fun upsertSideQuestionToolCall(block: AssistantBlock.ToolCallBlock) {
+        val now = System.currentTimeMillis()
+        _uiState.update { st ->
+            val sq = st.sideQuestion
+            if (!sq.isOpen) return@update st
+            val (nextMsgs, nextAid) = upsertToolCallIn(
+                sq.messages, sideQuestionActiveAssistantId, block, replaying = false, now = now
+            )
+            sideQuestionActiveAssistantId = nextAid
+            st.copy(sideQuestion = sq.copy(messages = nextMsgs))
+        }
+    }
+
+    private fun upsertSideQuestionPlan(items: List<PlanItem>) {
+        val now = System.currentTimeMillis()
+        _uiState.update { st ->
+            val sq = st.sideQuestion
+            if (!sq.isOpen) return@update st
+            val (nextMsgs, nextAid) = upsertPlanIn(
+                sq.messages, sideQuestionActiveAssistantId, items, replaying = false, now = now
+            )
+            sideQuestionActiveAssistantId = nextAid
+            st.copy(sideQuestion = sq.copy(messages = nextMsgs))
+        }
+    }
+
+    private fun finalizeSideQuestionStreaming(errorMsg: String? = null) {
+        val now = System.currentTimeMillis()
+        val aid = sideQuestionActiveAssistantId
+        sideQuestionActiveAssistantId = null
+        _uiState.update { st ->
+            val sq = st.sideQuestion
+            if (!sq.isOpen && !sq.isStreaming) return@update st
+            val nextMsgs = sq.messages.map { m ->
+                if (m is ChatMessage.AssistantMessage && (m.id == aid || m.isStreaming)) {
+                    val dur = if (m.startedAtMs > 0L) (now - m.startedAtMs).coerceAtLeast(0L) else m.durationMs
+                    m.copy(
+                        blocks = closeOpenThoughts(m.blocks, now),
+                        isStreaming = false,
+                        durationMs = dur
+                    )
+                } else m
+            }
+            st.copy(
+                sideQuestion = sq.copy(
+                    messages = nextMsgs,
+                    isStreaming = false,
+                    focusText = "",
+                    errorMessage = errorMsg
+                )
+            )
+        }
+    }
+
+    fun openSideQuestion(selectedText: String, surroundingContext: String) {
+        val cleanSel = selectedText.trim()
+        if (cleanSel.isEmpty()) return
+        val prevTemp = _uiState.value.sideQuestion.tempSessionId
+        sideQuestionTurnJob?.cancel()
+        sideQuestionTurnJob = null
+        sideQuestionActiveAssistantId = null
+        if (prevTemp != null && prevTemp in ephemeralSideSessionIds) {
+            val mode = _uiState.value.mode
+            viewModelScope.launch {
+                runCatching { client.cancelPrompt(prevTemp) }
+                runCatching { client.closeSession(prevTemp) }
+                runCatching { client.deleteSessionFiles(mode, prevTemp) }
+                ephemeralSideSessionIds.remove(prevTemp)
+            }
+        }
+        val inheritedOpts = _uiState.value.configOptions
+        _uiState.update { st ->
+            st.copy(
+                sideQuestion = SideQuestionState(
+                    isOpen = true,
+                    tempSessionId = null,
+                    selectedText = cleanSel,
+                    surroundingContext = surroundingContext.trim(),
+                    messages = emptyList(),
+                    isStreaming = false,
+                    configOptions = inheritedOpts,
+                    focusText = "",
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun setSideQuestionModelAndEffort(baseId: String, effort: String) {
+        val cleanBase = baseId.trim()
+        if (cleanBase.isEmpty()) return
+        val targetModelId = if (effort.isNotBlank()) "$cleanBase-${effort.trim().lowercase()}" else cleanBase
+        val st = _uiState.value
+        val sq = st.sideQuestion
+        if (!sq.isOpen) return
+        val modelOpt = sq.configOptions.firstOrNull(::isModelConfigOpt)
+        val thoughtOpt = sq.configOptions.firstOrNull(::isThoughtConfigOpt)
+        val nextOpts = sq.configOptions.map { opt ->
+            when {
+                opt.id == modelOpt?.id -> {
+                    val matched = opt.choices.firstOrNull { it.value.equals(targetModelId, ignoreCase = true) }
+                        ?: opt.choices.firstOrNull { it.value.equals(cleanBase, ignoreCase = true) }
+                    if (matched != null) opt.copy(currentValue = matched.value) else opt.copy(currentValue = targetModelId)
+                }
+                opt.id == thoughtOpt?.id && effort.isNotBlank() -> {
+                    val matched = matchEffortChoice(opt.choices, effort)
+                    if (matched != null) opt.copy(currentValue = matched.value) else opt.copy(currentValue = effort)
+                }
+                else -> opt
+            }
+        }
+        _uiState.update { cur ->
+            if (!cur.sideQuestion.isOpen) cur else cur.copy(sideQuestion = cur.sideQuestion.copy(configOptions = nextOpts))
+        }
+        val tempSid = sq.tempSessionId
+        if (!tempSid.isNullOrBlank()) {
+            viewModelScope.launch {
+                applyModelAndEffort(tempSid, nextOpts, targetModelId)
+            }
+        }
+    }
+
+    fun sendSideQuestionMessage(questionText: String) {
+        val cleanQ = questionText.trim()
+        val st = _uiState.value
+        val sq = st.sideQuestion
+        if (!sq.isOpen || sq.isStreaming || cleanQ.isEmpty()) return
+        if (st.connectionState != ConnectionState.READY) {
+            _uiState.update {
+                it.copy(sideQuestion = it.sideQuestion.copy(errorMessage = AppI18n.tr("引擎尚未就绪", "Engine not ready")))
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        val isFirstTurn = sq.tempSessionId == null && sq.messages.isEmpty()
+        val userMsg = ChatMessage.UserMessage(
+            id = "sq_u_${UUID.randomUUID()}",
+            text = cleanQ,
+            timestamp = now
+        )
+        val aid = "sq_a_${UUID.randomUUID()}"
+        val placeholder = ChatMessage.AssistantMessage(
+            id = aid,
+            blocks = emptyList(),
+            isStreaming = true,
+            startedAtMs = now,
+            timestamp = now
+        )
+        sideQuestionActiveAssistantId = aid
+        val desiredOpts = sq.configOptions
+        val desiredModelId = desiredOpts.firstOrNull(::isModelConfigOpt)?.currentValue.orEmpty()
+        val desiredEffort = desiredOpts.firstOrNull(::isThoughtConfigOpt)?.currentValue.orEmpty()
+        val combinedModelTarget = when {
+            desiredModelId.isNotBlank() && !OrchestratorModelCatalog.isOrchestratorModel(desiredModelId) &&
+                OrchestratorModelCatalog.splitModelEffort(desiredModelId).second.isEmpty() && desiredEffort.isNotBlank() ->
+                "$desiredModelId-$desiredEffort"
+            else -> desiredModelId
+        }
+        val wirePrompt = if (isFirstTurn) {
+            formatSideQuestionFirstPrompt(sq.selectedText, sq.surroundingContext, cleanQ)
+        } else {
+            cleanQ
+        }
+        val cwd = st.workspaceCwd
+        val addDirs = st.additionalDirs
+
+        _uiState.update { cur ->
+            cur.copy(
+                sideQuestion = cur.sideQuestion.copy(
+                    messages = cur.sideQuestion.messages + userMsg + placeholder,
+                    isStreaming = true,
+                    focusText = "",
+                    errorMessage = null
+                )
+            )
+        }
+
+        sideQuestionTurnJob?.cancel()
+        sideQuestionTurnJob = viewModelScope.launch {
+            try {
+                val activeSid = _uiState.value.sideQuestion.tempSessionId ?: run {
+                    val created = client.newSession(cwd, addDirs, includePhoneMcp = true)
+                    if (created.isFailure) {
+                        finalizeSideQuestionStreaming(
+                            AppI18n.tr("创建临时提问失败: ${created.exceptionOrNull()?.message}", "Failed to start side ask: ${created.exceptionOrNull()?.message}")
+                        )
+                        return@launch
+                    }
+                    val (newSid, rawOpts) = created.getOrThrow()
+                    ephemeralSideSessionIds.add(newSid)
+                    val appliedOpts = if (combinedModelTarget.isNotBlank()) {
+                        applyModelAndEffort(newSid, rawOpts, combinedModelTarget)
+                    } else rawOpts
+                    _uiState.update { cur ->
+                        if (!cur.sideQuestion.isOpen) cur else cur.copy(
+                            sideQuestion = cur.sideQuestion.copy(
+                                tempSessionId = newSid,
+                                configOptions = appliedOpts.ifEmpty { cur.sideQuestion.configOptions }
+                            )
+                        )
+                    }
+                    newSid
+                }
+                if (!_uiState.value.sideQuestion.isOpen) return@launch
+                val res = client.sendPrompt(activeSid, wirePrompt, emptyList(), emptyList(), emptyList())
+                if (res.isFailure) {
+                    finalizeSideQuestionStreaming(
+                        AppI18n.tr("提问失败: ${res.exceptionOrNull()?.message}", "Side ask failed: ${res.exceptionOrNull()?.message}")
+                    )
+                } else {
+                    finalizeSideQuestionStreaming(null)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                finalizeSideQuestionStreaming(null)
+                throw e
+            } catch (e: Exception) {
+                finalizeSideQuestionStreaming(e.message ?: AppI18n.tr("提问异常", "Side ask error"))
+            }
+        }
+    }
+
+    fun cancelSideQuestion() {
+        val tempSid = _uiState.value.sideQuestion.tempSessionId
+        sideQuestionTurnJob?.cancel()
+        sideQuestionTurnJob = null
+        if (!tempSid.isNullOrBlank()) {
+            viewModelScope.launch { runCatching { client.cancelPrompt(tempSid) } }
+        }
+        finalizeSideQuestionStreaming(null)
+    }
+
+    fun quoteSideQuestionToMain() {
+        val sq = _uiState.value.sideQuestion
+        val latestReply = sq.messages
+            .filterIsInstance<ChatMessage.AssistantMessage>()
+            .lastOrNull()
+            ?.blocks
+            ?.filterIsInstance<AssistantBlock.TextBlock>()
+            ?.map { it.text.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.joinToString("\n\n")
+            .orEmpty()
+        val chosen = latestReply.ifBlank { sq.selectedText }
+        if (chosen.isNotBlank()) {
+            addQuotedSnippet(chosen, if (latestReply.isNotBlank()) "assistant" else "user")
+        }
+        closeSideQuestion()
+    }
+
+    fun promoteSideQuestionToSession() {
+        val st = _uiState.value
+        val sq = st.sideQuestion
+        val tempSid = sq.tempSessionId ?: return
+        if (sq.messages.isEmpty()) return
+        ephemeralSideSessionIds.remove(tempSid)
+        detachCurrentSessionIfStreaming()
+        val title = sq.messages
+            .firstOrNull { it is ChatMessage.UserMessage }
+            ?.let { (it as ChatMessage.UserMessage).text }
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.take(36)
+            ?.ifBlank { AppI18n.tr("侧边提问", "Side question") }
+            ?: AppI18n.tr("侧边提问", "Side question")
+        val promotedMsgs = sq.messages.mapIndexed { idx, msg ->
+            if (idx == 0 && msg is ChatMessage.UserMessage && sq.selectedText.isNotBlank() &&
+                parseQuotedUserMessage(msg.text).quotes.isEmpty()
+            ) {
+                msg.copy(text = formatPromptWithQuotes(listOf(QuotedSnippet(text = sq.selectedText)), msg.text))
+            } else msg
+        }
+        val nextOpts = sq.configOptions.ifEmpty { st.configOptions }
+        val nextMode = extractModeId(nextOpts, "")
+        activeAssistantId = if (sq.isStreaming) sideQuestionActiveAssistantId else null
+        sideQuestionActiveAssistantId = null
+        sideQuestionTurnJob = null
+        _uiState.update { cur ->
+            cur.copy(
+                currentSessionId = tempSid,
+                currentSessionTitle = title,
+                messages = promotedMsgs,
+                configOptions = nextOpts,
+                currentModeId = nextMode,
+                isStreaming = sq.isStreaming,
+                focusText = sq.focusText,
+                pendingElicitation = null,
+                pendingPlanApproval = null,
+                quotedSnippets = emptyList(),
+                sideQuestion = SideQuestionState(),
+                sessionLoadedVersion = cur.sessionLoadedVersion + 1,
+                statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("就绪", "Ready")}"
+            )
+        }
+        LiveTaskStateHolder.updateQuotedSnippets(emptyList())
+        persistSessionConfig(tempSid, nextOpts)
+        refreshSessions()
+    }
+
+    fun closeSideQuestion() {
+        val tempSid = _uiState.value.sideQuestion.tempSessionId
+        sideQuestionTurnJob?.cancel()
+        sideQuestionTurnJob = null
+        sideQuestionActiveAssistantId = null
+        _uiState.update { it.copy(sideQuestion = SideQuestionState()) }
+        if (tempSid != null && tempSid in ephemeralSideSessionIds) {
+            val mode = _uiState.value.mode
+            viewModelScope.launch {
+                runCatching { client.cancelPrompt(tempSid) }
+                runCatching { client.closeSession(tempSid) }
+                runCatching { client.deleteSessionFiles(mode, tempSid) }
+                ephemeralSideSessionIds.remove(tempSid)
+            }
+        }
+    }
+
     fun sendSteeringMessage(text: String) {
         val clean = text.trim()
         val st = _uiState.value
         val imgs = st.attachedImages
         val files = st.attachedFiles
-        if (clean.isEmpty() && imgs.isEmpty() && files.isEmpty()) return
+        val quotes = st.quotedSnippets
+        if (clean.isEmpty() && imgs.isEmpty() && files.isEmpty() && quotes.isEmpty()) return
         val sid = st.currentSessionId ?: run {
             _uiState.update {
                 it.copy(bannerMessage = AppI18n.tr("尚未建立会话，请先登录或重启引擎", "No active session. Sign in or restart the engine first."))
@@ -3622,7 +3940,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sendMessage(clean)
             return
         }
-        sendSteeringInternal(sid = sid, clean = clean, imgs = imgs, files = files, audios = emptyList())
+        val combinedText = formatPromptWithQuotes(quotes, clean)
+        if (quotes.isNotEmpty()) {
+            clearQuotedSnippets()
+        }
+        sendSteeringInternal(sid = sid, clean = combinedText, imgs = imgs, files = files, audios = emptyList())
     }
 
     private fun sendSteeringInternal(
@@ -3636,6 +3958,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Keep the same turnToken and ref-count inFlightPrompts so an early return from prompt #1 never stops streaming.
         val now = System.currentTimeMillis()
         val myToken = sessionTurnTokens[sid] ?: nextTurnToken(sid)
+        pendingPlanApprovalsBySession.remove(sid)
+        dismissedPlanApprovalSessionTurns.removeAll { it.first == sid }
         inFlightPrompts[sid] = (inFlightPrompts[sid] ?: 1) + 1
 
         val noteText = clean.ifEmpty {
@@ -3701,6 +4025,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 attachedImages = if (audios.isEmpty()) emptyList() else cur.attachedImages,
                 attachedFiles = if (audios.isEmpty()) emptyList() else cur.attachedFiles,
                 isStreaming = true,
+                focusText = "",
+                pendingPlanApproval = null,
                 statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("已插入引导", "Steered")}"
             )
         }
@@ -3725,7 +4051,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         backgroundSessions.remove(sid)
         pendingSteeringQueue.clear()
         client.cancelPrompt(sid)
-        finishStreaming(activeAssistantId)
+        finishStreaming(activeAssistantId, triggerPlanApprovalIfInPlanMode = false)
         val curUsage = _uiState.value.usageStats
         if (curUsage.lastDurationMs > 0L || curUsage.lastOutputTokens > 0L || curUsage.lastTokensPerSec > 0.0) {
             prefs.saveSessionUsageStats(sid, curUsage)
@@ -3777,7 +4103,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun finishStreaming(targetId: String?) {
+    private fun finishStreaming(
+        targetId: String?,
+        triggerPlanApprovalIfInPlanMode: Boolean = true
+    ) {
         activeAssistantId = null
         val now = System.currentTimeMillis()
         var savedSid: String? = null
@@ -3790,12 +4119,208 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else m
             }
             savedMessages = updatedMessages
+            val finishedAssistant = updatedMessages.lastOrNull { m ->
+                m is ChatMessage.AssistantMessage && (targetId == null || m.id == targetId)
+            } as? ChatMessage.AssistantMessage
+            val hasAssistantOutput = finishedAssistant?.blocks?.any { b ->
+                when (b) {
+                    is AssistantBlock.TextBlock -> b.text.isNotBlank()
+                    is AssistantBlock.PlanBlock -> b.items.isNotEmpty()
+                    else -> false
+                }
+            } == true
+            val turnKey = savedSid?.let { it to (sessionTurnTokens[it] ?: 0L) }
+            val wasDismissedThisTurn = turnKey != null && turnKey in dismissedPlanApprovalSessionTurns
+            val nextPlanApproval = when {
+                !triggerPlanApprovalIfInPlanMode || wasDismissedThisTurn -> st.pendingPlanApproval
+                st.pendingPlanApproval != null && st.pendingPlanApproval.sessionId == savedSid -> st.pendingPlanApproval
+                savedSid != null && isPlanModeId(st.currentModeId) && hasAssistantOutput ->
+                    PlanApprovalState(sessionId = savedSid!!, summary = "")
+                else -> st.pendingPlanApproval
+            }
+            if (savedSid != null) {
+                if (nextPlanApproval != null) {
+                    pendingPlanApprovalsBySession[savedSid!!] = nextPlanApproval
+                } else {
+                    pendingPlanApprovalsBySession.remove(savedSid!!)
+                }
+            }
             st.copy(
                 isStreaming = false,
+                focusText = "",
+                pendingPlanApproval = nextPlanApproval,
+                runningSessionIds = if (savedSid != null) st.runningSessionIds - savedSid!! else st.runningSessionIds,
                 messages = updatedMessages
             )
         }
         persistTurnDurations(savedSid, savedMessages)
+    }
+
+    fun exitPlanMode() {
+        val st = _uiState.value
+        val sid = st.currentSessionId ?: run {
+            _uiState.update { it.copy(currentModeId = "", pendingPlanApproval = null) }
+            return
+        }
+        val modeOpt = st.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
+        val modeOptId = modeOpt?.id ?: "mode"
+        val targetModeId = resolveNonPlanModeId(st.configOptions)
+        val previousOptions = st.configOptions
+        val previousModeId = st.currentModeId
+        val previousApproval = st.pendingPlanApproval
+        val optimisticOptions = previousOptions.map {
+            if (it.id == modeOptId || it.category == "mode") it.copy(currentValue = targetModeId) else it
+        }
+        val gen = ++configOptionGeneration
+        pendingPlanApprovalsBySession.remove(sid)
+        _uiState.update {
+            it.copy(
+                configOptions = optimisticOptions,
+                currentModeId = targetModeId,
+                pendingPlanApproval = null
+            )
+        }
+        activeConfigOptionSwitchCount++
+        viewModelScope.launch {
+            try {
+                var res = client.setConfigOption(sid, modeOptId, targetModeId)
+                if (res.isFailure && targetModeId != "default") {
+                    res = client.setConfigOption(sid, modeOptId, "default")
+                }
+                res.onSuccess { opts ->
+                    if (configOptionGeneration != gen) return@onSuccess
+                    val nextOpts = if (opts.isNotEmpty()) opts else optimisticOptions
+                    val nextMode = extractModeId(nextOpts, targetModeId)
+                    if (!isPlanModeId(nextMode)) pendingPlanApprovalsBySession.remove(sid)
+                    _uiState.update {
+                        it.copy(
+                            configOptions = nextOpts,
+                            currentModeId = nextMode,
+                            pendingPlanApproval = if (isPlanModeId(nextMode)) it.pendingPlanApproval else null
+                        )
+                    }
+                }.onFailure { e ->
+                    if (configOptionGeneration != gen) return@onFailure
+                    if (previousApproval != null) pendingPlanApprovalsBySession[sid] = previousApproval
+                    _uiState.update {
+                        it.copy(
+                            configOptions = previousOptions,
+                            currentModeId = previousModeId,
+                            pendingPlanApproval = previousApproval,
+                            bannerMessage = AppI18n.tr("退出规划模式失败: ${e.message}", "Failed to exit plan mode: ${e.message}")
+                        )
+                    }
+                }
+            } finally {
+                activeConfigOptionSwitchCount = (activeConfigOptionSwitchCount - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
+    fun approvePlanAndExecute() {
+        val st = _uiState.value
+        val sid = st.currentSessionId ?: return
+        val wasInPlanMode = isPlanModeId(st.currentModeId)
+        val modeOpt = st.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
+        val modeOptId = modeOpt?.id ?: "mode"
+        val targetModeId = resolveNonPlanModeId(st.configOptions)
+        val previousOptions = st.configOptions
+        val previousModeId = st.currentModeId
+        val previousApproval = st.pendingPlanApproval
+        val optimisticOptions = if (wasInPlanMode) {
+            previousOptions.map {
+                if (it.id == modeOptId || it.category == "mode") it.copy(currentValue = targetModeId) else it
+            }
+        } else {
+            previousOptions
+        }
+        val gen = if (wasInPlanMode) ++configOptionGeneration else configOptionGeneration
+        pendingPlanApprovalsBySession.remove(sid)
+        _uiState.update {
+            it.copy(
+                configOptions = optimisticOptions,
+                currentModeId = if (wasInPlanMode) targetModeId else it.currentModeId,
+                pendingPlanApproval = null
+            )
+        }
+        viewModelScope.launch {
+            var modeExitSucceeded = true
+            if (wasInPlanMode) {
+                activeConfigOptionSwitchCount++
+                try {
+                    var res = client.setConfigOption(sid, modeOptId, targetModeId)
+                    if (res.isFailure && targetModeId != "default") {
+                        res = client.setConfigOption(sid, modeOptId, "default")
+                    }
+                    if (res.isSuccess) {
+                        val opts = res.getOrNull().orEmpty()
+                        if (configOptionGeneration == gen && opts.isNotEmpty()) {
+                            val nextMode = extractModeId(opts, targetModeId)
+                            if (isPlanModeId(nextMode)) {
+                                modeExitSucceeded = false
+                                if (previousApproval != null) pendingPlanApprovalsBySession[sid] = previousApproval
+                                _uiState.update {
+                                    it.copy(
+                                        configOptions = opts,
+                                        currentModeId = nextMode,
+                                        pendingPlanApproval = previousApproval,
+                                        bannerMessage = AppI18n.tr("仍处于规划模式，请重试退出后再执行", "Still in plan mode; retry exiting before execution.")
+                                    )
+                                }
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        configOptions = opts,
+                                        currentModeId = nextMode,
+                                        pendingPlanApproval = null
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        modeExitSucceeded = false
+                        val err = res.exceptionOrNull()
+                        if (configOptionGeneration == gen) {
+                            if (previousApproval != null) pendingPlanApprovalsBySession[sid] = previousApproval
+                            _uiState.update {
+                                it.copy(
+                                    configOptions = previousOptions,
+                                    currentModeId = previousModeId,
+                                    pendingPlanApproval = previousApproval,
+                                    bannerMessage = AppI18n.tr(
+                                        "退出规划模式失败，未开始执行: ${err?.message}",
+                                        "Failed to exit plan mode; execution not started: ${err?.message}"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    activeConfigOptionSwitchCount = (activeConfigOptionSwitchCount - 1).coerceAtLeast(0)
+                }
+            }
+            if (!modeExitSucceeded) return@launch
+            val nowState = _uiState.value
+            if (!nowState.isStreaming && nowState.currentSessionId == sid && nowState.connectionState == ConnectionState.READY) {
+                sendMessage(
+                    AppI18n.tr(
+                        "方案已确认，请按计划开始执行。",
+                        "Plan approved. Please proceed with execution."
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissPlanApproval() {
+        val sid = _uiState.value.currentSessionId
+        if (sid != null) {
+            pendingPlanApprovalsBySession.remove(sid)
+            dismissedPlanApprovalSessionTurns.add(sid to (sessionTurnTokens[sid] ?: 0L))
+        }
+        _uiState.update {
+            if (it.pendingPlanApproval == null) it else it.copy(pendingPlanApproval = null)
+        }
     }
 
     private var configOptionGeneration: Long = 0L
@@ -4054,20 +4579,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Case C: Other options (e.g. mode)
+        val isModeChange = configId == "mode" || targetOpt?.category == "mode"
+        val previousModeId = st.currentModeId
         val optimisticOptions = previousOptions.map {
             if (it.id == configId) it.copy(currentValue = value) else it
         }
-        _uiState.update { it.copy(configOptions = optimisticOptions) }
+        _uiState.update {
+            it.copy(
+                configOptions = optimisticOptions,
+                currentModeId = if (isModeChange) value else it.currentModeId,
+                pendingPlanApproval = if (isModeChange && !isPlanModeId(value)) null else it.pendingPlanApproval
+            )
+        }
         activeConfigOptionSwitchCount++
         viewModelScope.launch {
             try {
                 client.setConfigOption(sid, configId, value).onSuccess { opts ->
                     if (configOptionGeneration != gen) return@onSuccess
                     val finalOpts = if (opts.isNotEmpty()) opts else optimisticOptions
-                    if (opts.isNotEmpty()) {
-                        _uiState.update { it.copy(configOptions = opts) }
+                    val nextMode = extractModeId(finalOpts, if (isModeChange) value else _uiState.value.currentModeId)
+                    _uiState.update {
+                        it.copy(
+                            configOptions = if (opts.isNotEmpty()) opts else it.configOptions,
+                            currentModeId = nextMode,
+                            pendingPlanApproval = if (isPlanModeId(nextMode)) it.pendingPlanApproval else null
+                        )
                     }
-                    if (configId != "mode") {
+                    if (!isModeChange) {
                         persistSessionConfig(sid, finalOpts)
                     }
                 }.onFailure { e ->
@@ -4075,6 +4613,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             configOptions = previousOptions,
+                            currentModeId = previousModeId,
                             bannerMessage = AppI18n.tr("切换选项失败: ${e.message}", "Failed to switch option: ${e.message}")
                         )
                     }
@@ -4372,12 +4911,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun respondElicitation(action: String, content: Map<String, Any>? = null) {
         val req = _uiState.value.pendingElicitation ?: return
+        val reqSid = req.sessionId.trim()
+        if (reqSid.isNotEmpty()) {
+            pendingElicitationsBySession.remove(reqSid)
+            backgroundSessions[reqSid]?.let { bg ->
+                backgroundSessions[reqSid] = bg.copy(pendingElicitation = null)
+            }
+        }
         _uiState.update { it.copy(pendingElicitation = null) }
         val stepBlock = buildElicitationToolCallBlock(req, action, content)
         upsertToolCall(stepBlock)
         val st = _uiState.value
         persistElicitationStep(st.currentSessionId, st.messages, req, stepBlock)
         client.respondElicitation(req.rpcId, action, content)
+    }
+
+    fun respondElicitationByRpcId(rpcId: Long, action: String, content: Map<String, Any>? = null) {
+        val req = _uiState.value.pendingElicitation ?: return
+        if (req.rpcId != rpcId) return
+        respondElicitation(action, content)
     }
 
     private fun persistElicitationStep(
@@ -5519,6 +6071,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sessions = emptyList(),
                     currentSessionId = null,
                     messages = emptyList(),
+                    focusText = "",
+                    currentModeId = "",
+                    pendingPlanApproval = null,
                     accountProfile = AccountProfile(),
                     quotaSummary = QuotaSummary(),
                     authUrl = null,
@@ -6306,6 +6861,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         LiveTaskStateHolder.clear()
         ++replayGeneration
         backgroundSessions.clear()
+        pendingElicitationsBySession.clear()
+        pendingPlanApprovalsBySession.clear()
+        dismissedPlanApprovalSessionTurns.clear()
         sessionTurnTokens.clear()
         inFlightPrompts.clear()
         activeAssistantId = null
@@ -6317,8 +6875,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isStreaming = false,
                 runningSessionIds = emptySet(),
                 unreadCompletedSessionIds = emptySet(),
+                liveVoiceSessionIds = emptySet(),
                 isSwitchingMode = false,
                 pendingElicitation = null,
+                focusText = "",
+                currentModeId = "",
+                pendingPlanApproval = null,
                 bannerMessage = null,
                 lastErrorCode = null,
                 statusText = AppI18n.tr("唤醒引擎", "Waking engine")
@@ -6337,6 +6899,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgyEngineService.stop(getApplication())
         ++replayGeneration
         backgroundSessions.clear()
+        pendingElicitationsBySession.clear()
+        pendingPlanApprovalsBySession.clear()
+        dismissedPlanApprovalSessionTurns.clear()
         sessionTurnTokens.clear()
         inFlightPrompts.clear()
         activeAssistantId = null
@@ -6348,10 +6913,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isStreaming = false,
                 runningSessionIds = emptySet(),
                 unreadCompletedSessionIds = emptySet(),
+                liveVoiceSessionIds = emptySet(),
                 isSwitchingMode = false,
                 contextUsedTokens = 0L,
                 contextMaxTokens = 0L,
                 pendingElicitation = null,
+                focusText = "",
+                currentModeId = "",
+                pendingPlanApproval = null,
                 statusText = AppI18n.tr("引擎已手动停止", "Engine stopped"),
                 currentSessionId = null
             )
@@ -6403,7 +6972,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             sessions = emptyList(),
                             currentSessionId = null,
-                            messages = emptyList()
+                            messages = emptyList(),
+                            focusText = "",
+                            currentModeId = "",
+                            pendingPlanApproval = null
                         )
                     }
                 }
@@ -6435,7 +7007,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 msgs.dropLast(1) + last.copy(text = last.text + text)
             } else {
                 activeAssistantId = null
-                msgs + ChatMessage.UserMessage(UUID.randomUUID().toString(), text)
+                msgs + ChatMessage.UserMessage(UUID.randomUUID().toString(), text, timestamp = 0L)
             }
         }
     }
@@ -6465,7 +7037,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     id = UUID.randomUUID().toString(),
                     text = "",
                     imagePreviews = listOf(bytes),
-                    imageFromGallery = listOf(true)
+                    imageFromGallery = listOf(true),
+                    timestamp = 0L
                 )
             }
         }
@@ -6490,7 +7063,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 msgs + ChatMessage.UserMessage(
                     id = UUID.randomUUID().toString(),
                     text = "",
-                    videoPreviews = listOf(item)
+                    videoPreviews = listOf(item),
+                    timestamp = 0L
                 )
             }
         }
@@ -6531,7 +7105,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 msgs + ChatMessage.UserMessage(
                     id = UUID.randomUUID().toString(),
                     text = "",
-                    audioPreviews = listOf(item)
+                    audioPreviews = listOf(item),
+                    timestamp = 0L
                 )
             }
         }
@@ -6554,7 +7129,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 msgs + ChatMessage.UserMessage(
                     id = UUID.randomUUID().toString(),
                     text = "",
-                    audioPreviews = listOf(item)
+                    audioPreviews = listOf(item),
+                    timestamp = 0L
                 )
             }
         }
@@ -6609,7 +7185,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             id = newId,
             blocks = emptyList(),
             isStreaming = !replaying,
-            startedAtMs = if (replaying) 0L else now
+            startedAtMs = if (replaying) 0L else now,
+            timestamp = if (replaying) 0L else now
         )
         return Triple(list + fresh, fresh, newId)
     }
@@ -6708,13 +7285,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         now: Long
     ): Pair<List<ChatMessage>, String> {
         val (base, target, nextAid) = ensureActiveAssistantMessageFor(msgs, currentAid, replaying, now)
-        val blocks = (if (!replaying) closeOpenThoughts(target.blocks, now) else target.blocks).toMutableList()
-        val idx = blocks.indexOfLast { it is AssistantBlock.PlanBlock }
-        if (idx >= 0) {
-            blocks[idx] = AssistantBlock.PlanBlock(items)
-        } else {
-            blocks.add(AssistantBlock.PlanBlock(items))
-        }
+        val closedBase = if (!replaying) closeOpenThoughts(target.blocks, now) else target.blocks
+        val blocks = upsertPlanBlockInBlocks(closedBase, items)
         return (base.dropLast(1) + target.copy(blocks = blocks)) to nextAid
     }
 

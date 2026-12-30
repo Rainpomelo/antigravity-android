@@ -87,11 +87,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,7 +114,9 @@ import androidx.compose.animation.core.spring
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import com.antigravity.mobile.ui.components.ParticleColorPresets
 import com.antigravity.mobile.ui.components.appleDialogEntrance
 import com.antigravity.mobile.ui.components.applePressScale
@@ -223,6 +227,7 @@ fun SettingsScreen(
         trUi("权限", "Permissions"),
         trUi("插件", "Plugins"),
         "MCP",
+        "SSH",
         trUi("技能与规则", "Skills & Rules"),
         trUi("账号与日志", "Account & Logs"),
         trUi("使用教程", "Guide")
@@ -238,7 +243,7 @@ fun SettingsScreen(
                 onConsumeAutoOpen()
             }
             "gcp" -> {
-                selectedTab = 5
+                selectedTab = 6
                 pendingOpenGcp = true
                 onConsumeAutoOpen()
             }
@@ -431,7 +436,8 @@ fun SettingsScreen(
                         onToggle = onToggleMcp,
                         onRemove = onRemoveMcp
                     )
-                    4 -> SkillsAndRulesTab(
+                    4 -> SshSettingsTab()
+                    5 -> SkillsAndRulesTab(
                         globalRules = settingsState.globalRules,
                         hooksJson = settingsState.hooksJson,
                         skills = settingsState.skills,
@@ -449,7 +455,7 @@ fun SettingsScreen(
                         onSaveSkill = onSaveSkill,
                         onDeleteSkill = onDeleteSkill
                     )
-                    5 -> AccountAndLogsTab(
+                    6 -> AccountAndLogsTab(
                         mode = uiState.mode,
                         appUpdate = uiState.appUpdate,
                         cliUpdate = uiState.cliUpdate,
@@ -483,7 +489,7 @@ fun SettingsScreen(
                             onLoadRawJson(isConfig) { raw -> showRawJsonDialog = isConfig to raw }
                         }
                     )
-                    6 -> TutorialTab()
+                    7 -> TutorialTab()
                 }
             }
         }
@@ -1318,9 +1324,15 @@ private fun GeneralTab(
         if (raw.isEmpty()) {
             AppI18n.tr("账号默认", "Account Default")
         } else {
-            models.firstOrNull { it.id.equals(raw, ignoreCase = true) }?.label
-                ?: sessionModelChoices.firstOrNull { it.value.equals(raw, ignoreCase = true) }?.name
-                ?: raw
+            val fams = OrchestratorModelCatalog.familiesForDefaultModel(models, sessionModelChoices)
+            val (base, eff) = OrchestratorModelCatalog.resolveModelSelection(raw, fams)
+            val fam = fams.firstOrNull { it.baseId.equals(base, ignoreCase = true) }
+            val resolvedId = if (fam != null && eff.isNotEmpty()) "${fam.baseId}-$eff" else (fam?.baseId ?: raw)
+            OrchestratorModelCatalog.formatModelWithEffort(
+                resolvedId,
+                AppI18n.tr("账号默认", "Account Default"),
+                availableModels = models
+            )
         }
     }
 
@@ -1773,14 +1785,38 @@ private fun GeneralTab(
     }
 
     if (showModelModal) {
-        var manualModel by remember(draft.model) { mutableStateOf(draft.model) }
-        val displayModels = remember(models, sessionModelChoices) {
-            if (models.isNotEmpty()) {
-                models
+        val baseFamilies = remember(models, sessionModelChoices) {
+            OrchestratorModelCatalog.familiesForDefaultModel(models, sessionModelChoices)
+        }
+        val (initBase, initEffort) = remember(draft.model, baseFamilies) {
+            OrchestratorModelCatalog.resolveModelSelection(draft.model, baseFamilies)
+        }
+        val effectiveFamilies = remember(baseFamilies, initBase) {
+            if (initBase.isNotBlank() && baseFamilies.none { it.baseId.equals(initBase, ignoreCase = true) }) {
+                baseFamilies + OrchestratorFamily(
+                    baseId = initBase,
+                    displayName = initBase,
+                    shortName = initBase,
+                    efforts = emptyList(),
+                    defaultEffort = ""
+                )
             } else {
-                sessionModelChoices.map { ModelOption(id = it.value, label = it.name) }
+                baseFamilies
             }
         }
+        var selectedBase by remember(draft.model) { mutableStateOf(initBase) }
+        var selectedEffort by remember(draft.model, effectiveFamilies) {
+            val fam = effectiveFamilies.firstOrNull { it.baseId.equals(initBase, ignoreCase = true) }
+            val fallback = fam?.defaultEffort ?: "high"
+            val eff = if (initEffort.isNotEmpty() && (fam == null || fam.efforts.isEmpty() || initEffort in fam.efforts)) {
+                initEffort
+            } else {
+                fallback
+            }
+            mutableStateOf(eff)
+        }
+        val selectedFamily = effectiveFamilies.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
+
         AgyCompactDialog(
             onDismissRequest = { showModelModal = false },
             title = trUi("默认模型", "Default Model"),
@@ -1797,32 +1833,64 @@ private fun GeneralTab(
                 AgyCompactButton(
                     text = trUi("确定", "OK"),
                     onClick = {
-                        onDraftChange(draft.copy(model = manualModel.trim()))
+                        val finalVal = if (selectedBase.isBlank()) {
+                            ""
+                        } else {
+                            val fam = effectiveFamilies.firstOrNull { it.baseId.equals(selectedBase, ignoreCase = true) }
+                            if (fam != null && fam.efforts.isNotEmpty()) {
+                                val eff = if (selectedEffort in fam.efforts) selectedEffort else fam.defaultEffort
+                                if (eff.isNotBlank()) "$selectedBase-$eff" else selectedBase
+                            } else {
+                                selectedBase
+                            }
+                        }
+                        onDraftChange(draft.copy(model = finalVal))
                         showModelModal = false
                     },
                     style = AgyCompactButtonStyle.Primary
                 )
             }
         ) {
-            AgyCompactTextField(
-                value = manualModel,
-                onValueChange = { manualModel = it },
-                placeholder = trUi("模型 ID（留空用默认）", "Model ID (blank = default)"),
-                monospace = true
-            )
-            if (displayModels.isNotEmpty()) {
-                AgyPickerWell(
-                    modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())
-                ) {
-                    displayModels.forEach { m ->
-                        AgyPickerOptionRow(
-                            selected = manualModel.trim().equals(m.id, ignoreCase = true),
-                            title = m.label,
-                            subtitle = m.id,
-                            subtitleMonospace = true,
-                            onClick = { manualModel = m.id }
-                        )
-                    }
+            AgyPickerWell(
+                modifier = Modifier.heightIn(max = 248.dp).verticalScroll(rememberScrollState())
+            ) {
+                AgyPickerOptionRow(
+                    selected = selectedBase.isBlank(),
+                    title = trUi("账号默认", "Account Default"),
+                    subtitle = trUi("使用账号默认模型", "Use account default model"),
+                    onClick = { selectedBase = "" }
+                )
+                effectiveFamilies.forEach { fam ->
+                    AgyPickerOptionRow(
+                        selected = selectedBase.equals(fam.baseId, ignoreCase = true),
+                        title = fam.displayName,
+                        subtitle = fam.baseId,
+                        subtitleMonospace = true,
+                        onClick = {
+                            selectedBase = fam.baseId
+                            if (fam.efforts.isNotEmpty() && selectedEffort !in fam.efforts) {
+                                selectedEffort = fam.defaultEffort
+                            }
+                        }
+                    )
+                }
+            }
+
+            AgyAnimatedExpand(visible = selectedFamily != null && selectedFamily.efforts.isNotEmpty()) {
+                val efforts = selectedFamily?.efforts.orEmpty()
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        trUi("推理强度", "Reasoning Effort"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textMuted,
+                        modifier = Modifier.padding(start = 3.dp)
+                    )
+                    AgySegmentedPill(
+                        options = efforts.map { it to OrchestratorModelCatalog.effortDisplayName(it) },
+                        selected = selectedEffort,
+                        onSelect = { selectedEffort = it }
+                    )
                 }
             }
         }
@@ -4501,7 +4569,920 @@ private fun McpTab(
     }
 }
 
-// --- Tab 4: 技能与规则 ---
+// --- Tab 4: SSH ---
+
+@Composable
+private fun SshSettingsTab() {
+    val c = agyColors()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val serversFlow = remember(context) { SshServerStore.observe(context) }
+    val servers by serversFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(context) {
+        SshClientEngine.init(context)
+        SshServerStore.refresh(context)
+    }
+
+    val testingIds = remember { mutableStateMapOf<String, Boolean>() }
+    val testResults = remember { mutableStateMapOf<String, SshTestResult>() }
+    var showEditor by remember { mutableStateOf(false) }
+    var editingServer by remember { mutableStateOf<SshServerConfig?>(null) }
+    var deletingServer by remember { mutableStateOf<SshServerConfig?>(null) }
+
+    val topPad = LocalSettingsTopPadding.current
+    val bottomPad = LocalSettingsBottomPadding.current
+
+    if (servers.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = trUi(
+                        "配置后本地 AI 可直接运维服务器，密码与私钥仅加密保存在本机",
+                        "Local AI can manage configured servers. Passwords and keys are encrypted on-device."
+                    ),
+                    fontSize = 12.sp,
+                    lineHeight = 16.5.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                GhostActionPill(trUi("+ 添加", "+ Add")) {
+                    editingServer = null
+                    showEditor = true
+                }
+            }
+
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Dns,
+                    contentDescription = null,
+                    tint = c.textMuted.copy(alpha = 0.65f),
+                    modifier = Modifier.size(30.dp)
+                )
+                Text(
+                    text = trUi("尚未添加 SSH 服务器", "No SSH servers configured"),
+                    fontSize = 13.5.sp,
+                    color = c.textMuted
+                )
+                GhostActionPill(trUi("添加 SSH 服务器", "Add SSH Server")) {
+                    editingServer = null
+                    showEditor = true
+                }
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = trUi(
+                        "配置后本地 AI 可直接运维服务器，密码与私钥仅加密保存在本机",
+                        "Local AI can manage configured servers. Passwords and keys are encrypted on-device."
+                    ),
+                    fontSize = 12.sp,
+                    lineHeight = 16.5.sp,
+                    color = c.textMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                GhostActionPill(trUi("+ 添加", "+ Add")) {
+                    editingServer = null
+                    showEditor = true
+                }
+            }
+
+            servers.forEach { server ->
+                val isTesting = testingIds[server.id] == true
+                val testRes = testResults[server.id]
+                val cardBorder = if (c.isDark) Color.White.copy(alpha = 0.08f) else c.border.copy(alpha = 0.72f)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(c.surfaceElevated)
+                        .border(0.6.dp, cardBorder, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Row 1: server name + auth type muted tag + enabled switch
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = server.name,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(c.surfaceSubtle)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (server.authType == SshAuthType.PRIVATE_KEY) {
+                                    trUi("私钥", "Key")
+                                } else {
+                                    trUi("密码", "Password")
+                                },
+                                fontSize = 10.5.sp,
+                                color = c.textSecondary
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        CompactSwitch(
+                            checked = server.enabled,
+                            onCheckedChange = { enabled ->
+                                SshServerStore.setEnabled(context, server.id, enabled)
+                            }
+                        )
+                    }
+
+                    // Row 2: username@host:port + optional note
+                    Text(
+                        text = "${server.username}@${server.host}:${server.port}",
+                        fontSize = 12.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = c.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (server.note.isNotBlank()) {
+                        Text(
+                            text = server.note,
+                            fontSize = 12.sp,
+                            lineHeight = 16.5.sp,
+                            color = c.textMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Inline connection test feedback
+                    AnimatedVisibility(
+                        visible = isTesting || testRes != null,
+                        enter = expandVertically(
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            expandFrom = Alignment.Top,
+                            clip = true
+                        ) + fadeIn(tween(150)),
+                        exit = shrinkVertically(
+                            animationSpec = AgyMotion.AppleExpandSizeSpring,
+                            shrinkTowards = Alignment.Top,
+                            clip = true
+                        ) + fadeOut(tween(110))
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            when {
+                                isTesting -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = c.accent
+                                    )
+                                    Text(
+                                        text = trUi("正在测试连接…", "Testing connection…"),
+                                        fontSize = 11.5.sp,
+                                        color = c.textMuted
+                                    )
+                                }
+                                testRes != null && testRes.success -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircleOutline,
+                                        contentDescription = null,
+                                        tint = c.green,
+                                        modifier = Modifier.size(13.5.dp)
+                                    )
+                                    val infoSuffix = testRes.serverInfo.trim().takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                                    Text(
+                                        text = trUi(
+                                            "已连通 · ${testRes.latencyMs}ms$infoSuffix",
+                                            "Connected · ${testRes.latencyMs}ms$infoSuffix"
+                                        ),
+                                        fontSize = 11.5.sp,
+                                        color = c.green,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                testRes != null -> {
+                                    val isHostKeyMismatch = testRes.error.contains("主机密钥已变更") ||
+                                        testRes.error.contains("host key changed", ignoreCase = true)
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ErrorOutline,
+                                                contentDescription = null,
+                                                tint = c.red,
+                                                modifier = Modifier.padding(top = 1.dp).size(13.5.dp)
+                                            )
+                                            Text(
+                                                text = testRes.error.ifBlank { trUi("连接失败", "Connection failed") },
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 16.sp,
+                                                color = c.red,
+                                                maxLines = if (isHostKeyMismatch) 4 else 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (isHostKeyMismatch) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(c.red.copy(alpha = 0.14f))
+                                                    .border(0.6.dp, c.red.copy(alpha = 0.34f), RoundedCornerShape(999.dp))
+                                                    .clickable(enabled = !isTesting) {
+                                                        SshServerStore.clearKnownHostFingerprint(context, server.host, server.port)
+                                                        testingIds[server.id] = true
+                                                        testResults.remove(server.id)
+                                                        scope.launch {
+                                                            val res = withContext(Dispatchers.IO) {
+                                                                SshClientEngine.testConnection(server)
+                                                            }
+                                                            testingIds[server.id] = false
+                                                            testResults[server.id] = res
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = trUi("重新信任主机密钥", "Re-trust host key"),
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = c.red
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 3: compact text actions
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = if (c.isDark) Color.White.copy(alpha = 0.065f) else c.border.copy(alpha = 0.55f),
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Text(
+                            text = trUi("测试连接", "Test"),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isTesting) c.textMuted else c.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = !isTesting) {
+                                    testingIds[server.id] = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            SshClientEngine.testConnection(server)
+                                        }
+                                        testingIds[server.id] = false
+                                        testResults[server.id] = res
+                                    }
+                                }
+                                .padding(vertical = 2.dp)
+                        )
+                        Text(
+                            text = trUi("编辑", "Edit"),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.textSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    editingServer = server
+                                    showEditor = true
+                                }
+                                .padding(vertical = 2.dp)
+                        )
+                        Text(
+                            text = trUi("删除", "Delete"),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.red,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { deletingServer = server }
+                                .padding(vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEditor) {
+        SshServerEditorDialog(
+            existing = editingServer,
+            onDismiss = {
+                showEditor = false
+                editingServer = null
+            },
+            onSaved = { saved ->
+                val prev = editingServer
+                if (prev != null && (prev.host != saved.host || prev.port != saved.port)) {
+                    val stillReferenced = servers.any {
+                        it.id != prev.id &&
+                            it.host.equals(prev.host, ignoreCase = true) &&
+                            it.port == prev.port
+                    }
+                    if (!stillReferenced) {
+                        SshServerStore.clearKnownHostFingerprint(context, prev.host, prev.port)
+                    }
+                }
+                SshServerStore.upsert(context, saved)
+                testResults.remove(saved.id)
+                showEditor = false
+                editingServer = null
+            }
+        )
+    }
+
+    deletingServer?.let { target ->
+        AgyCompactDialog(
+            onDismissRequest = { deletingServer = null },
+            title = trUi("删除 SSH 服务器", "Delete SSH Server"),
+            maxWidth = 312.dp,
+            footer = {
+                AgyCompactButton(
+                    text = trUi("取消", "Cancel"),
+                    onClick = { deletingServer = null },
+                    style = AgyCompactButtonStyle.Text
+                )
+                Spacer(Modifier.width(4.dp))
+                AgyCompactButton(
+                    text = trUi("删除", "Delete"),
+                    onClick = {
+                        SshServerStore.delete(context, target.id)
+                        testResults.remove(target.id)
+                        deletingServer = null
+                    },
+                    style = AgyCompactButtonStyle.DangerTonal
+                )
+            }
+        ) {
+            Text(
+                text = trUi(
+                    "确定要删除「${target.name}」吗？该服务器已保存的凭据会一并移除。",
+                    "Delete \"${target.name}\"? Saved credentials for this server will be removed."
+                ),
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = c.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun SshMaskedField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String = "",
+    modifier: Modifier = Modifier
+) {
+    val c = agyColors()
+    var revealed by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    val fillBg = if (c.isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.045f)
+    val ringColor by animateColorAsState(
+        targetValue = if (focused) c.accent else Color.Transparent,
+        animationSpec = tween(130),
+        label = "sshMaskedRing"
+    )
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = c.textMuted,
+            modifier = Modifier.padding(start = 3.dp)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(fillBg)
+                .border(1.1.dp, ringColor, RoundedCornerShape(11.dp))
+                .padding(start = 11.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty() && placeholder.isNotEmpty()) {
+                    Text(
+                        text = placeholder,
+                        fontSize = 12.5.sp,
+                        color = c.textMuted.copy(alpha = 0.78f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = c.textPrimary
+                    ),
+                    cursorBrush = SolidColor(c.accent),
+                    visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused }
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable { revealed = !revealed },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = if (revealed) trUi("隐藏", "Hide") else trUi("显示", "Show"),
+                    tint = c.textMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SshServerEditorDialog(
+    existing: SshServerConfig?,
+    onDismiss: () -> Unit,
+    onSaved: (SshServerConfig) -> Unit
+) {
+    val c = agyColors()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isEditing = existing != null
+
+    var name by remember(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
+    var host by remember(existing?.id) { mutableStateOf(existing?.host.orEmpty()) }
+    var portText by remember(existing?.id) { mutableStateOf((existing?.port ?: 22).toString()) }
+    var username by remember(existing?.id) { mutableStateOf(existing?.username.orEmpty()) }
+    var authTypeName by remember(existing?.id) {
+        mutableStateOf((existing?.authType ?: SshAuthType.PASSWORD).name)
+    }
+    var password by remember(existing?.id) { mutableStateOf("") }
+    var privateKey by remember(existing?.id) { mutableStateOf("") }
+    var passphrase by remember(existing?.id) { mutableStateOf("") }
+    var note by remember(existing?.id) { mutableStateOf(existing?.note.orEmpty()) }
+    var isTestingDraft by remember(existing?.id) { mutableStateOf(false) }
+    var draftTestResult by remember(existing?.id) { mutableStateOf<SshTestResult?>(null) }
+
+    val authType = if (authTypeName == SshAuthType.PRIVATE_KEY.name) {
+        SshAuthType.PRIVATE_KEY
+    } else {
+        SshAuthType.PASSWORD
+    }
+
+    val keyFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size > 64 * 1024) {
+                            throw IllegalArgumentException(
+                                AppI18n.tr("密钥文件过大（超过 64KB）", "Key file too large (>64KB)")
+                            )
+                        }
+                        String(bytes, Charsets.UTF_8).trim()
+                    } ?: ""
+                }
+            }
+            loaded.onSuccess { text ->
+                if (text.isBlank()) {
+                    Toast.makeText(
+                        context,
+                        AppI18n.tr("所选文件为空", "Selected file is empty"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    privateKey = text
+                    draftTestResult = null
+                }
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.message ?: AppI18n.tr("读取密钥文件失败", "Failed to read key file"),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    val parsedPort = portText.trim().toIntOrNull()
+    val effectivePassword = if (password.isNotEmpty()) password else existing?.password.orEmpty()
+    val effectivePrivateKey = if (privateKey.isNotEmpty()) privateKey else existing?.privateKey.orEmpty()
+    val effectivePassphrase = when {
+        privateKey.isNotEmpty() -> passphrase
+        passphrase.isNotEmpty() -> passphrase
+        else -> existing?.passphrase.orEmpty()
+    }
+    val hasValidAuth = when (authType) {
+        SshAuthType.PASSWORD -> effectivePassword.isNotEmpty()
+        SshAuthType.PRIVATE_KEY -> effectivePrivateKey.isNotBlank()
+    }
+    val canSubmit = name.isNotBlank() &&
+        host.isNotBlank() &&
+        username.isNotBlank() &&
+        parsedPort != null &&
+        parsedPort in 1..65535 &&
+        hasValidAuth
+
+    fun buildDraftConfig(): SshServerConfig = SshServerConfig(
+        id = existing?.id ?: SshServerStore.newServerId(),
+        name = name.trim(),
+        host = host.trim(),
+        port = parsedPort ?: 22,
+        username = username.trim(),
+        authType = authType,
+        password = if (authType == SshAuthType.PASSWORD) effectivePassword else "",
+        privateKey = if (authType == SshAuthType.PRIVATE_KEY) effectivePrivateKey.trim() else "",
+        passphrase = if (authType == SshAuthType.PRIVATE_KEY) effectivePassphrase else "",
+        note = note.trim(),
+        enabled = existing?.enabled ?: true
+    )
+
+    AgyCompactDialog(
+        onDismissRequest = onDismiss,
+        title = if (isEditing) trUi("编辑 SSH 服务器", "Edit SSH Server") else trUi("添加 SSH 服务器", "Add SSH Server"),
+        maxWidth = 344.dp,
+        footer = {
+            AgyCompactButton(
+                text = if (isTestingDraft) trUi("测试中…", "Testing…") else trUi("测试连接", "Test"),
+                enabled = canSubmit && !isTestingDraft,
+                onClick = {
+                    val draftCfg = buildDraftConfig()
+                    isTestingDraft = true
+                    draftTestResult = null
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            SshClientEngine.init(context)
+                            SshClientEngine.testConnection(draftCfg)
+                        }
+                        isTestingDraft = false
+                        draftTestResult = res
+                    }
+                },
+                style = AgyCompactButtonStyle.Tonal
+            )
+            Spacer(Modifier.weight(1f))
+            AgyCompactButton(
+                text = trUi("取消", "Cancel"),
+                onClick = onDismiss,
+                style = AgyCompactButtonStyle.Text
+            )
+            Spacer(Modifier.width(4.dp))
+            AgyCompactButton(
+                text = trUi("保存", "Save"),
+                enabled = canSubmit && !isTestingDraft,
+                onClick = { onSaved(buildDraftConfig()) },
+                style = AgyCompactButtonStyle.Primary
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 440.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            AgyCompactTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = trUi("名称", "Name"),
+                placeholder = trUi("如：生产服务器", "e.g. Prod Server")
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AgyCompactTextField(
+                    value = host,
+                    onValueChange = {
+                        host = it
+                        draftTestResult = null
+                    },
+                    label = trUi("主机地址", "Host"),
+                    placeholder = "192.168.1.10",
+                    monospace = true,
+                    modifier = Modifier.weight(1f)
+                )
+                AgyCompactTextField(
+                    value = portText,
+                    onValueChange = {
+                        portText = it.filter(Char::isDigit).take(5)
+                        draftTestResult = null
+                    },
+                    label = trUi("端口", "Port"),
+                    placeholder = "22",
+                    isNumber = true,
+                    monospace = true,
+                    modifier = Modifier.width(76.dp)
+                )
+            }
+            AgyCompactTextField(
+                value = username,
+                onValueChange = {
+                    username = it
+                    draftTestResult = null
+                },
+                label = trUi("用户名", "Username"),
+                placeholder = "root",
+                monospace = true
+            )
+            AgySegmentedPill(
+                options = listOf(
+                    SshAuthType.PASSWORD.name to trUi("密码", "Password"),
+                    SshAuthType.PRIVATE_KEY.name to trUi("私钥", "Private Key")
+                ),
+                selected = authTypeName,
+                onSelect = {
+                    authTypeName = it
+                    draftTestResult = null
+                }
+            )
+            AnimatedVisibility(
+                visible = authType == SshAuthType.PASSWORD,
+                enter = expandVertically(
+                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                    expandFrom = Alignment.Top,
+                    clip = true
+                ) + fadeIn(tween(150)),
+                exit = shrinkVertically(
+                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                    shrinkTowards = Alignment.Top,
+                    clip = true
+                ) + fadeOut(tween(110))
+            ) {
+                SshMaskedField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        draftTestResult = null
+                    },
+                    label = trUi("密码", "Password"),
+                    placeholder = if (isEditing && !existing?.password.isNullOrEmpty()) {
+                        trUi("留空保持原密码", "Leave blank to keep current password")
+                    } else {
+                        trUi("输入登录密码", "Enter password")
+                    }
+                )
+            }
+            AnimatedVisibility(
+                visible = authType == SshAuthType.PRIVATE_KEY,
+                enter = expandVertically(
+                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                    expandFrom = Alignment.Top,
+                    clip = true
+                ) + fadeIn(tween(150)),
+                exit = shrinkVertically(
+                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                    shrinkTowards = Alignment.Top,
+                    clip = true
+                ) + fadeOut(tween(110))
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = trUi("私钥内容", "Private Key"),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.textMuted,
+                            modifier = Modifier.padding(start = 3.dp)
+                        )
+                        Text(
+                            text = trUi("从文件导入", "Import file"),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { keyFilePicker.launch(arrayOf("*/*")) }
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                    AgyCompactMultilineField(
+                        value = privateKey,
+                        onValueChange = {
+                            privateKey = it
+                            draftTestResult = null
+                        },
+                        placeholder = if (isEditing && !existing?.privateKey.isNullOrBlank()) {
+                            trUi("留空保持原私钥", "Leave blank to keep current key")
+                        } else {
+                            "-----BEGIN OPENSSH PRIVATE KEY-----"
+                        },
+                        monospace = true,
+                        minHeight = 84.dp,
+                        maxHeight = 140.dp
+                    )
+                    SshMaskedField(
+                        value = passphrase,
+                        onValueChange = {
+                            passphrase = it
+                            draftTestResult = null
+                        },
+                        label = trUi("密钥口令（可选）", "Passphrase (optional)"),
+                        placeholder = if (isEditing && !existing?.passphrase.isNullOrEmpty()) {
+                            trUi("留空保持原口令", "Leave blank to keep current")
+                        } else {
+                            trUi("无口令可留空", "Optional")
+                        }
+                    )
+                }
+            }
+            AgyCompactTextField(
+                value = note,
+                onValueChange = { note = it },
+                label = trUi("备注（可选）", "Note (optional)"),
+                placeholder = trUi("生产环境 / 仅查日志", "Production / logs only")
+            )
+            AnimatedVisibility(
+                visible = isTestingDraft || draftTestResult != null,
+                enter = expandVertically(
+                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                    expandFrom = Alignment.Top,
+                    clip = true
+                ) + fadeIn(tween(150)),
+                exit = shrinkVertically(
+                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                    shrinkTowards = Alignment.Top,
+                    clip = true
+                ) + fadeOut(tween(110))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.surface)
+                        .border(0.6.dp, c.border, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    val res = draftTestResult
+                    when {
+                        isTestingDraft -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.6.dp,
+                                color = c.accent
+                            )
+                            Text(
+                                text = trUi("正在测试连接…", "Testing connection…"),
+                                fontSize = 11.5.sp,
+                                color = c.textMuted
+                            )
+                        }
+                        res != null && res.success -> {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircleOutline,
+                                contentDescription = null,
+                                tint = c.green,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            val infoSuffix = res.serverInfo.trim().takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                            Text(
+                                text = trUi(
+                                    "已连通 · ${res.latencyMs}ms$infoSuffix",
+                                    "Connected · ${res.latencyMs}ms$infoSuffix"
+                                ),
+                                fontSize = 11.5.sp,
+                                color = c.green
+                            )
+                        }
+                        res != null -> {
+                            val isHostKeyMismatch = res.error.contains("主机密钥已变更") ||
+                                res.error.contains("host key changed", ignoreCase = true)
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = c.red,
+                                        modifier = Modifier.padding(top = 1.dp).size(14.dp)
+                                    )
+                                    Text(
+                                        text = res.error.ifBlank { trUi("连接失败", "Connection failed") },
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.sp,
+                                        color = c.red,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (isHostKeyMismatch) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.red.copy(alpha = 0.14f))
+                                            .border(0.6.dp, c.red.copy(alpha = 0.34f), RoundedCornerShape(999.dp))
+                                            .clickable(enabled = canSubmit && !isTestingDraft) {
+                                                val draftCfg = buildDraftConfig()
+                                                SshServerStore.clearKnownHostFingerprint(context, draftCfg.host, draftCfg.port)
+                                                isTestingDraft = true
+                                                draftTestResult = null
+                                                scope.launch {
+                                                    val retryRes = withContext(Dispatchers.IO) {
+                                                        SshClientEngine.init(context)
+                                                        SshClientEngine.testConnection(draftCfg)
+                                                    }
+                                                    isTestingDraft = false
+                                                    draftTestResult = retryRes
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = trUi("重新信任主机密钥", "Re-trust host key"),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.red
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Tab 5: 技能与规则 ---
 
 @Composable
 private fun SkillsAndRulesTab(

@@ -125,6 +125,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.Lifecycle
@@ -141,9 +142,11 @@ import com.antigravity.mobile.core.LiveVoicePhase
 import com.antigravity.mobile.core.LiveVoiceState
 import com.antigravity.mobile.core.OrchestratorModelCatalog
 import com.antigravity.mobile.core.ParticleScope
+import com.antigravity.mobile.core.PlanApprovalState
 import com.antigravity.mobile.core.QuickPermissionPreset
 import com.antigravity.mobile.core.SessionSummary
 import com.antigravity.mobile.core.SlashCommand
+import com.antigravity.mobile.core.SshConfirmBridge
 import com.antigravity.mobile.core.SubagentRef
 import com.antigravity.mobile.core.ThemeMode
 import com.antigravity.mobile.core.isAppEn
@@ -166,32 +169,6 @@ private val WELCOME_GREETINGS = listOf(
     "有什么新的想法？" to "Got any new ideas?",
     "今天有什么计划？" to "What's the plan for today?"
 )
-
-private data class ActiveSlashToken(
-    val startIndex: Int,
-    val endIndex: Int,
-    val query: String
-)
-
-private fun extractActiveSlashToken(value: TextFieldValue): ActiveSlashToken? {
-    if (!value.selection.collapsed) return null
-    val text = value.text
-    val cursor = value.selection.start.coerceIn(0, text.length)
-    if (cursor == 0) return null
-    var chunkStart = cursor
-    while (chunkStart > 0 && !text[chunkStart - 1].isWhitespace()) {
-        chunkStart--
-    }
-    val slashIdx = text.lastIndexOf('/', startIndex = cursor - 1)
-    if (slashIdx < chunkStart) return null
-    val chunk = text.substring(chunkStart, cursor)
-    if (chunk.contains("://") || (slashIdx > 0 && text[slashIdx - 1] == ':')) return null
-    // Skip consecutive // or multi-segment file paths inside the same whitespace-free chunk
-    if (text.indexOf('/', startIndex = chunkStart) != slashIdx) return null
-    val query = text.substring(slashIdx + 1, cursor)
-    if (query.length > 40) return null
-    return ActiveSlashToken(startIndex = slashIdx, endIndex = cursor, query = query)
-}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -222,16 +199,39 @@ fun MainScreen(vm: MainViewModel) {
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var isMainResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                focusManager.clearFocus(force = true)
-                keyboardController?.hide()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isMainResumed = true
+                    UiForegroundGuard.isMainScreenForeground.value = true
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isMainResumed = false
+                    UiForegroundGuard.isMainScreenForeground.value = false
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isMainResumed = false
+                    UiForegroundGuard.isMainScreenForeground.value = false
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                }
+                else -> Unit
             }
         }
+        val initialResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        isMainResumed = initialResumed
+        UiForegroundGuard.isMainScreenForeground.value = initialResumed
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            UiForegroundGuard.isMainScreenForeground.value = false
+        }
     }
+    val pendingSshConfirm by SshConfirmBridge.pendingRequest.collectAsStateWithLifecycle()
     var showModelSheet by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var showCapsuleCalibrator by remember { mutableStateOf(false) }
@@ -241,7 +241,7 @@ fun MainScreen(vm: MainViewModel) {
     LaunchedEffect(pendingOpenTab) {
         val tab = pendingOpenTab ?: return@LaunchedEffect
         vm.loadSettingsCenter()
-        settingsInitialTab = tab.coerceIn(0, 6)
+        settingsInitialTab = tab.coerceIn(0, 7)
         showSettingsScreen = true
         AppSelfBridge.consumePendingOpenSettingsTab()
     }
@@ -306,7 +306,7 @@ fun MainScreen(vm: MainViewModel) {
                 return
             }
         }
-        if (txt.isNotEmpty() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty()) {
+        if (txt.isNotEmpty() || state.attachedImages.isNotEmpty() || state.attachedFiles.isNotEmpty() || state.quotedSnippets.isNotEmpty()) {
             inputFieldValue = TextFieldValue("")
             if (state.isStreaming) {
                 vm.sendSteeringMessage(txt)
@@ -636,13 +636,14 @@ fun MainScreen(vm: MainViewModel) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
     val glassBackdrop = rememberSoftGlassBackdropState()
+    val mainSelectionToolbarHost = remember { SelectionToolbarOverlayState() }
 
     AppleSpringDrawer(
         drawerState = drawerState,
         drawerWidth = 292.dp,
         drawerContainerColor = c.surface,
         drawerCornerRadius = 24.dp,
-        gesturesEnabled = !showSettingsScreen,
+        gesturesEnabled = !showSettingsScreen && !state.sideQuestion.isOpen,
         floating = false,
         enableGlassBlur = true,
         backdropTickProvider = { glassBackdrop.particleFrameTick },
@@ -886,6 +887,7 @@ fun MainScreen(vm: MainViewModel) {
                                                 session = s,
                                                 selected = s.sessionId == state.currentSessionId,
                                                 showCwdSubtitle = true,
+                                                isLiveVoice = s.sessionId in state.liveVoiceSessionIds,
                                                 isRunning = s.sessionId in state.runningSessionIds,
                                                 isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                                 onClick = {
@@ -913,6 +915,7 @@ fun MainScreen(vm: MainViewModel) {
                                             session = s,
                                             selected = s.sessionId == state.currentSessionId,
                                             showCwdSubtitle = false,
+                                            isLiveVoice = s.sessionId in state.liveVoiceSessionIds,
                                             isRunning = s.sessionId in state.runningSessionIds,
                                             isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                             onClick = {
@@ -959,21 +962,15 @@ fun MainScreen(vm: MainViewModel) {
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
-                                                    val wsHasRunning = groupList.any { it.sessionId in state.runningSessionIds }
-                                                    val wsHasUnread = !wsHasRunning && groupList.any { it.sessionId in state.unreadCompletedSessionIds }
-                                                    if (wsHasRunning) {
-                                                        TriDotOrbitLoader(
-                                                            modifier = Modifier.size(10.dp),
-                                                            color = c.accent
-                                                        )
-                                                    } else if (wsHasUnread) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(5.dp)
-                                                                .clip(CircleShape)
-                                                                .background(c.green)
-                                                        )
-                                                    }
+                                                    val wsHasLiveVoice = groupList.any { it.sessionId in state.liveVoiceSessionIds }
+                                                    val wsHasRunning = !wsHasLiveVoice && groupList.any { it.sessionId in state.runningSessionIds }
+                                                    val wsHasUnread = !wsHasLiveVoice && !wsHasRunning && groupList.any { it.sessionId in state.unreadCompletedSessionIds }
+                                                    SessionStatusIndicator(
+                                                        isLiveVoice = wsHasLiveVoice,
+                                                        isRunning = wsHasRunning,
+                                                        isUnreadCompleted = wsHasUnread,
+                                                        compact = true
+                                                    )
                                                     Text(
                                                         text = "${groupList.size}",
                                                         fontSize = 11.sp,
@@ -999,8 +996,16 @@ fun MainScreen(vm: MainViewModel) {
                                         item(key = "ws_body_$cwdPath") {
                                             androidx.compose.animation.AnimatedVisibility(
                                                 visible = isExpanded,
-                                                enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(130)),
-                                                exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+                                                enter = expandVertically(
+                                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                                    expandFrom = Alignment.Top,
+                                                    clip = true
+                                                ) + fadeIn(tween(130)),
+                                                exit = shrinkVertically(
+                                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                                    shrinkTowards = Alignment.Top,
+                                                    clip = true
+                                                ) + fadeOut(tween(100))
                                             ) {
                                                 Column(
                                                     modifier = Modifier
@@ -1013,6 +1018,7 @@ fun MainScreen(vm: MainViewModel) {
                                                             session = s,
                                                             selected = s.sessionId == state.currentSessionId,
                                                             showCwdSubtitle = false,
+                                                            isLiveVoice = s.sessionId in state.liveVoiceSessionIds,
                                                             isRunning = s.sessionId in state.runningSessionIds,
                                                             isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                                             onClick = {
@@ -1049,6 +1055,7 @@ fun MainScreen(vm: MainViewModel) {
                                             session = s,
                                             selected = s.sessionId == state.currentSessionId,
                                             showCwdSubtitle = true,
+                                            isLiveVoice = s.sessionId in state.liveVoiceSessionIds,
                                             isRunning = s.sessionId in state.runningSessionIds,
                                             isUnreadCompleted = s.sessionId in state.unreadCompletedSessionIds,
                                             onClick = {
@@ -1347,6 +1354,7 @@ fun MainScreen(vm: MainViewModel) {
                     }
 
                     // Layer 2: Backdrop source — strictly messages/empty state (composer floats above outside this layer)
+                    CompositionLocalProvider(LocalSelectionToolbarHost provides mainSelectionToolbarHost) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1425,7 +1433,17 @@ fun MainScreen(vm: MainViewModel) {
                                     ) {
                                         items(state.messages, key = { it.id }) { msg ->
                                             when (msg) {
-                                                is ChatMessage.UserMessage -> UserMessageBubble(msg = msg)
+                                                is ChatMessage.UserMessage -> UserMessageBubble(
+                                                    msg = msg,
+                                                    onQuote = { text ->
+                                                        vm.addQuotedSnippet(text, "user")
+                                                        runCatching { composerFocusRequester.requestFocus() }
+                                                        keyboardController?.show()
+                                                    },
+                                                    onSideAsk = { sel, ctx ->
+                                                        vm.openSideQuestion(sel, ctx)
+                                                    }
+                                                )
                                                 is ChatMessage.AssistantMessage -> AssistantMessageCard(
                                                     msg = msg,
                                                     canRetry = canRetryNow,
@@ -1434,7 +1452,16 @@ fun MainScreen(vm: MainViewModel) {
                                                     executionMode = state.mode,
                                                     sessionId = state.currentSessionId,
                                                     isLiveStreamingVoice = liveVoice.isActive && msg.id == lastAssistantId,
-                                                    onInspectSubagent = { inspectedSubagent = it }
+                                                    liveFocusText = if (msg.id == lastAssistantId && msg.isStreaming) state.focusText else "",
+                                                    onInspectSubagent = { inspectedSubagent = it },
+                                                    onQuote = { text ->
+                                                        vm.addQuotedSnippet(text, "assistant")
+                                                        runCatching { composerFocusRequester.requestFocus() }
+                                                        keyboardController?.show()
+                                                    },
+                                                    onSideAsk = { sel, ctx ->
+                                                        vm.openSideQuestion(sel, ctx)
+                                                    }
                                                 )
                                             }
                                         }
@@ -1445,6 +1472,7 @@ fun MainScreen(vm: MainViewModel) {
                                 }
                             }
                         }
+                    }
                     }
 
                     // Layer 3: Floating bottom overlay (elicitation, slash menu, Liquid Glass composer)
@@ -1462,15 +1490,38 @@ fun MainScreen(vm: MainViewModel) {
                     }
                     AnimatedVisibility(
                         visible = state.pendingElicitation != null,
-                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
-                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, expandFrom = Alignment.Top, clip = true) + fadeIn(tween(150)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, shrinkTowards = Alignment.Top, clip = true) + fadeOut(tween(110))
                     ) {
                         val activeReq = state.pendingElicitation ?: cachedElicitation
                         activeReq?.let { req ->
                             ElicitationComposerCard(
                                 req = req,
                                 onSubmit = { content -> vm.respondElicitation("accept", content) },
-                                onCancel = { vm.respondElicitation("cancel", null) }
+                                onCancel = { vm.respondElicitation("cancel", null) },
+                                backdrop = glassBackdrop,
+                                isDark = isDarkTheme,
+                                baseBg = c.bg
+                            )
+                        }
+                    }
+
+                    // Plan approval card (Approve & Run / Revise) when /plan completes or requests approval
+                    var cachedPlanApproval by remember { mutableStateOf<PlanApprovalState?>(null) }
+                    LaunchedEffect(state.pendingPlanApproval) {
+                        if (state.pendingPlanApproval != null) cachedPlanApproval = state.pendingPlanApproval
+                    }
+                    AnimatedVisibility(
+                        visible = state.pendingPlanApproval != null,
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, expandFrom = Alignment.Top, clip = true) + fadeIn(tween(150)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, shrinkTowards = Alignment.Top, clip = true) + fadeOut(tween(110))
+                    ) {
+                        val activeApproval = state.pendingPlanApproval ?: cachedPlanApproval
+                        activeApproval?.let { approval ->
+                            PlanApprovalCard(
+                                summary = approval.summary,
+                                onApprove = { vm.approvePlanAndExecute() },
+                                onRevise = { vm.dismissPlanApproval() }
                             )
                         }
                     }
@@ -1478,59 +1529,110 @@ fun MainScreen(vm: MainViewModel) {
                     // Slash commands auto-popup (only when typing /...)
                     AnimatedVisibility(
                         visible = filteredSlashCommands.isNotEmpty(),
-                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
-                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, expandFrom = Alignment.Top, clip = true) + fadeIn(tween(140)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, shrinkTowards = Alignment.Top, clip = true) + fadeOut(tween(110))
                     ) {
-                        LazyColumn(
+                        val slashListState = rememberLazyListState()
+                        val sTopFade by animateFloatAsState(
+                            targetValue = if (slashListState.canScrollBackward) 1f else 0f,
+                            animationSpec = tween(140),
+                            label = "slashPopupTopFade"
+                        )
+                        val sBotFade by animateFloatAsState(
+                            targetValue = if (slashListState.canScrollForward) 1f else 0f,
+                            animationSpec = tween(140),
+                            label = "slashPopupBotFade"
+                        )
+                        HyperSoftGlassSurface(
+                            backdrop = glassBackdrop,
+                            isDark = isDarkTheme,
+                            baseBg = c.bg,
+                            shape = RoundedCornerShape(20.dp),
+                            cornerRadiusDp = 20.dp,
+                            blurRadiusDp = 8.5.dp,
+                            bodyVeilBoost = if (isDarkTheme) 0.16f else 0.18f,
+                            lensRefraction = 0.55f,
+                            contentAlignment = Alignment.TopStart,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 4.dp)
-                                .heightIn(max = 188.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(c.surfaceElevated)
-                                .border(
-                                    width = 0.6.dp,
-                                    color = c.border.copy(alpha = if (c.isDark) 0.55f else 0.75f),
-                                    shape = RoundedCornerShape(20.dp)
-                                )
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
                         ) {
-                            items(filteredSlashCommands) { cmd ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .combinedClickable(
-                                            onClick = {
-                                                val token = activeSlashToken
-                                                if (token != null) {
-                                                    val cur = inputFieldValue.text
-                                                    val safeStart = token.startIndex.coerceIn(0, cur.length)
-                                                    val safeEnd = token.endIndex.coerceIn(safeStart, cur.length)
-                                                    val prefix = cur.substring(0, safeStart)
-                                                    val suffix = cur.substring(safeEnd)
-                                                    val insertion = if (suffix.isNotEmpty() && suffix[0].isWhitespace()) {
-                                                        "/${cmd.name}"
-                                                    } else {
-                                                        "/${cmd.name} "
-                                                    }
-                                                    val next = prefix + insertion + suffix
-                                                    val nextCursor = prefix.length + insertion.length
-                                                    inputFieldValue = TextFieldValue(next, TextRange(nextCursor))
-                                                } else {
-                                                    val next = "/${cmd.name} "
-                                                    inputFieldValue = TextFieldValue(next, TextRange(next.length))
-                                                }
-                                            },
-                                            onLongClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                inspectedSlashCommand = cmd
+                            LazyColumn(
+                                state = slashListState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 188.dp)
+                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                    .drawWithContent {
+                                        drawContent()
+                                        val h = size.height
+                                        if (h > 4f) {
+                                            val fadePx = 16.dp.toPx().coerceAtMost(h * 0.28f)
+                                            if (sTopFade > 0.01f) {
+                                                drawRect(
+                                                    brush = Brush.verticalGradient(
+                                                        listOf(Color.Black.copy(alpha = 1f - sTopFade), Color.Black),
+                                                        startY = 0f,
+                                                        endY = fadePx
+                                                    ),
+                                                    topLeft = Offset.Zero,
+                                                    size = androidx.compose.ui.geometry.Size(size.width, fadePx),
+                                                    blendMode = BlendMode.DstIn
+                                                )
                                             }
-                                        )
-                                        .padding(horizontal = 16.dp, vertical = 11.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("/${cmd.name}", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = c.accent, fontFamily = FontFamily.Monospace)
-                                    Text(cmd.description, fontSize = 12.5.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            if (sBotFade > 0.01f) {
+                                                drawRect(
+                                                    brush = Brush.verticalGradient(
+                                                        listOf(Color.Black, Color.Black.copy(alpha = 1f - sBotFade)),
+                                                        startY = h - fadePx,
+                                                        endY = h
+                                                    ),
+                                                    topLeft = Offset(0f, h - fadePx),
+                                                    size = androidx.compose.ui.geometry.Size(size.width, fadePx),
+                                                    blendMode = BlendMode.DstIn
+                                                )
+                                            }
+                                        }
+                                    }
+                            ) {
+                                items(filteredSlashCommands) { cmd ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .combinedClickable(
+                                                onClick = {
+                                                    val token = activeSlashToken
+                                                    if (token != null) {
+                                                        val cur = inputFieldValue.text
+                                                        val safeStart = token.startIndex.coerceIn(0, cur.length)
+                                                        val safeEnd = token.endIndex.coerceIn(safeStart, cur.length)
+                                                        val prefix = cur.substring(0, safeStart)
+                                                        val suffix = cur.substring(safeEnd)
+                                                        val insertion = if (suffix.isNotEmpty() && suffix[0].isWhitespace()) {
+                                                            "/${cmd.name}"
+                                                        } else {
+                                                            "/${cmd.name} "
+                                                        }
+                                                        val next = prefix + insertion + suffix
+                                                        val nextCursor = prefix.length + insertion.length
+                                                        inputFieldValue = TextFieldValue(next, TextRange(nextCursor))
+                                                    } else {
+                                                        val next = "/${cmd.name} "
+                                                        inputFieldValue = TextFieldValue(next, TextRange(next.length))
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    inspectedSlashCommand = cmd
+                                                }
+                                            )
+                                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("/${cmd.name}", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = c.accent, fontFamily = FontFamily.Monospace)
+                                        Text(cmd.description, fontSize = 12.5.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
@@ -1763,6 +1865,15 @@ fun MainScreen(vm: MainViewModel) {
                         }
                     }
 
+                    // Minimal /plan mode indicator bar right above the composer
+                    AnimatedVisibility(
+                        visible = state.currentModeId.contains("plan", ignoreCase = true),
+                        enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, expandFrom = Alignment.Top, clip = true) + fadeIn(tween(150)),
+                        exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring, shrinkTowards = Alignment.Top, clip = true) + fadeOut(tween(110))
+                    ) {
+                        PlanModeBanner(onExit = { vm.exitPlanMode() })
+                    }
+
                     // Floating Liquid Glass Composer unified with top bar pills
                     HyperSoftGlassSurface(
                         backdrop = glassBackdrop,
@@ -1783,6 +1894,11 @@ fun MainScreen(vm: MainViewModel) {
                             .fillMaxWidth()
                             .animateContentSize(animationSpec = AgyMotion.AppleExpandSizeSpring)
                     ) {
+                ComposerQuoteStrip(
+                    quotes = state.quotedSnippets,
+                    onRemove = vm::removeQuotedSnippet,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp)
+                )
                 if (state.attachedFiles.isNotEmpty()) {
                     LazyRow(
                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp),
@@ -1896,11 +2012,13 @@ fun MainScreen(vm: MainViewModel) {
 
                 val hasDraftInput = inputText.isNotBlank() ||
                     state.attachedImages.isNotEmpty() ||
-                    state.attachedFiles.isNotEmpty()
+                    state.attachedFiles.isNotEmpty() ||
+                    state.quotedSnippets.isNotEmpty()
                 val canSend = state.connectionState == ConnectionState.READY && hasDraftInput
                 val isEngineReady = state.connectionState == ConnectionState.READY
-                val modeVal = state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }
-                    ?.currentValue.orEmpty().lowercase()
+                val modeVal = state.currentModeId.ifBlank {
+                    state.configOptions.firstOrNull { it.id == "mode" || it.category == "mode" }?.currentValue.orEmpty()
+                }.lowercase()
                 val activePreset = when {
                     modeVal.contains("plan") -> QuickPermissionPreset.PLAN
                     !state.autoApprove && modeVal.contains("accept") -> QuickPermissionPreset.ACCEPT_EDITS
@@ -2486,6 +2604,7 @@ fun MainScreen(vm: MainViewModel) {
                                     ),
                                     cursorColor = c.accent,
                                     maxLines = 4,
+                                    enableSlashPills = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .focusRequester(composerFocusRequester)
@@ -2529,6 +2648,7 @@ fun MainScreen(vm: MainViewModel) {
                                     ),
                                     cursorColor = c.accent,
                                     maxLines = 5,
+                                    enableSlashPills = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .focusRequester(composerFocusRequester)
@@ -2636,9 +2756,25 @@ fun MainScreen(vm: MainViewModel) {
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
+                            val hasBgLiveVoice = state.liveVoiceSessionIds.isNotEmpty()
                             val hasBgRunning = state.runningSessionIds.isNotEmpty()
                             val hasBgUnread = state.unreadCompletedSessionIds.isNotEmpty()
                             when {
+                                hasBgLiveVoice -> Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(2.dp)
+                                        .size(13.dp)
+                                        .clip(CircleShape)
+                                        .background(c.surfaceElevated),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    LiveVoiceMiniBars(
+                                        modifier = Modifier.size(width = 8.5.dp, height = 7.dp),
+                                        color = c.accent,
+                                        barCount = 3
+                                    )
+                                }
                                 hasBgRunning -> Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
@@ -3079,7 +3215,7 @@ fun MainScreen(vm: MainViewModel) {
                                 }
                                 SmallActionPill(trUi("日志", "Logs"), primary = false) {
                                     vm.loadSettingsCenter()
-                                    settingsInitialTab = 5
+                                    settingsInitialTab = 6
                                     showSettingsScreen = true
                                 }
                             }
@@ -3122,12 +3258,51 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
             }
+            SelectionToolbarOverlayLayer(
+                host = mainSelectionToolbarHost,
+                backdrop = glassBackdrop,
+                isDark = isDarkTheme,
+                baseBg = c.bg,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(45f)
+            )
+            if (state.sideQuestion.isOpen) {
+                SideQuestionSheet(
+                    state = state.sideQuestion,
+                    availableModels = settingsState.availableModels,
+                    executionMode = state.mode,
+                    autoExpandThinking = state.autoExpandThinking,
+                    onSelectModelEffort = { baseId, effort -> vm.setSideQuestionModelAndEffort(baseId, effort) },
+                    onSend = { q -> vm.sendSideQuestionMessage(q) },
+                    onCancel = { vm.cancelSideQuestion() },
+                    onQuoteToMain = {
+                        vm.quoteSideQuestionToMain()
+                        runCatching { composerFocusRequester.requestFocus() }
+                        keyboardController?.show()
+                    },
+                    onPromoteToSession = { vm.promoteSideQuestionToSession() },
+                    onDismiss = { vm.closeSideQuestion() },
+                    mainGlassBackdrop = glassBackdrop,
+                    isDark = isDarkTheme,
+                    baseBg = c.bg
+                )
+            }
         }
         }
     }
 
     state.pendingPermission?.let { req ->
         PermissionApprovalDialog(req = req, onSelect = { vm.respondPermission(it) })
+    }
+
+    if (isMainResumed) {
+        pendingSshConfirm?.let { req ->
+            SshConfirmDialog(
+                req = req,
+                onDecision = { approved -> SshConfirmBridge.resolve(req.id, approved) }
+            )
+        }
     }
 
     if (showCwdDialog) {
@@ -3489,7 +3664,7 @@ fun MainScreen(vm: MainViewModel) {
                                 .appleSpringPress(pressedScale = 0.95f) {
                                     vm.dismissSignInPrompt()
                                     vm.loadSettingsCenter()
-                                    settingsInitialTab = 5
+                                    settingsInitialTab = 6
                                     settingsAutoOpenAction = "gcp"
                                     showSettingsScreen = true
                                 },
@@ -3588,6 +3763,7 @@ private fun DrawerSessionRow(
     session: SessionSummary,
     selected: Boolean,
     showCwdSubtitle: Boolean,
+    isLiveVoice: Boolean = false,
     isRunning: Boolean = false,
     isUnreadCompleted: Boolean = false,
     onClick: () -> Unit,
@@ -3633,7 +3809,7 @@ private fun DrawerSessionRow(
                     fontSize = 13.5.sp,
                     lineHeight = 18.sp,
                     color = if (selected) c.textPrimary else c.textPrimary.copy(alpha = 0.84f),
-                    fontWeight = if (selected || isUnreadCompleted || isRunning) FontWeight.Medium else FontWeight.Normal,
+                    fontWeight = if (selected || isLiveVoice || isUnreadCompleted || isRunning) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = LocalTextStyle.current.copy(
@@ -3656,19 +3832,11 @@ private fun DrawerSessionRow(
                 }
             }
         }
-        if (isRunning) {
-            TriDotOrbitLoader(
-                modifier = Modifier.size(11.dp),
-                color = c.accent
-            )
-        } else if (isUnreadCompleted) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(c.green)
-            )
-        }
+        SessionStatusIndicator(
+            isLiveVoice = isLiveVoice,
+            isRunning = isRunning,
+            isUnreadCompleted = isUnreadCompleted
+        )
     }
 }
 

@@ -4,10 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 
 /**
  * Minimal stateless Streamable HTTP MCP endpoint (/mcp) backed by PhoneControlServer.
@@ -69,7 +71,7 @@ class PhoneMcpHandler(
                         val params = req.optJSONObject("params") ?: JSONObject()
                         val toolName = params.optString("name")
                         val args = params.optJSONObject("arguments") ?: JSONObject()
-                        Log.i(TAG, "MCP tools/call name=$toolName args=$args")
+                        Log.i(TAG, "MCP tools/call name=$toolName args=${sanitizeArgsForLog(toolName, args)}")
                         val toolResult = runCatching { dispatchTool(toolName, args) }
                             .getOrElse { e -> textResult("ERROR: ${e.message ?: "tool failed"}", isError = true) }
                         ok(idVal, toolResult)
@@ -369,6 +371,132 @@ class PhoneMcpHandler(
                 put("required", JSONArray().put("action"))
             })
         })
+        put(JSONObject().apply {
+            put("name", "ssh_list_servers")
+            put("description", "List enabled SSH servers configured in Settings -> SSH (returns id, name, host, port, username, authType, note). Never exposes passwords, private keys, or passphrases.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject())
+            })
+        })
+        put(JSONObject().apply {
+            put("name", "ssh_exec")
+            put("description", "Execute a shell command on a configured SSH server via pure-JVM SSH. High-risk/destructive commands (rm -rf, reboot/shutdown, mkfs/dd, DROP TABLE, firewall flush, stopping sshd, etc.) automatically pause for explicit user confirmation on the phone UI before running.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("server", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Server id or name from ssh_list_servers.")
+                    })
+                    put("command", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Shell command to execute on the remote server.")
+                    })
+                    put("timeout_sec", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Optional timeout in seconds (1..300, default 30).")
+                    })
+                    put("max_output_bytes", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Optional max stdout+stderr bytes returned (1024..262144, default 32768).")
+                    })
+                })
+                put("required", JSONArray().put("server").put("command"))
+            })
+        })
+        put(JSONObject().apply {
+            put("name", "ssh_read_file")
+            put("description", "Read a UTF-8 text file from a configured SSH server over SFTP.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("server", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Server id or name from ssh_list_servers.")
+                    })
+                    put("path", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Remote file path to read (must not contain '..').")
+                    })
+                    put("max_bytes", JSONObject().apply {
+                        put("type", "integer")
+                        put("description", "Optional max bytes to read (default 65536).")
+                    })
+                })
+                put("required", JSONArray().put("server").put("path"))
+            })
+        })
+        put(JSONObject().apply {
+            put("name", "ssh_write_file")
+            put("description", "Write or append UTF-8 text content to a remote file over SFTP. Writing critical system paths (/etc/passwd, /etc/shadow, /etc/sudoers, /etc/ssh/sshd_config, /boot/*) requires explicit user confirmation.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("server", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Server id or name from ssh_list_servers.")
+                    })
+                    put("path", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Remote destination file path (must not contain '..').")
+                    })
+                    put("content", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "UTF-8 text content to write.")
+                    })
+                    put("append", JSONObject().apply {
+                        put("type", "boolean")
+                        put("description", "Append to file instead of overwriting (default false).")
+                    })
+                })
+                put("required", JSONArray().put("server").put("path").put("content"))
+            })
+        })
+        put(JSONObject().apply {
+            put("name", "ssh_upload")
+            put("description", "Upload a local file from the phone to a configured SSH server over SFTP.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("server", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Server id or name from ssh_list_servers.")
+                    })
+                    put("local_path", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Local file path on the phone.")
+                    })
+                    put("remote_path", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Destination file path on the remote server.")
+                    })
+                })
+                put("required", JSONArray().put("server").put("local_path").put("remote_path"))
+            })
+        })
+        put(JSONObject().apply {
+            put("name", "ssh_download")
+            put("description", "Download a remote file from a configured SSH server to the phone over SFTP.")
+            put("inputSchema", JSONObject().apply {
+                put("type", "object")
+                put("properties", JSONObject().apply {
+                    put("server", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Server id or name from ssh_list_servers.")
+                    })
+                    put("remote_path", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Source file path on the remote server.")
+                    })
+                    put("local_path", JSONObject().apply {
+                        put("type", "string")
+                        put("description", "Destination file path on the phone.")
+                    })
+                })
+                put("required", JSONArray().put("server").put("remote_path").put("local_path"))
+            })
+        })
     }
     }
 
@@ -528,8 +656,240 @@ class PhoneMcpHandler(
                 else -> captureInlineShot(maxW = maxW, appOnly = appOnly, forceFullScreen = fullScreen, prefix = summary + "\n", displayId = targetDisplayId)
             }
         }
+        "ssh_list_servers" -> handleSshListServers()
+        "ssh_exec" -> handleSshExec(args)
+        "ssh_read_file" -> handleSshReadFile(args)
+        "ssh_write_file" -> handleSshWriteFile(args)
+        "ssh_upload" -> handleSshUpload(args)
+        "ssh_download" -> handleSshDownload(args)
         else -> textResult("Unknown tool: $name", isError = true)
         }
+    }
+
+    private fun resolveEnabledSshServer(serverRef: String): Pair<SshServerConfig?, JSONObject?> {
+        SshClientEngine.init(context)
+        val trimmed = serverRef.trim()
+        if (trimmed.isEmpty()) {
+            return null to textResult("ERROR: Missing required 'server' parameter. Call ssh_list_servers first.", isError = true)
+        }
+        val config = SshServerStore.getByIdOrName(context, trimmed)
+            ?: return null to textResult("ERROR: SSH server not found: '$trimmed'. Call ssh_list_servers to list configured servers.", isError = true)
+        if (!config.enabled) {
+            return null to textResult("ERROR: SSH server '${config.name}' is currently disabled in Settings -> SSH.", isError = true)
+        }
+        return config to null
+    }
+
+    private fun handleSshListServers(): JSONObject {
+        SshClientEngine.init(context)
+        val enabledServers = SshServerStore.list(context).filter { it.enabled }
+        val arr = JSONArray()
+        for (srv in enabledServers) {
+            arr.put(SshServerStore.toSanitizedJson(srv))
+        }
+        val payload = JSONObject().apply {
+            put("count", enabledServers.size)
+            put("servers", arr)
+        }
+        return textResult(payload.toString())
+    }
+
+    private fun handleSshExec(args: JSONObject): JSONObject {
+        val (config, errObj) = resolveEnabledSshServer(args.optString("server", ""))
+        if (errObj != null || config == null) return errObj!!
+
+        val command = args.optString("command", "").trim()
+        if (command.isEmpty()) {
+            return textResult("ERROR: Missing required 'command' parameter.", isError = true)
+        }
+        val timeoutSec = args.optInt("timeout_sec", 30).coerceIn(1, 300)
+        val maxOutputBytes = args.optInt("max_output_bytes", 32_768).coerceIn(1_024, 262_144)
+
+        val danger = assessDangerousSshCommand(command)
+        if (danger != null) {
+            val req = SshConfirmRequest(
+                id = UUID.randomUUID().toString(),
+                serverName = config.name,
+                host = config.host,
+                username = config.username,
+                command = command,
+                reason = danger.reason
+            )
+            val approved = runBlocking { SshConfirmBridge.requestConfirmation(req) }
+            if (!approved) {
+                return textResult(
+                    "ERROR: 高危 SSH 命令已被用户拒绝或确认超时，未执行 (${danger.reason})。",
+                    isError = true
+                )
+            }
+        }
+
+        val result = runBlocking {
+            SshClientEngine.exec(
+                config = config,
+                command = command,
+                timeoutSec = timeoutSec,
+                maxOutputBytes = maxOutputBytes
+            )
+        }
+        return result.fold(
+            onSuccess = { res ->
+                val out = buildString {
+                    append("exit_code=").append(res.exitCode)
+                    append(" duration_ms=").append(res.durationMs)
+                    if (res.truncated) append(" truncated=true")
+                    if (res.stdout.isNotEmpty()) {
+                        append("\n--- stdout ---\n").append(res.stdout)
+                    }
+                    if (res.stderr.isNotEmpty()) {
+                        append("\n--- stderr ---\n").append(res.stderr)
+                    }
+                }
+                textResult(out, isError = false)
+            },
+            onFailure = { e ->
+                textResult("ERROR: ${e.message ?: "SSH exec failed"}", isError = true)
+            }
+        )
+    }
+
+    private fun handleSshReadFile(args: JSONObject): JSONObject {
+        val (config, errObj) = resolveEnabledSshServer(args.optString("server", ""))
+        if (errObj != null || config == null) return errObj!!
+
+        val path = args.optString("path", "").trim()
+        val maxBytes = args.optInt("max_bytes", 65_536).coerceIn(1, 2_097_152)
+        val result = runBlocking { SshClientEngine.readFile(config, path, maxBytes) }
+        return result.fold(
+            onSuccess = { content -> textResult(content) },
+            onFailure = { e -> textResult("ERROR: ${e.message ?: "SSH read_file failed"}", isError = true) }
+        )
+    }
+
+    private fun handleSshWriteFile(args: JSONObject): JSONObject {
+        val (config, errObj) = resolveEnabledSshServer(args.optString("server", ""))
+        if (errObj != null || config == null) return errObj!!
+
+        val path = args.optString("path", "").trim()
+        if (!args.has("content")) {
+            return textResult("ERROR: Missing required 'content' parameter.", isError = true)
+        }
+        val content = args.optString("content", "")
+        val append = args.optBoolean("append", false)
+
+        val sensitive = assessSensitiveRemotePath(path)
+        if (sensitive != null) {
+            val byteLen = content.toByteArray(Charsets.UTF_8).size
+            val req = SshConfirmRequest(
+                id = UUID.randomUUID().toString(),
+                serverName = config.name,
+                host = config.host,
+                username = config.username,
+                command = "${if (append) "ssh_write_file (append)" else "ssh_write_file (overwrite)"} $path ($byteLen bytes)",
+                reason = sensitive.reason
+            )
+            val approved = runBlocking { SshConfirmBridge.requestConfirmation(req) }
+            if (!approved) {
+                return textResult(
+                    "ERROR: 写入敏感系统路径已被用户拒绝或确认超时，未执行 (${sensitive.reason})。",
+                    isError = true
+                )
+            }
+        }
+
+        val result = runBlocking { SshClientEngine.writeFile(config, path, content, append) }
+        return result.fold(
+            onSuccess = { bytes -> textResult("OK wrote $bytes bytes to $path (append=$append)") },
+            onFailure = { e -> textResult("ERROR: ${e.message ?: "SSH write_file failed"}", isError = true) }
+        )
+    }
+
+    private fun handleSshUpload(args: JSONObject): JSONObject {
+        val (config, errObj) = resolveEnabledSshServer(args.optString("server", ""))
+        if (errObj != null || config == null) return errObj!!
+
+        val localPath = args.optString("local_path", "").trim()
+        val remotePath = args.optString("remote_path", "").trim()
+        localTransferBlockedMessage(localPath)?.let { return textResult(it, isError = true) }
+
+        val sensitive = assessSensitiveRemotePath(remotePath)
+        if (sensitive != null) {
+            val req = SshConfirmRequest(
+                id = UUID.randomUUID().toString(),
+                serverName = config.name,
+                host = config.host,
+                username = config.username,
+                command = "ssh_upload $localPath -> $remotePath",
+                reason = sensitive.reason
+            )
+            val approved = runBlocking { SshConfirmBridge.requestConfirmation(req) }
+            if (!approved) {
+                return textResult(
+                    "ERROR: 上传覆盖敏感系统路径已被用户拒绝或确认超时，未执行 (${sensitive.reason})。",
+                    isError = true
+                )
+            }
+        }
+
+        val result = runBlocking { SshClientEngine.uploadFile(config, localPath, remotePath) }
+        return result.fold(
+            onSuccess = { bytes -> textResult("OK uploaded $bytes bytes: $localPath -> $remotePath") },
+            onFailure = { e -> textResult("ERROR: ${e.message ?: "SSH upload failed"}", isError = true) }
+        )
+    }
+
+    private fun handleSshDownload(args: JSONObject): JSONObject {
+        val (config, errObj) = resolveEnabledSshServer(args.optString("server", ""))
+        if (errObj != null || config == null) return errObj!!
+
+        val remotePath = args.optString("remote_path", "").trim()
+        val localPath = args.optString("local_path", "").trim()
+        localTransferBlockedMessage(localPath)?.let { return textResult(it, isError = true) }
+        val result = runBlocking { SshClientEngine.downloadFile(config, remotePath, localPath) }
+        return result.fold(
+            onSuccess = { bytes -> textResult("OK downloaded $bytes bytes: $remotePath -> $localPath") },
+            onFailure = { e -> textResult("ERROR: ${e.message ?: "SSH download failed"}", isError = true) }
+        )
+    }
+
+    private fun localTransferBlockedMessage(localPath: String): String? {
+        if (localPath.isBlank()) return null // engine reports empty-path error
+        val pkg = context.packageName
+        val dataDirs = buildList {
+            runCatching { context.dataDir }.getOrNull()?.let { d ->
+                add(d.absolutePath)
+                runCatching { add(d.canonicalPath) }
+            }
+            add("/data/data/$pkg")
+            add("/data/user/0/$pkg")
+            add("/data/user_de/0/$pkg")
+        }.distinct()
+        val allowed = buildList {
+            dataDirs.forEach { root ->
+                add("$root/files/home")
+                add("$root/cache")
+            }
+        }
+        val canonical = runCatching { File(localPath).canonicalPath }.getOrDefault(localPath)
+        val blocked = isProtectedLocalTransferPath(localPath, dataDirs, allowed) ||
+            isProtectedLocalTransferPath(canonical, dataDirs, allowed)
+        return if (blocked) {
+            "ERROR: local_path points to protected app-private data (credentials, settings, or SSH keys) and cannot be used for SSH transfer: $localPath"
+        } else null
+    }
+
+    private fun sanitizeArgsForLog(toolName: String, args: JSONObject): String {
+        if (!toolName.startsWith("ssh_")) return args.toString()
+        val copy = JSONObject()
+        args.keys().forEach { k ->
+            when (k) {
+                // Commands/content may embed inline secrets (e.g. mysql -pXXX); never log them verbatim.
+                "content", "command" -> copy.put(k, "<${args.optString(k).length} chars>")
+                "password", "privateKey", "passphrase" -> copy.put(k, "[REDACTED]")
+                else -> copy.put(k, args.opt(k))
+            }
+        }
+        return copy.toString()
     }
 
     internal data class ActionExecResult(

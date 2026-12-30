@@ -7,7 +7,9 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.RepeatMode
@@ -46,6 +48,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -60,15 +64,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
@@ -84,12 +96,17 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -102,6 +119,7 @@ import com.antigravity.mobile.ui.theme.AgyMotion
 import com.antigravity.mobile.ui.theme.agyColors
 import com.antigravity.mobile.ui.theme.agySwitchColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
@@ -245,7 +263,9 @@ private fun decodeSampledThumbnail(bytes: ByteArray, maxDimPx: Int = 360) = runC
 
 @Composable
 fun UserMessageBubble(
-    msg: ChatMessage.UserMessage
+    msg: ChatMessage.UserMessage,
+    onQuote: ((String) -> Unit)? = null,
+    onSideAsk: ((selectedText: String, surroundingContext: String) -> Unit)? = null
 ) {
     val c = agyColors()
     val context = LocalContext.current
@@ -465,18 +485,227 @@ fun UserMessageBubble(
                     .background(c.surfaceSubtle)
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
-                SelectionContainer {
-                    Text(
-                        text = msg.text,
-                        fontSize = 16.5.sp,
-                        lineHeight = 25.5.sp,
-                        letterSpacing = 0.1.sp,
-                        color = c.textPrimary
-                    )
+                val parsed = remember(msg.text) { parseQuotedUserMessage(msg.text) }
+                var quoteExpanded by remember(msg.id) { mutableStateOf(false) }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (parsed.quotes.isNotEmpty()) {
+                        val firstQuoteLine = remember(parsed.quotes) {
+                            parsed.quotes.first().replace(Regex("\\s+"), " ").trim()
+                        }
+                        val headerPreview = if (parsed.quotes.size > 1) {
+                            trUi("引用 ${parsed.quotes.size} 段 · $firstQuoteLine", "${parsed.quotes.size} quotes · $firstQuoteLine")
+                        } else {
+                            firstQuoteLine
+                        }
+                        val quoteCardBg = if (c.isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.045f)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(quoteCardBg)
+                                .clickable { quoteExpanded = !quoteExpanded }
+                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FormatQuote,
+                                    contentDescription = null,
+                                    tint = c.textMuted,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = headerPreview,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    color = c.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                val qRot by animateFloatAsState(
+                                    targetValue = if (quoteExpanded) 180f else 0f,
+                                    animationSpec = AgyMotion.AppleChevronSpring,
+                                    label = "userQuoteChevron"
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = c.textMuted,
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .graphicsLayer { rotationZ = qRot }
+                                )
+                            }
+                            AnimatedVisibility(
+                                visible = quoteExpanded,
+                                enter = expandVertically(
+                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                    expandFrom = Alignment.Top,
+                                    clip = true
+                                ) + fadeIn(tween(140)),
+                                exit = shrinkVertically(
+                                    animationSpec = AgyMotion.AppleExpandSizeSpring,
+                                    shrinkTowards = Alignment.Top,
+                                    clip = true
+                                ) + fadeOut(tween(100))
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    parsed.quotes.forEach { q ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(top = 2.dp)
+                                                    .width(2.dp)
+                                                    .height(14.dp)
+                                                    .clip(RoundedCornerShape(1.dp))
+                                                    .background(c.textMuted.copy(alpha = 0.55f))
+                                            )
+                                            Text(
+                                                text = q,
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 18.sp,
+                                                color = c.textSecondary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (parsed.body.isNotBlank()) {
+                        val copyCtx = parsed.body
+                        val slashSpans = remember(parsed.body) {
+                            findLeadingSlashCommandSpans(parsed.body, requireTrailingSpace = false)
+                        }
+                        QuoteableSelectionContainer(
+                            onQuote = onQuote,
+                            onSideAsk = onSideAsk?.let { cb -> { sel -> cb(sel, copyCtx) } }
+                        ) {
+                            if (slashSpans.isEmpty()) {
+                                Text(
+                                    text = parsed.body,
+                                    fontSize = 16.5.sp,
+                                    lineHeight = 25.5.sp,
+                                    letterSpacing = 0.1.sp,
+                                    color = c.textPrimary
+                                )
+                            } else {
+                                val density = LocalDensity.current
+                                val textMeasurer = rememberTextMeasurer()
+                                val pillFillColors = if (c.isDark) {
+                                    listOf(Color.Black.copy(alpha = 0.36f), Color.Black.copy(alpha = 0.50f))
+                                } else {
+                                    listOf(Color.White.copy(alpha = 0.78f), Color(0xFFEBEBEB).copy(alpha = 0.52f))
+                                }
+                                val pillRimColors = if (c.isDark) {
+                                    listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.04f), Color.White.copy(alpha = 0.12f))
+                                } else {
+                                    listOf(Color.White.copy(alpha = 0.85f), Color(0x289EB0C8).copy(alpha = 0.18f), Color.White.copy(alpha = 0.52f))
+                                }
+                                val pillTextStyle = remember {
+                                    TextStyle(fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                                }
+                                val annotated = remember(parsed.body, slashSpans) {
+                                    buildAnnotatedString {
+                                        var cursor = 0
+                                        slashSpans.forEachIndexed { idx, s ->
+                                            if (s.start > cursor) {
+                                                append(parsed.body.substring(cursor, s.start))
+                                            }
+                                            appendInlineContent("slash_$idx", alternateText = s.command)
+                                            cursor = s.end
+                                        }
+                                        if (cursor < parsed.body.length) {
+                                            append(parsed.body.substring(cursor))
+                                        }
+                                    }
+                                }
+                                val inlineMap = remember(slashSpans, density, pillFillColors, pillRimColors, c.textPrimary) {
+                                    val padPx = with(density) { 22.dp.toPx() }
+                                    slashSpans.mapIndexed { idx, s ->
+                                        val measuredW = textMeasurer.measure(
+                                            text = s.command,
+                                            style = pillTextStyle
+                                        ).size.width.toFloat()
+                                        val widthSp = with(density) { (measuredW + padPx).toSp() }
+                                        "slash_$idx" to InlineTextContent(
+                                            placeholder = Placeholder(
+                                                width = widthSp,
+                                                height = 28.sp,
+                                                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                                            )
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Brush.verticalGradient(pillFillColors))
+                                                    .drawWithContent {
+                                                        drawContent()
+                                                        val w = size.width
+                                                        val h = size.height
+                                                        if (w > 2f && h > 2f) {
+                                                            val strokeW = 0.65.dp.toPx()
+                                                            val half = strokeW * 0.5f
+                                                            val r = (h - strokeW) * 0.5f
+                                                            drawRoundRect(
+                                                                brush = Brush.linearGradient(
+                                                                    colors = pillRimColors,
+                                                                    start = Offset.Zero,
+                                                                    end = Offset(w, h)
+                                                                ),
+                                                                topLeft = Offset(half, half),
+                                                                size = Size((w - strokeW).coerceAtLeast(1f), (h - strokeW).coerceAtLeast(1f)),
+                                                                cornerRadius = CornerRadius(r, r),
+                                                                style = Stroke(width = strokeW)
+                                                            )
+                                                        }
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = s.command,
+                                                    fontSize = 14.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = c.textPrimary,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                        }
+                                    }.toMap()
+                                }
+                                Text(
+                                    text = annotated,
+                                    inlineContent = inlineMap,
+                                    fontSize = 16.5.sp,
+                                    lineHeight = 25.5.sp,
+                                    letterSpacing = 0.1.sp,
+                                    color = c.textPrimary
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
         if (msg.text.isNotBlank()) {
+            val copyText = remember(msg.text) {
+                val p = parseQuotedUserMessage(msg.text)
+                p.body.ifBlank { msg.text }
+            }
             Row(
                 modifier = Modifier.padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -487,7 +716,7 @@ fun UserMessageBubble(
                     label = if (copied) trUi("已复制", "Copied") else trUi("复制", "Copy"),
                     tint = if (copied) c.green else c.textMuted,
                     onClick = {
-                        copyTextToClipboard(context, msg.text)
+                        copyTextToClipboard(context, copyText)
                         copied = true
                     }
                 )
@@ -1046,7 +1275,11 @@ fun AssistantMessageCard(
     executionMode: ExecutionMode = ExecutionMode.NORMAL,
     sessionId: String? = null,
     isLiveStreamingVoice: Boolean = false,
-    onInspectSubagent: ((SubagentRef) -> Unit)? = null
+    liveFocusText: String = "",
+    fallbackPlanItems: List<PlanItem> = emptyList(),
+    onInspectSubagent: ((SubagentRef) -> Unit)? = null,
+    onQuote: ((String) -> Unit)? = null,
+    onSideAsk: ((selectedText: String, surroundingContext: String) -> Unit)? = null
 ) {
     val c = agyColors()
     val context = LocalContext.current
@@ -1101,18 +1334,75 @@ fun AssistantMessageCard(
         }
     }
 
+    val hasInlinePlanBlock = remember(msg.blocks) {
+        msg.blocks.any { it is AssistantBlock.PlanBlock && it.items.isNotEmpty() }
+    }
+    val hasAnyActivitySegment = remember(segments) {
+        segments.any { it is AssistantSegment.ActivityRun }
+    }
+    // Hoist steps checklist expansion state per (msg.id, planOrdinal) so streaming transitions
+    // (thinking -> plan-only -> activity+plan -> final) never collapse a user-expanded checklist.
+    val expandedPlanOrdinals = remember(msg.id) { mutableStateMapOf<Int, Boolean>() }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         val isThinkingTitle = msg.isStreaming && msg.blocks.isEmpty()
         if (isThinkingTitle) {
-            AnimatedEllipsisText(
-                text = trUi("正在思考...", "Thinking..."),
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = c.textSecondary,
-                animate = true
+            if (fallbackPlanItems.isNotEmpty()) {
+                val thinkingPlanExpanded = expandedPlanOrdinals[0] == true
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AnimatedEllipsisText(
+                            text = trUi("正在思考...", "Thinking..."),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.textSecondary,
+                            animate = true
+                        )
+                        StepsProgressPill(
+                            items = fallbackPlanItems,
+                            expanded = thinkingPlanExpanded,
+                            onClick = { expandedPlanOrdinals[0] = !thinkingPlanExpanded }
+                        )
+                    }
+                    val activeStep = remember(fallbackPlanItems) {
+                        fallbackPlanItems.firstOrNull { normalizePlanStatusUi(it.status) == "in_progress" }?.content.orEmpty()
+                    }
+                    val liveSub = remember(liveFocusText, activeStep) {
+                        liveFocusText.trim().ifBlank { activeStep.trim() }
+                    }
+                    LiveFocusSubtitleLine(visible = liveSub.isNotBlank(), text = liveSub)
+                    ExpandablePlanChecklistCard(visible = thinkingPlanExpanded, items = fallbackPlanItems)
+                }
+            } else {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    AnimatedEllipsisText(
+                        text = trUi("正在思考...", "Thinking..."),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textSecondary,
+                        animate = true
+                    )
+                    LiveFocusSubtitleLine(
+                        visible = liveFocusText.isNotBlank(),
+                        text = liveFocusText.trim()
+                    )
+                }
+            }
+        } else if (!hasInlinePlanBlock && !hasAnyActivitySegment && fallbackPlanItems.isNotEmpty()) {
+            val fallbackPlanExpanded = expandedPlanOrdinals[0] == true
+            StandaloneStepsBlock(
+                items = fallbackPlanItems,
+                expanded = fallbackPlanExpanded,
+                onToggleExpanded = { expandedPlanOrdinals[0] = !fallbackPlanExpanded },
+                isActivelyStreaming = msg.isStreaming,
+                liveFocusText = if (msg.isStreaming) liveFocusText else ""
             )
         }
 
@@ -1172,7 +1462,10 @@ fun AssistantMessageCard(
     }
     var showInterimTexts by remember(msg.id) { mutableStateOf(false) }
 
-    SelectionContainer {
+    QuoteableSelectionContainer(
+        onQuote = onQuote,
+        onSideAsk = onSideAsk?.let { cb -> { sel -> cb(sel, fullText) } }
+    ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 segments.forEachIndexed { segIdx, segment ->
                     val isLastSegment = segIdx == segments.lastIndex
@@ -1255,31 +1548,69 @@ fun AssistantMessageCard(
                             )
                         }
                         is AssistantSegment.ActivityRun -> {
-                            val singleBlock = segment.blocks.singleOrNull()
-                            if (singleBlock is AssistantBlock.ThoughtBlock) {
+                            val planOrdinal = remember(segments, segIdx) {
+                                segments.take(segIdx).count { s ->
+                                    s is AssistantSegment.ActivityRun &&
+                                        s.blocks.any { it is AssistantBlock.PlanBlock && it.items.isNotEmpty() }
+                                }
+                            }
+                            val segPlanItems = remember(segment.blocks) {
+                                segment.blocks.filterIsInstance<AssistantBlock.PlanBlock>()
+                                    .lastOrNull { it.items.isNotEmpty() }?.items.orEmpty()
+                            }
+                            val useFallbackPlan = segPlanItems.isEmpty() &&
+                                !hasInlinePlanBlock &&
+                                isLastSegment &&
+                                fallbackPlanItems.isNotEmpty()
+                            val effectivePlanItems = if (segPlanItems.isNotEmpty()) segPlanItems else if (useFallbackPlan) fallbackPlanItems else emptyList()
+                            val nonPlanBlocks = remember(segment.blocks) {
+                                segment.blocks.filterNot { it is AssistantBlock.PlanBlock }
+                            }
+                            val singleBlock = nonPlanBlocks.singleOrNull()
+                            val isActiveRun = msg.isStreaming && isLastSegment
+                            val segFocusText = if (isActiveRun) liveFocusText else ""
+                            if (singleBlock is AssistantBlock.ThoughtBlock && effectivePlanItems.isEmpty()) {
                                 val shownThought = if (!msg.isStreaming && singleBlock.durationMs == 0L && activitySegmentCount == 1 && msg.durationMs > 0L) {
                                     singleBlock.copy(durationMs = msg.durationMs)
                                 } else singleBlock
                                 StandaloneThoughtCard(
                                     block = shownThought,
-                                    isActivelyStreaming = msg.isStreaming && isLastSegment && singleBlock.durationMs == 0L,
+                                    isActivelyStreaming = isActiveRun && singleBlock.durationMs == 0L,
                                     autoExpandWhileRunning = autoExpandThinking
+                                )
+                                LiveFocusSubtitleLine(
+                                    visible = isActiveRun && segFocusText.isNotBlank(),
+                                    text = segFocusText.trim()
+                                )
+                            } else if (nonPlanBlocks.isEmpty() && effectivePlanItems.isNotEmpty()) {
+                                val segPlanExpanded = expandedPlanOrdinals[planOrdinal] == true
+                                StandaloneStepsBlock(
+                                    items = effectivePlanItems,
+                                    expanded = segPlanExpanded,
+                                    onToggleExpanded = { expandedPlanOrdinals[planOrdinal] = !segPlanExpanded },
+                                    isActivelyStreaming = isActiveRun,
+                                    liveFocusText = segFocusText
                                 )
                             } else {
                                 val allowFallback = timelineSegIndices.size == 1 || segIdx == lastTimelineSegIdx
                                 val (segStartedAtMs, segDurationMs) = computeActivityTiming(
-                                    blocks = segment.blocks,
+                                    blocks = nonPlanBlocks,
                                     allowFallback = allowFallback,
                                     fallbackStartedAtMs = msg.startedAtMs,
                                     fallbackDurationMs = msg.durationMs
                                 )
+                                val segPlanExpanded = expandedPlanOrdinals[planOrdinal] == true
                                 ActivityTimelineGroup(
-                                    blocks = segment.blocks,
-                                    isActivelyStreaming = msg.isStreaming && isLastSegment,
+                                    blocks = nonPlanBlocks,
+                                    isActivelyStreaming = isActiveRun,
                                     startedAtMs = segStartedAtMs,
                                     totalDurationMs = segDurationMs,
                                     defaultExpanded = defaultExpandTimeline,
-                                    autoExpandWhileRunning = autoExpandThinking
+                                    autoExpandWhileRunning = autoExpandThinking,
+                                    planItems = effectivePlanItems,
+                                    planExpanded = segPlanExpanded,
+                                    onTogglePlanExpanded = { expandedPlanOrdinals[planOrdinal] = !segPlanExpanded },
+                                    liveFocusText = segFocusText
                                 )
                                 val segSubagents = remember(segment.blocks, parentSubagents) {
                                     val claimedIds = mutableSetOf<String>()
@@ -1475,8 +1806,16 @@ private fun StandaloneThoughtCard(
         }
         AnimatedVisibility(
             visible = expanded && block.text.isNotBlank(),
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+            enter = expandVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                expandFrom = Alignment.Top,
+                clip = true
+            ) + fadeIn(tween(150)),
+            exit = shrinkVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                shrinkTowards = Alignment.Top,
+                clip = true
+            ) + fadeOut(tween(110))
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.5f))
@@ -1578,8 +1917,16 @@ private fun InlineThoughtNoteRow(
         }
         AnimatedVisibility(
             visible = expanded && block.text.isNotBlank(),
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+            enter = expandVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                expandFrom = Alignment.Top,
+                clip = true
+            ) + fadeIn(tween(140)),
+            exit = shrinkVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                shrinkTowards = Alignment.Top,
+                clip = true
+            ) + fadeOut(tween(100))
         ) {
             Row(
                 modifier = Modifier
@@ -1618,7 +1965,11 @@ private fun ActivityTimelineGroup(
     startedAtMs: Long,
     totalDurationMs: Long,
     defaultExpanded: Boolean = false,
-    autoExpandWhileRunning: Boolean = defaultExpanded
+    autoExpandWhileRunning: Boolean = defaultExpanded,
+    planItems: List<PlanItem> = emptyList(),
+    planExpanded: Boolean = false,
+    onTogglePlanExpanded: () -> Unit = {},
+    liveFocusText: String = ""
 ) {
     val c = agyColors()
     var userToggled by remember(startedAtMs) { mutableStateOf(false) }
@@ -1656,7 +2007,7 @@ private fun ActivityTimelineGroup(
         buildActivitySummary(presentations, isActivelyStreaming, durText)
     }
 
-    // Filter out completely empty non-streaming thought blocks so there are no dead "思考过程 >" rows
+    // Filter out completely empty non-streaming thought blocks and PlanBlocks (extracted to top pill)
     val visibleBlocks = remember(blocks, isActivelyStreaming) {
         blocks.filterIndexed { idx, b ->
             when (b) {
@@ -1664,7 +2015,7 @@ private fun ActivityTimelineGroup(
                     val isLastRunning = isActivelyStreaming && idx == blocks.lastIndex && b.durationMs == 0L
                     b.text.isNotBlank() || isLastRunning
                 }
-                is AssistantBlock.TextBlock -> false
+                is AssistantBlock.TextBlock, is AssistantBlock.PlanBlock -> false
                 else -> true
             }
         }
@@ -1672,91 +2023,134 @@ private fun ActivityTimelineGroup(
     val presByToolId = remember(toolBlocks, presentations) {
         toolBlocks.zip(presentations).associate { (tc, pr) -> tc.toolCallId to pr }
     }
+    val activeStepTitle = remember(planItems) {
+        planItems.firstOrNull { normalizePlanStatusUi(it.status) == "in_progress" }?.content.orEmpty()
+    }
+    val liveSubtitle = remember(liveFocusText, activeStepTitle) {
+        liveFocusText.trim().ifBlank { activeStepTitle.trim() }
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth()
     ) {
-        // Header pill (translucent surface protects readability over particles)
+        // Horizontal header row: [activity summary pill] [○ X / Y 步]
         Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(11.dp))
-                .background(c.surfaceElevated.copy(alpha = if (c.isDark) 0.80f else 0.90f))
-                .border(
-                    width = 0.6.dp,
-                    color = if (failCount > 0) c.red.copy(alpha = 0.45f) else c.border.copy(alpha = 0.72f),
-                    shape = RoundedCornerShape(11.dp)
-                )
-                .clickable {
-                    userToggled = true
-                    expanded = !expanded
-                }
-                .padding(horizontal = 10.dp, vertical = 6.5.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            when {
-                isActivelyStreaming -> TriDotOrbitLoader(
-                    modifier = Modifier.size(14.dp),
-                    color = c.accent
-                )
-                failCount > 0 -> Icon(
-                    imageVector = Icons.Rounded.ErrorOutline,
-                    contentDescription = null,
-                    tint = c.red,
-                    modifier = Modifier.size(14.dp)
-                )
-                else -> Icon(
-                    imageVector = Icons.Rounded.CheckCircleOutline,
-                    contentDescription = null,
-                    tint = c.green.copy(alpha = 0.9f),
-                    modifier = Modifier.size(14.dp)
-                )
-            }
-            AnimatedEllipsisText(
-                text = summaryText,
-                fontSize = 12.5.sp,
-                color = c.textSecondary,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                animate = isActivelyStreaming,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-            if (failCount > 0 && !isActivelyStreaming) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.redBg.copy(alpha = 0.85f))
-                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                ) {
-                    Text(
-                        text = trUi("$failCount 失败", "$failCount failed"),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.red
+            Row(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(c.surfaceElevated.copy(alpha = if (c.isDark) 0.80f else 0.90f))
+                    .border(
+                        width = 0.6.dp,
+                        color = if (failCount > 0) c.red.copy(alpha = 0.45f) else c.border.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(11.dp)
+                    )
+                    .clickable {
+                        userToggled = true
+                        expanded = !expanded
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                when {
+                    isActivelyStreaming -> TriDotOrbitLoader(
+                        modifier = Modifier.size(14.dp),
+                        color = c.accent
+                    )
+                    failCount > 0 -> Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = c.red,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    else -> Icon(
+                        imageVector = Icons.Rounded.CheckCircleOutline,
+                        contentDescription = null,
+                        tint = c.green.copy(alpha = 0.9f),
+                        modifier = Modifier.size(14.dp)
                     )
                 }
+                AnimatedEllipsisText(
+                    text = summaryText,
+                    fontSize = 12.5.sp,
+                    color = c.textSecondary,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    animate = isActivelyStreaming,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (failCount > 0 && !isActivelyStreaming) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.redBg.copy(alpha = 0.85f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = trUi("$failCount 失败", "$failCount failed"),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.red
+                        )
+                    }
+                }
+                val chevronRot by animateFloatAsState(
+                    targetValue = if (expanded) 90f else 0f,
+                    animationSpec = AgyMotion.AppleChevronSpring,
+                    label = "timelineChevronRot"
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = c.textMuted,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = chevronRot }
+                )
             }
-            val chevronRot by animateFloatAsState(
-                targetValue = if (expanded) 90f else 0f,
-                animationSpec = AgyMotion.AppleChevronSpring,
-                label = "timelineChevronRot"
-            )
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = c.textMuted,
-                modifier = Modifier
-                    .size(15.dp)
-                    .graphicsLayer { rotationZ = chevronRot }
+
+            if (planItems.isNotEmpty()) {
+                StepsProgressPill(
+                    items = planItems,
+                    expanded = planExpanded,
+                    onClick = onTogglePlanExpanded
+                )
+            }
+        }
+
+        // Live focus / active step muted subtitle while actively streaming
+        LiveFocusSubtitleLine(
+            visible = isActivelyStreaming && liveSubtitle.isNotBlank(),
+            text = liveSubtitle
+        )
+
+        // Expandable Steps Checklist Card (default collapsed, userToggled preserved)
+        if (planItems.isNotEmpty()) {
+            ExpandablePlanChecklistCard(
+                visible = planExpanded,
+                items = planItems
             )
         }
 
         // Expanded timeline card (translucent backdrop shields steps from particles)
         AnimatedVisibility(
             visible = expanded && visibleBlocks.isNotEmpty(),
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+            enter = expandVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                expandFrom = Alignment.Top,
+                clip = true
+            ) + fadeIn(tween(150)),
+            exit = shrinkVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                shrinkTowards = Alignment.Top,
+                clip = true
+            ) + fadeOut(tween(110))
         ) {
             Column(
                 modifier = Modifier
@@ -1787,10 +2181,7 @@ private fun ActivityTimelineGroup(
                             val pr = presByToolId[block.toolCallId] ?: presentToolCall(block)
                             ToolStepRow(tc = block, pres = pr)
                         }
-                        is AssistantBlock.PlanBlock -> Box(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
-                            PlanCard(block.items)
-                        }
-                        is AssistantBlock.TextBlock -> Unit
+                        is AssistantBlock.PlanBlock, is AssistantBlock.TextBlock -> Unit
                     }
                 }
             }
@@ -1833,6 +2224,89 @@ fun TriDotOrbitLoader(
                 center = Offset(dx, dy)
             )
         }
+    }
+}
+
+@Composable
+fun LiveVoiceMiniBars(
+    modifier: Modifier = Modifier.size(width = 14.dp, height = 12.dp),
+    color: Color = agyColors().accent,
+    barCount: Int = 4
+) {
+    val count = barCount.coerceIn(3, 4)
+    val transition = rememberInfiniteTransition(label = "liveVoiceMiniBars")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "liveVoiceMiniPhase"
+    )
+    val weights = remember(count) {
+        if (count == 3) floatArrayOf(0.76f, 1.0f, 0.78f) else floatArrayOf(0.70f, 1.0f, 0.90f, 0.66f)
+    }
+    val primaryOffsets = remember(count) {
+        if (count == 3) doubleArrayOf(0.0, 0.75 * PI, 1.45 * PI)
+        else doubleArrayOf(0.0, 0.72 * PI, 1.38 * PI, 0.35 * PI)
+    }
+    val harmonicOffsets = remember(count) {
+        if (count == 3) doubleArrayOf(0.4, 1.8, 0.9)
+        else doubleArrayOf(0.3, 1.7, 0.8, 2.4)
+    }
+    Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        val barW = size.width / (count * 2f - 1f)
+        val radius = CornerRadius(barW * 0.5f, barW * 0.5f)
+        val centerY = size.height * 0.5f
+        val minH = maxOf(barW, size.height * 0.28f).coerceAtMost(size.height)
+        val theta = phase * 2.0 * PI
+        for (i in 0 until count) {
+            val raw = (0.5 + 0.38 * sin(theta + primaryOffsets[i]) + 0.12 * sin(2.0 * theta + harmonicOffsets[i]))
+                .toFloat()
+                .coerceIn(0f, 1f)
+            val eased = raw * raw * (3f - 2f * raw)
+            val maxH = (size.height * weights[i]).coerceAtLeast(minH)
+            val barH = minH + (maxH - minH) * eased
+            val x = i * barW * 2f
+            drawRoundRect(
+                color = color.copy(alpha = 0.72f + 0.28f * eased),
+                topLeft = Offset(x, centerY - barH * 0.5f),
+                size = Size(barW, barH),
+                cornerRadius = radius
+            )
+        }
+    }
+}
+
+@Composable
+fun SessionStatusIndicator(
+    isLiveVoice: Boolean,
+    isRunning: Boolean,
+    isUnreadCompleted: Boolean,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val c = agyColors()
+    when {
+        isLiveVoice -> LiveVoiceMiniBars(
+            modifier = modifier.size(
+                width = if (compact) 12.dp else 14.dp,
+                height = if (compact) 10.dp else 12.dp
+            ),
+            color = c.accent
+        )
+        isRunning -> TriDotOrbitLoader(
+            modifier = modifier.size(if (compact) 10.dp else 11.dp),
+            color = c.accent
+        )
+        isUnreadCompleted -> Box(
+            modifier = modifier
+                .size(if (compact) 5.dp else 6.dp)
+                .clip(CircleShape)
+                .background(c.green)
+        )
     }
 }
 
@@ -2552,8 +3026,16 @@ private fun ToolStepRow(
 
         AnimatedVisibility(
             visible = expanded && hasDetails,
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+            enter = expandVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                expandFrom = Alignment.Top,
+                clip = true
+            ) + fadeIn(tween(140)),
+            exit = shrinkVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                shrinkTowards = Alignment.Top,
+                clip = true
+            ) + fadeOut(tween(100))
         ) {
             Column(
                 modifier = Modifier
@@ -2809,59 +3291,237 @@ private fun ToolStepRow(
     }
 }
 
+private fun normalizePlanStatusUi(raw: String): String = normalizePlanStepStatus(raw)
+
 @Composable
-private fun PlanCard(items: List<PlanItem>) {
+fun StepsProgressPill(
+    items: List<PlanItem>,
+    expanded: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (items.isEmpty()) return
     val c = agyColors()
-    val doneCount = items.count { it.status == "completed" }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+    val doneCount = remember(items) { items.count { normalizePlanStatusUi(it.status) == "completed" } }
+    val hasFailed = remember(items) { items.any { normalizePlanStatusUi(it.status) == "failed" } }
+    val allDone = doneCount == items.size
+    val targetFraction = (doneCount.toFloat() / items.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(durationMillis = 240),
+        label = "stepsProgressRingFraction"
+    )
+    val ringColor by animateColorAsState(
+        targetValue = when {
+            allDone -> c.green
+            hasFailed -> c.red
+            else -> c.accent
+        },
+        animationSpec = tween(durationMillis = 200),
+        label = "stepsProgressRingColor"
+    )
+    val trackColor = c.borderStrong.copy(alpha = 0.48f)
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(11.dp))
+            .background(c.surfaceElevated.copy(alpha = if (c.isDark) 0.80f else 0.90f))
+            .border(
+                width = 0.6.dp,
+                color = if (expanded) c.borderStrong.copy(alpha = 0.85f) else c.border.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(11.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 6.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = trUi("执行计划", "Plan"),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = c.accent
+        Canvas(modifier = Modifier.size(13.dp)) {
+            val strokePx = 1.8.dp.toPx()
+            drawArc(
+                color = trackColor,
+                startAngle = 0f,
+                sweepAngle = 360f,
+                useCenter = false,
+                style = Stroke(width = strokePx)
             )
-            Text(
-                text = "$doneCount/${items.size}",
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                color = c.textMuted
-            )
-        }
-        items.forEach { item ->
-            val done = item.status == "completed"
-            val active = item.status == "in_progress"
-            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(
-                    imageVector = when {
-                        done -> Icons.Rounded.CheckCircle
-                        active -> Icons.Rounded.RadioButtonChecked
-                        else -> Icons.Rounded.RadioButtonUnchecked
-                    },
-                    contentDescription = null,
-                    tint = when {
-                        done -> c.green
-                        active -> c.accent
-                        else -> c.textMuted
-                    },
-                    modifier = Modifier.padding(top = 2.dp).size(15.dp)
-                )
-                Text(
-                    text = item.content,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    color = if (done) c.textMuted else c.textPrimary
+            if (animatedFraction > 0.001f) {
+                drawArc(
+                    color = ringColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f * animatedFraction,
+                    useCenter = false,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
                 )
             }
         }
+        Text(
+            text = trUi("$doneCount / ${items.size} 步", "$doneCount / ${items.size}"),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace,
+            color = c.textSecondary,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun LiveFocusSubtitleLine(
+    visible: Boolean,
+    text: String
+) {
+    val c = agyColors()
+    AnimatedVisibility(
+        visible = visible && text.isNotBlank(),
+        enter = expandVertically(
+            animationSpec = AgyMotion.AppleExpandSizeSpring,
+            expandFrom = Alignment.Top,
+            clip = true
+        ) + fadeIn(tween(150)),
+        exit = shrinkVertically(
+            animationSpec = AgyMotion.AppleExpandSizeSpring,
+            shrinkTowards = Alignment.Top,
+            clip = true
+        ) + fadeOut(tween(110))
+    ) {
+        AnimatedContent(
+            targetState = text,
+            transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(110)) },
+            label = "liveFocusCrossfade"
+        ) { subtitle ->
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                lineHeight = 16.5.sp,
+                color = c.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 4.dp, top = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun ExpandablePlanChecklistCard(
+    visible: Boolean,
+    items: List<PlanItem>,
+    modifier: Modifier = Modifier
+) {
+    val c = agyColors()
+    AnimatedVisibility(
+        visible = visible && items.isNotEmpty(),
+        modifier = modifier,
+        enter = expandVertically(
+            animationSpec = AgyMotion.AppleExpandSizeSpring,
+            expandFrom = Alignment.Top,
+            clip = true
+        ) + fadeIn(tween(150)),
+        exit = shrinkVertically(
+            animationSpec = AgyMotion.AppleExpandSizeSpring,
+            shrinkTowards = Alignment.Top,
+            clip = true
+        ) + fadeOut(tween(110))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(c.surfaceElevated)
+                .border(0.6.dp, c.border, RoundedCornerShape(16.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items.forEach { item ->
+                val status = normalizePlanStatusUi(item.status)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    when (status) {
+                        "completed" -> Icon(
+                            imageVector = Icons.Rounded.CheckCircleOutline,
+                            contentDescription = null,
+                            tint = c.green,
+                            modifier = Modifier.padding(top = 2.dp).size(15.dp)
+                        )
+                        "in_progress" -> TriDotOrbitLoader(
+                            modifier = Modifier.padding(top = 3.dp).size(14.dp),
+                            color = c.accent
+                        )
+                        "failed" -> Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = c.red,
+                            modifier = Modifier.padding(top = 2.dp).size(15.dp)
+                        )
+                        "skipped" -> Icon(
+                            imageVector = Icons.Rounded.RemoveCircleOutline,
+                            contentDescription = null,
+                            tint = c.textMuted,
+                            modifier = Modifier.padding(top = 2.dp).size(15.dp)
+                        )
+                        else -> Icon(
+                            imageVector = Icons.Rounded.RadioButtonUnchecked,
+                            contentDescription = null,
+                            tint = c.textMuted.copy(alpha = 0.78f),
+                            modifier = Modifier.padding(top = 2.dp).size(15.dp)
+                        )
+                    }
+                    Text(
+                        text = item.content,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = if (status == "in_progress") FontWeight.Medium else FontWeight.Normal,
+                        textDecoration = if (status == "skipped") TextDecoration.LineThrough else TextDecoration.None,
+                        color = when (status) {
+                            "completed" -> c.textSecondary
+                            "in_progress" -> c.textPrimary
+                            "failed" -> c.red
+                            "skipped" -> c.textMuted
+                            else -> c.textSecondary
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StandaloneStepsBlock(
+    items: List<PlanItem>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isActivelyStreaming: Boolean,
+    liveFocusText: String
+) {
+    val activeStepTitle = remember(items) {
+        items.firstOrNull { normalizePlanStatusUi(it.status) == "in_progress" }?.content.orEmpty()
+    }
+    val liveSubtitle = remember(liveFocusText, activeStepTitle) {
+        liveFocusText.trim().ifBlank { activeStepTitle.trim() }
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        StepsProgressPill(
+            items = items,
+            expanded = expanded,
+            onClick = onToggleExpanded
+        )
+        LiveFocusSubtitleLine(
+            visible = isActivelyStreaming && liveSubtitle.isNotBlank(),
+            text = liveSubtitle
+        )
+        ExpandablePlanChecklistCard(
+            visible = expanded,
+            items = items
+        )
     }
 }
 
@@ -2920,7 +3580,7 @@ fun PermissionApprovalDialog(
 }
 
 @Composable
-private fun EffortParticleSlider(
+internal fun EffortParticleSlider(
     choices: List<ConfigChoice>,
     currentValue: String,
     title: String = trUi("推理强度", "Reasoning effort"),
@@ -3670,7 +4330,14 @@ fun ElicitationComposerCard(
     req: ElicitationRequest,
     onSubmit: (Map<String, Any>) -> Unit,
     onCancel: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    textInputFocusable: Boolean = true,
+    onRequestTextInputFocus: (() -> Unit)? = null,
+    backdrop: SoftGlassBackdropState? = null,
+    isDark: Boolean = agyColors().isDark,
+    baseBg: Color = agyColors().bg,
+    transparentBackdrop: Boolean = false
 ) {
     val c = agyColors()
     var collapsed by remember(req.rpcId) { mutableStateOf(false) }
@@ -3717,15 +4384,41 @@ fun ElicitationComposerCard(
         label = "elicitationChevron"
     )
 
-    Column(
+    val cardRadius = if (compact) 18.dp else 22.dp
+    val innerTileBg = if (isDark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.04f)
+    val innerTileBorder = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.08f)
+    val selectedRowBg = if (isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.06f)
+    val hairlineColor = if (isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.08f)
+    val bodyScrollState = rememberScrollState()
+    val topFadeAlpha by animateFloatAsState(
+        targetValue = if (bodyScrollState.canScrollBackward) 1f else 0f,
+        animationSpec = tween(150),
+        label = "elicitationTopFade"
+    )
+    val bottomFadeAlpha by animateFloatAsState(
+        targetValue = if (bodyScrollState.canScrollForward) 1f else 0f,
+        animationSpec = tween(150),
+        label = "elicitationBottomFade"
+    )
+
+    HyperSoftGlassSurface(
+        backdrop = backdrop,
+        isDark = isDark,
+        baseBg = baseBg,
+        shape = RoundedCornerShape(cardRadius),
+        cornerRadiusDp = cardRadius,
+        blurRadiusDp = 7.5.dp,
+        bodyVeilBoost = if (isDark) 0.16f else 0.18f,
+        transparentBackdrop = transparentBackdrop,
+        lensRefraction = if (transparentBackdrop) 0.18f else 0.55f,
+        showAmbientShadow = !transparentBackdrop,
+        contentAlignment = Alignment.TopStart,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp)
+            .padding(horizontal = if (compact) 0.dp else 12.dp)
             .padding(top = 4.dp, bottom = 2.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(c.surfaceElevated)
-            .border(0.7.dp, c.borderStrong.copy(alpha = 0.42f), RoundedCornerShape(22.dp))
     ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
         // Compact collapsible header (lets user tuck it away while reading context above)
         Row(
             modifier = Modifier
@@ -3739,13 +4432,13 @@ fun ElicitationComposerCard(
                 modifier = Modifier
                     .size(22.dp)
                     .clip(CircleShape)
-                    .background(c.accentContainer),
+                    .background(c.accent.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
                     contentDescription = null,
-                    tint = c.onAccentContainer,
+                    tint = c.accent,
                     modifier = Modifier.size(13.5.dp)
                 )
             }
@@ -3794,18 +4487,65 @@ fun ElicitationComposerCard(
 
         AnimatedVisibility(
             visible = !collapsed,
-            enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(140)),
-            exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(100))
+            enter = expandVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                expandFrom = Alignment.Top,
+                clip = true
+            ) + fadeIn(tween(140)),
+            exit = shrinkVertically(
+                animationSpec = AgyMotion.AppleExpandSizeSpring,
+                shrinkTowards = Alignment.Top,
+                clip = true
+            ) + fadeOut(tween(100))
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+                HorizontalDivider(thickness = 0.5.dp, color = hairlineColor)
 
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 264.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .heightIn(max = if (compact) 156.dp else 264.dp)
+                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                        .drawWithContent {
+                            drawContent()
+                            val h = size.height
+                            if (h > 4f) {
+                                val topPx = 18.dp.toPx().coerceAtMost(h * 0.25f)
+                                val botPx = 22.dp.toPx().coerceAtMost(h * 0.28f)
+                                if (topFadeAlpha > 0.01f) {
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Black.copy(alpha = 1f - topFadeAlpha),
+                                                Color.Black
+                                            ),
+                                            startY = 0f,
+                                            endY = topPx
+                                        ),
+                                        topLeft = Offset.Zero,
+                                        size = Size(size.width, topPx),
+                                        blendMode = BlendMode.DstIn
+                                    )
+                                }
+                                if (bottomFadeAlpha > 0.01f) {
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Black,
+                                                Color.Black.copy(alpha = 1f - bottomFadeAlpha)
+                                            ),
+                                            startY = h - botPx,
+                                            endY = h
+                                        ),
+                                        topLeft = Offset(0f, h - botPx),
+                                        size = Size(size.width, botPx),
+                                        blendMode = BlendMode.DstIn
+                                    )
+                                }
+                            }
+                        }
+                        .verticalScroll(bodyScrollState)
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     if (meaningfulMsg.isNotBlank()) {
@@ -3853,22 +4593,18 @@ fun ElicitationComposerCard(
                             when (field.type) {
                                 ElicitationFieldType.SINGLE_SELECT -> {
                                     val selectedVal = textValues[field.key].orEmpty()
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(c.surface)
-                                            .border(0.5.dp, c.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                                    ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
                                         field.choices.forEachIndexed { idx, ch ->
                                             val active = ch.value == selectedVal
+                                            val nextActive = idx < field.choices.lastIndex && field.choices[idx + 1].value == selectedVal
                                             val (isRec, cleanLabel) = splitRecommendedOption(ch.label)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .background(if (active) c.accentContainer.copy(alpha = 0.45f) else Color.Transparent)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(if (active) selectedRowBg else Color.Transparent)
                                                     .clickable { textValues[field.key] = ch.value }
-                                                    .padding(horizontal = 12.dp, vertical = 9.5.dp),
+                                                    .padding(horizontal = 8.dp, vertical = 9.5.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(9.dp)
                                             ) {
@@ -3895,45 +4631,45 @@ fun ElicitationComposerCard(
                                                         Box(
                                                             modifier = Modifier
                                                                 .clip(RoundedCornerShape(6.dp))
-                                                                .background(c.accentContainer)
+                                                                .background(c.accent.copy(alpha = 0.15f))
                                                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                                                         ) {
                                                             Text(
                                                                 text = trUi("推荐", "Rec"),
                                                                 fontSize = 10.sp,
                                                                 fontWeight = FontWeight.Medium,
-                                                                color = c.onAccentContainer
+                                                                color = c.accent
                                                             )
                                                         }
                                                     }
                                                 }
                                             }
-                                            if (idx < field.choices.lastIndex) {
-                                                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.45f))
+                                            if (idx < field.choices.lastIndex && !active && !nextActive) {
+                                                HorizontalDivider(
+                                                    thickness = 0.5.dp,
+                                                    color = hairlineColor,
+                                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                                )
                                             }
                                         }
                                     }
                                 }
                                 ElicitationFieldType.MULTI_SELECT -> {
                                     val currentSet = multiValues[field.key] ?: emptySet()
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(c.surface)
-                                            .border(0.5.dp, c.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                                    ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
                                         field.choices.forEachIndexed { idx, ch ->
                                             val active = ch.value in currentSet
+                                            val nextActive = idx < field.choices.lastIndex && field.choices[idx + 1].value in currentSet
                                             val (isRec, cleanLabel) = splitRecommendedOption(ch.label)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .background(if (active) c.accentContainer.copy(alpha = 0.36f) else Color.Transparent)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(if (active) selectedRowBg else Color.Transparent)
                                                     .clickable {
                                                         multiValues[field.key] = if (active) currentSet - ch.value else currentSet + ch.value
                                                     }
-                                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                    .padding(horizontal = 8.dp, vertical = 9.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(9.dp)
                                             ) {
@@ -3951,14 +4687,14 @@ fun ElicitationComposerCard(
                                                         Box(
                                                             modifier = Modifier
                                                                 .clip(RoundedCornerShape(5.dp))
-                                                                .background(c.accentContainer)
+                                                                .background(c.accent.copy(alpha = 0.15f))
                                                                 .padding(horizontal = 5.dp, vertical = 0.5.dp)
                                                         ) {
                                                             Text(
                                                                 text = trUi("推荐", "Recommended"),
                                                                 fontSize = 9.5.sp,
                                                                 fontWeight = FontWeight.SemiBold,
-                                                                color = c.onAccentContainer
+                                                                color = c.accent
                                                             )
                                                         }
                                                     }
@@ -3971,8 +4707,12 @@ fun ElicitationComposerCard(
                                                     )
                                                 }
                                             }
-                                            if (idx < field.choices.lastIndex) {
-                                                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.45f))
+                                            if (idx < field.choices.lastIndex && !active && !nextActive) {
+                                                HorizontalDivider(
+                                                    thickness = 0.5.dp,
+                                                    color = hairlineColor,
+                                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                                )
                                             }
                                         }
                                     }
@@ -3983,8 +4723,8 @@ fun ElicitationComposerCard(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(14.dp))
-                                            .background(c.surface)
-                                            .border(0.5.dp, c.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                            .background(innerTileBg)
+                                            .border(0.5.dp, innerTileBorder, RoundedCornerShape(14.dp))
                                             .clickable { boolValues[field.key] = !checked }
                                             .padding(horizontal = 12.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -4009,13 +4749,22 @@ fun ElicitationComposerCard(
                                     } else {
                                         trUi("输入内容…", "Type answer…")
                                     }
+                                    val fieldFocusRequester = remember(req.rpcId, field.key) { FocusRequester() }
+                                    var pendingFocusThisField by remember(req.rpcId, field.key) { mutableStateOf(false) }
+                                    LaunchedEffect(textInputFocusable, pendingFocusThisField) {
+                                        if (textInputFocusable && pendingFocusThisField) {
+                                            delay(60L)
+                                            runCatching { fieldFocusRequester.requestFocus() }
+                                            pendingFocusThisField = false
+                                        }
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = 38.dp)
                                             .clip(RoundedCornerShape(12.dp))
-                                            .background(c.surface)
-                                            .border(0.5.dp, c.border.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                                            .background(innerTileBg)
+                                            .border(0.5.dp, innerTileBorder, RoundedCornerShape(12.dp))
                                             .padding(horizontal = 12.dp, vertical = 9.dp),
                                         contentAlignment = Alignment.CenterStart
                                     ) {
@@ -4036,8 +4785,26 @@ fun ElicitationComposerCard(
                                             ),
                                             cursorBrush = SolidColor(c.accent),
                                             maxLines = 3,
-                                            modifier = Modifier.fillMaxWidth()
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .focusRequester(fieldFocusRequester)
+                                                .onFocusChanged { st ->
+                                                    if (st.isFocused) onRequestTextInputFocus?.invoke()
+                                                }
                                         )
+                                        if (!textInputFocusable && onRequestTextInputFocus != null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .matchParentSize()
+                                                    .clickable(
+                                                        interactionSource = remember { MutableInteractionSource() },
+                                                        indication = null
+                                                    ) {
+                                                        pendingFocusThisField = true
+                                                        onRequestTextInputFocus()
+                                                    }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -4045,7 +4812,7 @@ fun ElicitationComposerCard(
                     }
                 }
 
-                HorizontalDivider(thickness = 0.5.dp, color = c.border.copy(alpha = 0.55f))
+                HorizontalDivider(thickness = 0.5.dp, color = hairlineColor)
 
                 Row(
                     modifier = Modifier
@@ -4065,22 +4832,55 @@ fun ElicitationComposerCard(
                             color = c.textSecondary
                         )
                     }
-                    Button(
-                        onClick = {
-                            val result = mutableMapOf<String, Any>()
-                            req.fields.forEach { f ->
-                                when (f.type) {
-                                    ElicitationFieldType.BOOLEAN -> result[f.key] = boolValues[f.key] ?: false
-                                    ElicitationFieldType.MULTI_SELECT -> result[f.key] = (multiValues[f.key] ?: emptySet()).toList()
-                                    ElicitationFieldType.SINGLE_SELECT, ElicitationFieldType.TEXT -> result[f.key] = textValues[f.key].orEmpty()
+                    val submitFillColors = if (isDark) {
+                        listOf(Color.Black.copy(alpha = 0.38f), Color.Black.copy(alpha = 0.52f))
+                    } else {
+                        listOf(Color.White.copy(alpha = 0.85f), Color(0xFFEBEBEB).copy(alpha = 0.65f))
+                    }
+                    val submitRimColors = if (isDark) {
+                        listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.05f), Color.White.copy(alpha = 0.13f))
+                    } else {
+                        listOf(Color.White.copy(alpha = 0.88f), Color(0x289EB0C8).copy(alpha = 0.18f), Color.White.copy(alpha = 0.56f))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Brush.verticalGradient(submitFillColors))
+                            .drawWithContent {
+                                drawContent()
+                                val w = size.width
+                                val h = size.height
+                                if (w > 2f && h > 2f) {
+                                    val strokeW = 0.65.dp.toPx()
+                                    val half = strokeW * 0.5f
+                                    val r = (h - strokeW) * 0.5f
+                                    drawRoundRect(
+                                        brush = Brush.linearGradient(
+                                            colors = submitRimColors,
+                                            start = Offset.Zero,
+                                            end = Offset(w, h)
+                                        ),
+                                        topLeft = Offset(half, half),
+                                        size = Size((w - strokeW).coerceAtLeast(1f), (h - strokeW).coerceAtLeast(1f)),
+                                        cornerRadius = CornerRadius(r, r),
+                                        style = Stroke(width = strokeW)
+                                    )
                                 }
                             }
-                            onSubmit(result)
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                        modifier = Modifier.height(34.dp)
+                            .clickable {
+                                val result = mutableMapOf<String, Any>()
+                                req.fields.forEach { f ->
+                                    when (f.type) {
+                                        ElicitationFieldType.BOOLEAN -> result[f.key] = boolValues[f.key] ?: false
+                                        ElicitationFieldType.MULTI_SELECT -> result[f.key] = (multiValues[f.key] ?: emptySet()).toList()
+                                        ElicitationFieldType.SINGLE_SELECT, ElicitationFieldType.TEXT -> result[f.key] = textValues[f.key].orEmpty()
+                                    }
+                                }
+                                onSubmit(result)
+                            }
+                            .padding(horizontal = 18.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = if (totalMultiSelected > 0) {
@@ -4089,12 +4889,14 @@ fun ElicitationComposerCard(
                                 trUi("提交", "Submit")
                             },
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            color = c.textPrimary
                         )
                     }
                 }
             }
         }
+    }
     }
 }
 
@@ -4668,8 +5470,16 @@ fun CliUpdateSheet(
 
                 AnimatedVisibility(
                     visible = appExpanded,
-                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
-                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                    enter = expandVertically(
+                        animationSpec = AgyMotion.AppleExpandSizeSpring,
+                        expandFrom = Alignment.Top,
+                        clip = true
+                    ) + fadeIn(tween(150)),
+                    exit = shrinkVertically(
+                        animationSpec = AgyMotion.AppleExpandSizeSpring,
+                        shrinkTowards = Alignment.Top,
+                        clip = true
+                    ) + fadeOut(tween(110))
                 ) {
                     var showAllAppReleases by remember { mutableStateOf(false) }
                     var expandAppLatestItems by remember { mutableStateOf(false) }
@@ -5140,8 +5950,16 @@ fun CliUpdateSheet(
 
                 AnimatedVisibility(
                     visible = cliExpanded,
-                    enter = expandVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeIn(tween(150)),
-                    exit = shrinkVertically(animationSpec = AgyMotion.AppleExpandSizeSpring) + fadeOut(tween(110))
+                    enter = expandVertically(
+                        animationSpec = AgyMotion.AppleExpandSizeSpring,
+                        expandFrom = Alignment.Top,
+                        clip = true
+                    ) + fadeIn(tween(150)),
+                    exit = shrinkVertically(
+                        animationSpec = AgyMotion.AppleExpandSizeSpring,
+                        shrinkTowards = Alignment.Top,
+                        clip = true
+                    ) + fadeOut(tween(110))
                 ) {
                     Column(
                         modifier = Modifier
@@ -5890,5 +6708,280 @@ fun AccountQuotaSheet(
                 }
             }
         }
+    }
+}
+
+internal data class ActiveSlashToken(
+    val startIndex: Int,
+    val endIndex: Int,
+    val query: String
+)
+
+internal fun extractActiveSlashToken(value: TextFieldValue): ActiveSlashToken? {
+    if (!value.selection.collapsed) return null
+    val text = value.text
+    val cursor = value.selection.start.coerceIn(0, text.length)
+    if (cursor == 0) return null
+    var chunkStart = cursor
+    while (chunkStart > 0 && !text[chunkStart - 1].isWhitespace()) {
+        chunkStart--
+    }
+    val slashIdx = text.lastIndexOf('/', startIndex = cursor - 1)
+    if (slashIdx < chunkStart) return null
+    val chunk = text.substring(chunkStart, cursor)
+    if (chunk.contains("://") || (slashIdx > 0 && text[slashIdx - 1] == ':')) return null
+    if (text.indexOf('/', startIndex = chunkStart) != slashIdx) return null
+    val query = text.substring(slashIdx + 1, cursor)
+    if (query.length > 40) return null
+    return ActiveSlashToken(startIndex = slashIdx, endIndex = cursor, query = query)
+}
+
+internal object UiForegroundGuard {
+    val isMainScreenForeground = MutableStateFlow(false)
+}
+
+@Composable
+fun PlanModeBanner(
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val c = agyColors()
+    val corner = if (compact) 13.dp else 14.dp
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = if (compact) 0.dp else 14.dp, vertical = if (compact) 2.dp else 3.dp)
+            .clip(RoundedCornerShape(corner))
+            .background(c.surfaceElevated)
+            .border(0.6.dp, c.border, RoundedCornerShape(corner))
+            .padding(horizontal = if (compact) 10.dp else 12.dp, vertical = if (compact) 6.dp else 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Visibility,
+            contentDescription = null,
+            tint = c.textSecondary,
+            modifier = Modifier.size(14.5.dp)
+        )
+        Text(
+            text = trUi("规划模式 · 仅分析与制定方案", "Plan mode · Read-only analysis & planning"),
+            fontSize = if (compact) 11.5.sp else 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = c.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(c.surfaceSubtle)
+                .border(0.5.dp, c.border.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                .appleSpringPress(pressedScale = 0.92f, onClick = onExit)
+                .padding(horizontal = 9.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = trUi("退出", "Exit"),
+                fontSize = if (compact) 11.sp else 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = c.textSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun PlanApprovalCard(
+    summary: String,
+    onApprove: () -> Unit,
+    onRevise: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val c = agyColors()
+    val corner = if (compact) 16.dp else 18.dp
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = if (compact) 0.dp else 14.dp, vertical = if (compact) 2.dp else 4.dp)
+            .clip(RoundedCornerShape(corner))
+            .background(c.surfaceElevated)
+            .border(0.6.dp, c.border, RoundedCornerShape(corner))
+            .padding(horizontal = if (compact) 12.dp else 14.dp, vertical = if (compact) 10.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Checklist,
+                contentDescription = null,
+                tint = c.accent,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = trUi("方案已就绪", "Plan ready"),
+                fontSize = if (compact) 13.sp else 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.textPrimary
+            )
+        }
+        if (summary.isNotBlank()) {
+            Text(
+                text = summary.trim(),
+                fontSize = if (compact) 12.sp else 12.5.sp,
+                lineHeight = if (compact) 17.sp else 18.sp,
+                color = c.textSecondary,
+                maxLines = if (compact) 2 else 4,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.surfaceSubtle)
+                    .border(0.6.dp, c.border, RoundedCornerShape(999.dp))
+                    .appleSpringPress(pressedScale = 0.94f, onClick = onRevise)
+                    .padding(horizontal = if (compact) 12.dp else 14.dp, vertical = if (compact) 6.dp else 7.dp)
+            ) {
+                Text(
+                    text = trUi("继续修改", "Revise"),
+                    fontSize = if (compact) 12.sp else 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.textPrimary
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.accent.copy(alpha = 0.16f))
+                    .border(0.6.dp, c.accent.copy(alpha = 0.36f), RoundedCornerShape(999.dp))
+                    .appleSpringPress(pressedScale = 0.94f, onClick = onApprove)
+                    .padding(horizontal = if (compact) 12.dp else 14.dp, vertical = if (compact) 6.dp else 7.dp)
+            ) {
+                Text(
+                    text = trUi("批准执行", "Approve & Run"),
+                    fontSize = if (compact) 12.sp else 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.accent
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun SshConfirmCardContent(
+    serverName: String,
+    host: String,
+    username: String,
+    command: String,
+    reason: String,
+    onDecision: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val c = agyColors()
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = c.red,
+                modifier = Modifier.size(if (compact) 17.dp else 18.dp)
+            )
+            Text(
+                text = trUi("确认执行高危远程命令", "Confirm high-risk SSH command"),
+                fontSize = if (compact) 14.sp else 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.textPrimary
+            )
+        }
+        Text(
+            text = "$serverName ($username@$host)",
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = c.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (reason.isNotBlank()) {
+            Text(
+                text = reason,
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = c.red.copy(alpha = 0.92f)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = if (compact) 88.dp else 132.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(c.codeBg)
+                .border(0.6.dp, c.border, RoundedCornerShape(12.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 11.dp, vertical = 9.dp)
+        ) {
+            Text(
+                text = command,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                fontFamily = FontFamily.Monospace,
+                color = c.textPrimary
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AgyCompactButton(
+                text = trUi("取消", "Cancel"),
+                onClick = { onDecision(false) },
+                style = AgyCompactButtonStyle.Tonal
+            )
+            AgyCompactButton(
+                text = trUi("确认执行", "Run"),
+                onClick = { onDecision(true) },
+                style = AgyCompactButtonStyle.DangerTonal
+            )
+        }
+    }
+}
+
+@Composable
+fun SshConfirmDialog(
+    req: SshConfirmRequest,
+    onDecision: (Boolean) -> Unit
+) {
+    AgyCompactDialog(
+        onDismissRequest = { onDecision(false) },
+        maxWidth = 340.dp
+    ) {
+        SshConfirmCardContent(
+            serverName = req.serverName,
+            host = req.host,
+            username = req.username,
+            command = req.command,
+            reason = req.reason,
+            onDecision = onDecision,
+            compact = false
+        )
     }
 }

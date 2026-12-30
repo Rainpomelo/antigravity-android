@@ -34,7 +34,17 @@ data class LiveTaskSnapshot(
     val overlayFeedback: String = "",
     val sessions: List<SessionSummary> = emptyList(),
     val currentSessionId: String? = null,
-    val isLoadingSession: Boolean = false
+    val isLoadingSession: Boolean = false,
+    val runningSessionIds: Set<String> = emptySet(),
+    val unreadCompletedSessionIds: Set<String> = emptySet(),
+    val liveVoiceSessionIds: Set<String> = emptySet(),
+    val focusText: String = "",
+    val planItems: List<PlanItem> = emptyList(),
+    val currentModeId: String = "",
+    val pendingElicitation: ElicitationRequest? = null,
+    val pendingPlanApproval: PlanApprovalState? = null,
+    val slashCommands: List<SlashCommand> = emptyList(),
+    val quotedSnippets: List<QuotedSnippet> = emptyList()
 )
 
 data class OverlayVisibilityState(
@@ -108,6 +118,7 @@ object LiveTaskStateHolder {
         val prev = _state.value
         _state.value = LiveTaskSnapshot(
             isRunning = true,
+            hasAnyRunningTask = true,
             shortStatus = AppI18n.tr("思考中", "Thinking"),
             startedAtMs = System.currentTimeMillis(),
             thoughtText = "",
@@ -122,7 +133,17 @@ object LiveTaskStateHolder {
             activeModelName = prev.activeModelName,
             sessions = prev.sessions,
             currentSessionId = prev.currentSessionId,
-            isLoadingSession = prev.isLoadingSession
+            isLoadingSession = prev.isLoadingSession,
+            runningSessionIds = prev.runningSessionIds,
+            unreadCompletedSessionIds = prev.unreadCompletedSessionIds,
+            liveVoiceSessionIds = prev.liveVoiceSessionIds,
+            focusText = "",
+            planItems = emptyList(),
+            currentModeId = prev.currentModeId,
+            pendingElicitation = prev.pendingElicitation,
+            pendingPlanApproval = null,
+            slashCommands = prev.slashCommands,
+            quotedSnippets = prev.quotedSnippets
         )
     }
 
@@ -189,6 +210,57 @@ object LiveTaskStateHolder {
         }
     }
 
+    fun updateFocus(focus: String) {
+        val clean = focus.replace('\n', ' ').trim()
+        _state.update { cur ->
+            if (cur.focusText == clean) cur else cur.copy(focusText = clean)
+        }
+    }
+
+    fun updatePlanItems(items: List<PlanItem>) {
+        val normalized = items.map { it.copy(status = normalizePlanStepStatus(it.status)) }
+        _state.update { cur ->
+            if (cur.planItems == normalized) cur else cur.copy(planItems = normalized)
+        }
+    }
+
+    fun updateQuotedSnippets(quotes: List<QuotedSnippet>) {
+        _state.update { cur ->
+            if (cur.quotedSnippets == quotes) cur else cur.copy(quotedSnippets = quotes)
+        }
+    }
+
+    fun updateTaskModeState(
+        focusText: String,
+        planItems: List<PlanItem>,
+        currentModeId: String,
+        pendingElicitation: ElicitationRequest?,
+        pendingPlanApproval: PlanApprovalState?,
+        slashCommands: List<SlashCommand>
+    ) {
+        val cleanFocus = focusText.replace('\n', ' ').trim()
+        _state.update { cur ->
+            if (cur.focusText == cleanFocus &&
+                cur.planItems == planItems &&
+                cur.currentModeId == currentModeId &&
+                cur.pendingElicitation == pendingElicitation &&
+                cur.pendingPlanApproval == pendingPlanApproval &&
+                cur.slashCommands == slashCommands
+            ) {
+                cur
+            } else {
+                cur.copy(
+                    focusText = cleanFocus,
+                    planItems = planItems,
+                    currentModeId = currentModeId,
+                    pendingElicitation = pendingElicitation,
+                    pendingPlanApproval = pendingPlanApproval,
+                    slashCommands = slashCommands
+                )
+            }
+        }
+    }
+
     fun finishTurn(summary: String = AppI18n.tr("点击查看回复", "Tap to view reply")) {
         _state.update { cur ->
             cur.copy(
@@ -196,7 +268,8 @@ object LiveTaskStateHolder {
                 shortStatus = AppI18n.tr("回答完毕", "Done"),
                 toolSteps = cur.toolSteps.map { it.copy(isDone = true) },
                 summaryText = summary,
-                progress = 100
+                progress = 100,
+                focusText = ""
             )
         }
     }
@@ -207,7 +280,8 @@ object LiveTaskStateHolder {
                 isRunning = false,
                 shortStatus = AppI18n.tr("已停止", "Stopped"),
                 toolSteps = cur.toolSteps.map { it.copy(isDone = true) },
-                summaryText = AppI18n.tr("已手动停止", "Stopped manually")
+                summaryText = AppI18n.tr("已手动停止", "Stopped manually"),
+                focusText = ""
             )
         }
     }
@@ -220,7 +294,10 @@ object LiveTaskStateHolder {
         sessions: List<SessionSummary> = _state.value.sessions,
         currentSessionId: String? = _state.value.currentSessionId,
         isLoadingSession: Boolean = _state.value.isLoadingSession,
-        hasAnyRunningTask: Boolean = isStreaming
+        hasAnyRunningTask: Boolean = isStreaming,
+        runningSessionIds: Set<String> = _state.value.runningSessionIds,
+        unreadCompletedSessionIds: Set<String> = _state.value.unreadCompletedSessionIds,
+        liveVoiceSessionIds: Set<String> = _state.value.liveVoiceSessionIds
     ) {
         _state.update { cur ->
             if (cur.messages === messages &&
@@ -230,7 +307,10 @@ object LiveTaskStateHolder {
                 cur.attachedFiles === attachedFiles &&
                 cur.sessions === sessions &&
                 cur.currentSessionId == currentSessionId &&
-                cur.isLoadingSession == isLoadingSession
+                cur.isLoadingSession == isLoadingSession &&
+                cur.runningSessionIds == runningSessionIds &&
+                cur.unreadCompletedSessionIds == unreadCompletedSessionIds &&
+                cur.liveVoiceSessionIds == liveVoiceSessionIds
             ) {
                 cur
             } else {
@@ -242,7 +322,10 @@ object LiveTaskStateHolder {
                     attachedFiles = attachedFiles,
                     sessions = sessions,
                     currentSessionId = currentSessionId,
-                    isLoadingSession = isLoadingSession
+                    isLoadingSession = isLoadingSession,
+                    runningSessionIds = runningSessionIds,
+                    unreadCompletedSessionIds = unreadCompletedSessionIds,
+                    liveVoiceSessionIds = liveVoiceSessionIds
                 )
             }
         }
@@ -251,6 +334,7 @@ object LiveTaskStateHolder {
     fun clear() {
         _state.update { cur ->
             LiveTaskSnapshot(
+                hasAnyRunningTask = cur.liveVoiceSessionIds.isNotEmpty(),
                 messages = cur.messages,
                 executionMode = cur.executionMode,
                 overlayConflictMode = cur.overlayConflictMode,
@@ -259,7 +343,10 @@ object LiveTaskStateHolder {
                 activeModelName = cur.activeModelName,
                 sessions = cur.sessions,
                 currentSessionId = cur.currentSessionId,
-                isLoadingSession = cur.isLoadingSession
+                isLoadingSession = cur.isLoadingSession,
+                liveVoiceSessionIds = cur.liveVoiceSessionIds,
+                slashCommands = cur.slashCommands,
+                quotedSnippets = emptyList()
             )
         }
     }
@@ -349,7 +436,10 @@ object LiveTaskStateHolder {
             "$mark ${step.label}"
         }
 
+        val focusLine = snap.focusText.trim().take(28)
         val body = when {
+            focusLine.isNotEmpty() && recentTools.isNotEmpty() -> "$focusLine\n$recentTools"
+            focusLine.isNotEmpty() -> focusLine
             recentTools.isNotEmpty() && lastThought.isNotEmpty() -> "$recentTools\n💭 $lastThought"
             recentTools.isNotEmpty() -> recentTools
             lastThought.isNotEmpty() -> "💭 $lastThought"
