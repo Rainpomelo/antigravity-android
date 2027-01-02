@@ -478,7 +478,7 @@ fun AppleSpringDrawer(
     val contentLayer = rememberGraphicsLayer()
     var rootOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
     var drawerOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
-    val drawerBlurPx = with(density) { 24.dp.toPx() }
+    val drawerBlurPx = with(density) { 20.dp.toPx() }
     val drawerBlurEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         remember(drawerBlurPx) {
             PlatformRenderEffect.createBlurEffect(drawerBlurPx, drawerBlurPx, Shader.TileMode.CLAMP)
@@ -590,7 +590,7 @@ fun AppleSpringDrawer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = (if (floating) 0.30f else 0.44f) * p.coerceIn(0f, 1f)))
+                    .background(Color.Black.copy(alpha = (if (floating) 0.30f else 0.34f) * p.coerceIn(0f, 1f)))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -792,13 +792,13 @@ fun AppleSpringDrawer(
                         )
                         val dockedVeil = if (isDarkContainer) {
                             listOf(
-                                drawerContainerColor.copy(alpha = 0.90f),
-                                drawerContainerColor.copy(alpha = 0.94f)
+                                Color(0xFF0E0E0E).copy(alpha = 0.62f),
+                                Color(0xFF0A0A0A).copy(alpha = 0.70f)
                             )
                         } else {
                             listOf(
-                                drawerContainerColor.copy(alpha = 0.92f),
-                                drawerContainerColor.copy(alpha = 0.96f)
+                                Color.White.copy(alpha = 0.68f),
+                                Color(0xFFF6F6F6).copy(alpha = 0.76f)
                             )
                         }
                         Box(
@@ -810,23 +810,31 @@ fun AppleSpringDrawer(
                         Box(
                             modifier = Modifier
                                 .matchParentSize()
-                                .background(drawerContainerColor)
+                                .background(drawerContainerColor.copy(alpha = 0.94f))
                         )
                     }
-                    // Whisper 0.5dp hairline along the right edge & right corners only (no bright perimeter box)
+                    // 0.65dp specular hairline along the right edge & right corners only
                     Canvas(modifier = Modifier.matchParentSize()) {
                         val w = size.width
                         val h = size.height
                         if (w <= 1f || h <= 1f) return@Canvas
-                        val strokeW = 0.5.dp.toPx()
+                        val strokeW = 0.65.dp.toPx()
                         val bleedPx = 2.dp.toPx()
-                        val edgeColor = if (isDarkContainer) {
-                            Color.White.copy(alpha = 0.06f)
+                        val rimColors = if (isDarkContainer) {
+                            listOf(
+                                Color.White.copy(alpha = 0.22f),
+                                Color.White.copy(alpha = 0.08f),
+                                Color.White.copy(alpha = 0.14f)
+                            )
                         } else {
-                            Color.Black.copy(alpha = 0.06f)
+                            listOf(
+                                Color.White.copy(alpha = 0.80f),
+                                Color(0x459EB0C8),
+                                Color.White.copy(alpha = 0.62f)
+                            )
                         }
                         drawRoundRect(
-                            color = edgeColor,
+                            brush = Brush.verticalGradient(rimColors),
                             topLeft = Offset(-bleedPx, -bleedPx),
                             size = Size(w + bleedPx - strokeW * 0.5f, h + bleedPx * 2f),
                             cornerRadius = CornerRadius(cornerPx, cornerPx),

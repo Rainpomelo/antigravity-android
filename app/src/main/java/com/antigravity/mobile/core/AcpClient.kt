@@ -21,6 +21,32 @@ import java.io.OutputStreamWriter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun buildDefaultRemoteHostname(
+    mode: ExecutionMode,
+    manufacturer: String = android.os.Build.MANUFACTURER.orEmpty(),
+    model: String = android.os.Build.MODEL.orEmpty()
+): String {
+    fun clean(s: String): String = s.trim()
+        .replace(Regex("[^A-Za-z0-9._-]+"), "-")
+        .trim('-')
+    val mfr = clean(manufacturer)
+    val mdl = clean(model)
+    val base = when {
+        mfr.isNotEmpty() && mdl.isNotEmpty() ->
+            if (mdl.startsWith(mfr, ignoreCase = true)) mdl else "$mfr-$mdl"
+        mdl.isNotEmpty() -> mdl
+        mfr.isNotEmpty() -> mfr
+        else -> "Android"
+    }
+    val suffix = if (mode == ExecutionMode.ROOT) "root" else "app"
+    return "$base-$suffix"
+}
+
+internal fun shouldAccessRootTokenStore(
+    mode: ExecutionMode,
+    hasUsedRootMode: Boolean
+): Boolean = mode == ExecutionMode.ROOT || hasUsedRootMode
+
 class AcpClient(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -113,9 +139,11 @@ class AcpClient(private val context: Context) {
         }
         val configFile = File(cfgDir, "config.json")
         if (!configFile.exists() || configFile.length() == 0L) {
-            configFile.writeText(
-                """{"userSettings":{"cliRemoteControlHostname":"Redmi-M098FE-app"}}"""
+            val configJson = JSONObject().put(
+                "userSettings",
+                JSONObject().put("cliRemoteControlHostname", buildDefaultRemoteHostname(ExecutionMode.NORMAL))
             )
+            configFile.writeText(configJson.toString())
         }
         return homeDir
     }
@@ -1381,7 +1409,11 @@ class AcpClient(private val context: Context) {
      * Silently mirrors only the single OAuth token file to the opposite execution mode
      * (keeps separate $HOME dirs so root-owned logs/sessions never lock out Normal mode).
      */
-    suspend fun mirrorAuthToken(fromMode: ExecutionMode): Boolean = withContext(Dispatchers.IO) {
+    suspend fun mirrorAuthToken(
+        fromMode: ExecutionMode,
+        allowRootAccess: Boolean = AppPrefs(context).hasUsedRootMode
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!allowRootAccess) return@withContext false
         runCatching {
             val normalToken = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token").absolutePath
             val rootToken = "/data/adb/agy-root/.gemini/antigravity-cli/antigravity-oauth-token"
@@ -1407,11 +1439,15 @@ class AcpClient(private val context: Context) {
     /**
      * If targetMode lacks a token file, silently mirrors from the opposite mode when available.
      */
-    suspend fun ensureSharedTokenIfMissing(targetMode: ExecutionMode): Boolean = withContext(Dispatchers.IO) {
+    suspend fun ensureSharedTokenIfMissing(
+        targetMode: ExecutionMode,
+        allowRootAccess: Boolean = shouldAccessRootTokenStore(targetMode, AppPrefs(context).hasUsedRootMode)
+    ): Boolean = withContext(Dispatchers.IO) {
         val normalFile = File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token")
         if (targetMode == ExecutionMode.NORMAL) {
+            if (!allowRootAccess) return@withContext false
             if (normalFile.isFile && normalFile.length() > 0L) return@withContext false
-            mirrorAuthToken(ExecutionMode.ROOT)
+            mirrorAuthToken(ExecutionMode.ROOT, allowRootAccess = true)
         } else {
             if (!normalFile.isFile || normalFile.length() == 0L) return@withContext false
             val hasRootToken = runCatching {
@@ -1426,12 +1462,15 @@ class AcpClient(private val context: Context) {
                 }
                 p.inputStream.bufferedReader().readText().contains("YES")
             }.getOrDefault(true)
-            if (hasRootToken) false else mirrorAuthToken(ExecutionMode.NORMAL)
+            if (hasRootToken) false else mirrorAuthToken(ExecutionMode.NORMAL, allowRootAccess = true)
         }
     }
 
-    suspend fun clearMirroredAuthTokens() = withContext(Dispatchers.IO) {
+    suspend fun clearMirroredAuthTokens(
+        allowRootAccess: Boolean = AppPrefs(context).hasUsedRootMode
+    ) = withContext(Dispatchers.IO) {
         runCatching { File(ensureNormalHome(), ".gemini/antigravity-cli/antigravity-oauth-token").delete() }
+        if (!allowRootAccess) return@withContext
         runCatching {
             val p = ProcessBuilder(
                 "/system/bin/su", "-c",

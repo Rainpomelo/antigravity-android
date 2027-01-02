@@ -2,6 +2,7 @@ package com.antigravity.mobile.core
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.core.content.FileProvider
 import com.antigravity.mobile.BuildConfig
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,7 @@ data class AppUpdateState(
     val isDownloading: Boolean = false,
     val downloadProgress: Float = 0f,
     val downloadedApkPath: String? = null,
+    val pendingInstallAfterIdle: Boolean = false,
     val statusMessage: String = "",
     val errorMessage: String? = null,
     val releases: List<AppReleaseSection> = emptyList(),
@@ -130,6 +132,7 @@ data class CliUpdateState(
     val isChecking: Boolean = false,
     val isUpdating: Boolean = false,
     val progress: Float = 0f,
+    val pendingApplyVersion: String? = null,
     val statusMessage: String = "",
     val errorMessage: String? = null,
     val changelogSections: List<CliChangelogSection> = emptyList(),
@@ -191,6 +194,64 @@ fun parseCliChangelog(raw: String, maxVersions: Int = 5): List<CliChangelogSecti
     return sections.take(maxVersions)
 }
 
+fun shouldDeferUpdateForActiveSessions(
+    isStreaming: Boolean,
+    runningSessionCount: Int,
+    inFlightPromptCount: Int,
+    isSideQuestionStreaming: Boolean,
+    isLiveVoiceActive: Boolean
+): Boolean = isStreaming ||
+    runningSessionCount > 0 ||
+    inFlightPromptCount > 0 ||
+    isSideQuestionStreaming ||
+    isLiveVoiceActive
+
+internal fun resolvePostRestartCliStatusMessage(
+    currentMessage: String,
+    version: String,
+    settledState: ConnectionState
+): String {
+    val isRestartingMsg = currentMessage.contains("正在重启本地引擎") ||
+        currentMessage.contains("Restarting local engine", ignoreCase = true)
+    if (!isRestartingMsg) return currentMessage
+    val vLabel = version.trim().removePrefix("v")
+    return when (settledState) {
+        ConnectionState.READY -> if (vLabel.isNotEmpty()) {
+            AppI18n.tr("已安装 v$vLabel，本地引擎已就绪", "Installed v$vLabel. Local engine is ready.")
+        } else {
+            AppI18n.tr("本地引擎已就绪", "Local engine is ready.")
+        }
+        ConnectionState.AUTH_REQUIRED -> if (vLabel.isNotEmpty()) {
+            AppI18n.tr("已安装 v$vLabel，请登录账号后开始使用", "Installed v$vLabel. Sign in to get started.")
+        } else {
+            AppI18n.tr("请登录账号后开始使用", "Sign in to get started.")
+        }
+        ConnectionState.ERROR -> ""
+        else -> currentMessage
+    }
+}
+
+internal fun formatKernelSelfCheckFailure(
+    exitCode: Int,
+    output: String,
+    primaryAbi: String = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+): String {
+    val tail = output.trim().takeLast(120)
+    if (primaryAbi.startsWith("x86", ignoreCase = true) &&
+        (exitCode == 139 || exitCode == 132 || output.contains("EM_AARCH64", ignoreCase = true))
+    ) {
+        return AppI18n.tr(
+            "当前设备为 x86_64 架构（模拟器），系统 ARM64 转译层不支持运行官方 ARM64 内核 (exit=$exitCode)，请在 ARM64 真机上使用",
+            "This x86_64 device/emulator cannot run the official ARM64 kernel under native bridge translation (exit=$exitCode). Please use an ARM64 device."
+        )
+    }
+    return if (tail.isNotBlank()) {
+        AppI18n.tr("新内核自检失败 (exit=$exitCode): $tail", "New kernel self-check failed (exit=$exitCode): $tail")
+    } else {
+        AppI18n.tr("新内核自检失败 (exit=$exitCode)", "New kernel self-check failed (exit=$exitCode)")
+    }
+}
+
 object AgyBinaryResolver {
 
     private const val MIN_VALID_ELF_BYTES = 10L * 1024L * 1024L
@@ -206,6 +267,87 @@ object AgyBinaryResolver {
 
     private fun previousVersionFile(context: Context): File =
         File(File(context.filesDir, "bin"), "agy-bin.prev.version")
+
+    private fun stagedBinaryFile(binDir: File): File = File(binDir, "agy-bin.staged")
+
+    private fun stagedVersionFile(binDir: File): File = File(binDir, "agy-bin.staged.version")
+
+    /**
+     * Picks the matching ARM64 dynamic linker. On x86_64 emulators with ndk_translation,
+     * `/system/bin/linker64` is x86_64 and rejects ARM64 ELFs, while `/system/bin/arm64/linker64`
+     * executes ARM64 binaries seamlessly.
+     */
+    fun resolveArm64LinkerPath(
+        supportedAbis: Array<String> = Build.SUPPORTED_ABIS,
+        arm64LinkerExists: Boolean = File("/system/bin/arm64/linker64").isFile
+    ): String {
+        val primaryAbi = supportedAbis.firstOrNull().orEmpty()
+        return if (primaryAbi.startsWith("x86", ignoreCase = true) && arm64LinkerExists) {
+            "/system/bin/arm64/linker64"
+        } else {
+            "/system/bin/linker64"
+        }
+    }
+
+    fun getStagedVersion(context: Context): String? {
+        val binDir = File(context.filesDir, "bin")
+        val stagedBin = stagedBinaryFile(binDir)
+        val stagedVer = runCatching { stagedVersionFile(binDir).readText().trim() }.getOrDefault("")
+        return if (stagedBin.exists() && stagedBin.length() >= MIN_VALID_ELF_BYTES && stagedVer.isNotBlank()) {
+            stagedVer
+        } else {
+            null
+        }
+    }
+
+    fun promoteStagedBinaryInDir(
+        binDir: File,
+        minValidBytes: Long = MIN_VALID_ELF_BYTES
+    ): String? {
+        val stagedBin = stagedBinaryFile(binDir)
+        val stagedVerFile = stagedVersionFile(binDir)
+        val newVer = runCatching { stagedVerFile.readText().trim() }.getOrDefault("")
+        if (!stagedBin.isFile || stagedBin.length() < minValidBytes || newVer.isBlank()) {
+            return null
+        }
+
+        val targetBin = File(binDir, "agy-bin")
+        val targetVer = File(binDir, "agy-bin.version")
+        val prevBin = File(binDir, "agy-bin.prev")
+        val prevVer = File(binDir, "agy-bin.prev.version")
+
+        val oldVerStr = runCatching { targetVer.readText().trim() }.getOrDefault("")
+        if (targetBin.exists() &&
+            targetBin.length() >= minValidBytes &&
+            oldVerStr.isNotBlank() &&
+            !oldVerStr.equals(newVer, ignoreCase = true)
+        ) {
+            runCatching { prevBin.delete() }
+            val moved = targetBin.renameTo(prevBin)
+            if (!moved) {
+                targetBin.copyTo(prevBin, overwrite = true)
+                targetBin.delete()
+            }
+            prevBin.setReadable(true, false)
+            prevBin.setExecutable(true, false)
+            prevVer.writeText(oldVerStr)
+        } else if (targetBin.exists()) {
+            targetBin.delete()
+        }
+
+        if (!stagedBin.renameTo(targetBin)) {
+            stagedBin.copyTo(targetBin, overwrite = true)
+            stagedBin.delete()
+        }
+        targetBin.setReadable(true, false)
+        targetBin.setExecutable(true, false)
+        targetVer.writeText(newVer)
+        runCatching { stagedVerFile.delete() }
+        return newVer
+    }
+
+    fun promoteStagedBinary(context: Context): String? =
+        promoteStagedBinaryInDir(File(context.filesDir, "bin"))
 
     fun getPreviousVersion(context: Context): String? {
         val prevBin = previousBinaryFile(context)
@@ -229,13 +371,14 @@ object AgyBinaryResolver {
         val hotFile = updatedBinaryFile(context)
         val verFile = updatedVersionFile(context)
         val hotVer = runCatching { verFile.readText().trim() }.getOrDefault("")
+        val linker = resolveArm64LinkerPath()
         if (hotFile.exists() &&
             hotFile.length() >= MIN_VALID_ELF_BYTES &&
             hotVer.isNotBlank() &&
             (!bundledExists || compareSemVer(hotVer, BUNDLED_CLI_VERSION) >= 0)
         ) {
             return BinaryLaunchSpec(
-                commandPrefix = listOf("/system/bin/linker64", hotFile.absolutePath),
+                commandPrefix = listOf(linker, hotFile.absolutePath),
                 binaryPath = hotFile.absolutePath,
                 version = hotVer,
                 isHotUpdated = true,
@@ -252,7 +395,7 @@ object AgyBinaryResolver {
             )
         }
         return BinaryLaunchSpec(
-            commandPrefix = listOf("/system/bin/linker64", hotFile.absolutePath),
+            commandPrefix = listOf(linker, hotFile.absolutePath),
             binaryPath = hotFile.absolutePath,
             version = "",
             isHotUpdated = false,
@@ -676,15 +819,14 @@ class AgyUpdater(private val context: Context) {
     suspend fun downloadAndInstall(
         manifest: CliUpdateManifest,
         proxyUrl: String,
+        stageOnly: Boolean = false,
         onProgress: (fraction: Float, stageText: String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         val binDir = File(context.filesDir, "bin").apply { mkdirs() }
         val tmpArchive = File(context.cacheDir, "agy_update_${System.currentTimeMillis()}.tar.gz")
         val tmpBin = File(binDir, "agy-bin.new")
-        val targetBin = File(binDir, "agy-bin")
-        val targetVer = File(binDir, "agy-bin.version")
-        val prevBin = File(binDir, "agy-bin.prev")
-        val prevVer = File(binDir, "agy-bin.prev.version")
+        val stagedBin = File(binDir, "agy-bin.staged")
+        val stagedVer = File(binDir, "agy-bin.staged.version")
 
         try {
             onProgress(0.02f, AppI18n.tr("正在连接下载服务器...", "Connecting to download server..."))
@@ -740,46 +882,35 @@ class AgyUpdater(private val context: Context) {
             tmpBin.setExecutable(true, false)
 
             onProgress(0.97f, AppI18n.tr("正在校验新内核...", "Verifying new kernel..."))
-            val checkProc = ProcessBuilder("/system/bin/linker64", tmpBin.absolutePath, "--version")
+            val linker = AgyBinaryResolver.resolveArm64LinkerPath()
+            val checkProc = ProcessBuilder(linker, tmpBin.absolutePath, "--version")
                 .redirectErrorStream(true)
                 .start()
             val checkOut = checkProc.inputStream.bufferedReader().readText().trim()
-            val finished = checkProc.waitFor(10, TimeUnit.SECONDS)
+            val finished = checkProc.waitFor(20, TimeUnit.SECONDS)
             if (!finished) {
                 checkProc.destroyForcibly()
                 error(AppI18n.tr("新内核启动自检超时", "New kernel self-check timed out"))
             }
             if (checkProc.exitValue() != 0) {
-                error(AppI18n.tr("新内核自检失败 (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}", "New kernel self-check failed (exit=${checkProc.exitValue()}): ${checkOut.takeLast(120)}"))
+                error(formatKernelSelfCheckFailure(checkProc.exitValue(), checkOut))
             }
 
-            // Preserve currently installed hot-updated binary as one-step rollback backup
-            val oldVerStr = runCatching { targetVer.readText().trim() }.getOrDefault("")
-            if (targetBin.exists() &&
-                targetBin.length() >= 10L * 1024L * 1024L &&
-                oldVerStr.isNotBlank() &&
-                !oldVerStr.equals(manifest.version, ignoreCase = true)
-            ) {
-                runCatching { prevBin.delete() }
-                val moved = targetBin.renameTo(prevBin)
-                if (!moved) {
-                    targetBin.copyTo(prevBin, overwrite = true)
-                    targetBin.delete()
-                }
-                prevBin.setReadable(true, false)
-                prevBin.setExecutable(true, false)
-                prevVer.writeText(oldVerStr)
-            } else if (targetBin.exists()) {
-                targetBin.delete()
-            }
-            if (!tmpBin.renameTo(targetBin)) {
-                tmpBin.copyTo(targetBin, overwrite = true)
+            runCatching { stagedBin.delete() }
+            if (!tmpBin.renameTo(stagedBin)) {
+                tmpBin.copyTo(stagedBin, overwrite = true)
                 tmpBin.delete()
-                targetBin.setReadable(true, false)
-                targetBin.setExecutable(true, false)
             }
-            targetVer.writeText(manifest.version)
-            onProgress(1.0f, AppI18n.tr("更新完成", "Update complete"))
+            stagedBin.setReadable(true, false)
+            stagedBin.setExecutable(true, false)
+            stagedVer.writeText(manifest.version)
+
+            if (stageOnly) {
+                onProgress(1.0f, AppI18n.tr("下载校验完成，等待会话结束", "Verified; waiting for sessions to finish"))
+            } else {
+                AgyBinaryResolver.promoteStagedBinaryInDir(binDir)
+                onProgress(1.0f, AppI18n.tr("更新完成", "Update complete"))
+            }
             Result.success(manifest.version)
         } catch (e: Exception) {
             runCatching { tmpBin.delete() }

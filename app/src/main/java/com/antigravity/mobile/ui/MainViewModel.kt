@@ -121,7 +121,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val client = AcpClient(application)
     private val cliManager = AgyCliManager(application)
     private val updater = AgyUpdater(application)
+    private val promotedOnBoot = runCatching { AgyBinaryResolver.promoteStagedBinary(application) }.getOrNull()
     private val initialSpec = AgyBinaryResolver.resolve(application)
+    @Volatile private var isApplyingPendingCliUpdate = false
     private val initialMode = prefs.executionMode
     private val initialLanguage = prefs.appLanguage.also { AppI18n.apply(it) }
     private val initialIsEn = AppI18n.resolveIsEnglish(initialLanguage)
@@ -1054,6 +1056,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        // Automatically apply deferred CLI/App updates once all active sessions become idle.
+        viewModelScope.launch {
+            combine(_uiState, LiveVoiceSessionManager.state) { st, lv ->
+                Triple(
+                    hasActiveRunningSessions(st, lv),
+                    st.cliUpdate.pendingApplyVersion != null,
+                    st.appUpdate.pendingInstallAfterIdle
+                )
+            }
+                .distinctUntilChanged()
+                .collect { (busy, hasPendingCli, hasPendingApp) ->
+                    if (busy || (!hasPendingCli && !hasPendingApp)) return@collect
+                    kotlinx.coroutines.delay(450L)
+                    if (hasActiveRunningSessions()) return@collect
+                    val latestSt = _uiState.value
+                    val cliPending = latestSt.cliUpdate.pendingApplyVersion
+                    val appPending = latestSt.appUpdate.pendingInstallAfterIdle
+                    if (cliPending != null && appPending) {
+                        val promoted = runCatching { AgyBinaryResolver.promoteStagedBinary(getApplication()) }.getOrNull() ?: cliPending
+                        _uiState.update { cur ->
+                            cur.copy(
+                                cliUpdate = cur.cliUpdate.copy(
+                                    currentVersion = promoted,
+                                    previousVersion = AgyBinaryResolver.getPreviousVersion(getApplication()),
+                                    isHotUpdated = true,
+                                    isKernelMissing = false,
+                                    latestVersion = promoted,
+                                    hasUpdate = false,
+                                    pendingApplyVersion = null,
+                                    statusMessage = AppI18n.tr("已暂存内核 v$promoted，即将安装新版应用", "Staged kernel v$promoted; launching app installer")
+                                ),
+                                statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("正在安装新版应用", "Installing app update")}"
+                            )
+                        }
+                        installDownloadedAppUpdate()
+                    } else if (cliPending != null) {
+                        applyPendingCliUpdate(forceNow = false)
+                    } else if (appPending) {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                statusText = "${cur.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("正在安装新版应用", "Installing app update")}"
+                            )
+                        }
+                        installDownloadedAppUpdate()
+                    }
+                }
+        }
+
         viewModelScope.launch {
             var lastSyncedKey = ""
             var lastPresenceKey = ""
@@ -1773,7 +1823,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             connectionState = ConnectionState.ERROR,
                             lastErrorCode = DiagnosticsHelper.classifyErrorCode(rawMsg, startRes.exceptionOrNull(), st.mode),
                             statusText = AppI18n.tr("启动失败", "Startup failed"),
-                            bannerMessage = friendly
+                            bannerMessage = friendly,
+                            cliUpdate = it.cliUpdate.copy(
+                                statusMessage = resolvePostRestartCliStatusMessage(
+                                    it.cliUpdate.statusMessage,
+                                    it.cliUpdate.currentVersion,
+                                    ConnectionState.ERROR
+                                )
+                            )
                         )
                     }
                     return@launch
@@ -1857,7 +1914,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             cliUpdate = it.cliUpdate.copy(
                                 currentVersion = client.agentVersion.ifBlank { specNow.version },
                                 isHotUpdated = specNow.isHotUpdated,
-                                isKernelMissing = !specNow.isAvailable
+                                isKernelMissing = !specNow.isAvailable,
+                                statusMessage = resolvePostRestartCliStatusMessage(
+                                    it.cliUpdate.statusMessage,
+                                    client.agentVersion.ifBlank { specNow.version },
+                                    ConnectionState.READY
+                                )
                             ),
                             orchestratorPlanner = cachedCfg?.orchestratorPlanner ?: it.orchestratorPlanner,
                             orchestratorExecutor = cachedCfg?.orchestratorExecutor ?: it.orchestratorExecutor,
@@ -1906,7 +1968,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 quotaSummary = QuotaSummary(),
                                 showSignInPrompt = !dismissedSignInPrompt,
                                 statusText = AppI18n.tr("未登录", "Not signed in"),
-                                bannerMessage = null
+                                bannerMessage = null,
+                                cliUpdate = it.cliUpdate.copy(
+                                    statusMessage = resolvePostRestartCliStatusMessage(
+                                        it.cliUpdate.statusMessage,
+                                        client.agentVersion.ifBlank { it.cliUpdate.currentVersion },
+                                        ConnectionState.AUTH_REQUIRED
+                                    )
+                                )
                             )
                         }
                     } else {
@@ -1929,7 +1998,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 } else {
                                     AppI18n.tr("建会话失败", "Session failed")
                                 },
-                                bannerMessage = friendlyErr
+                                bannerMessage = friendlyErr,
+                                cliUpdate = it.cliUpdate.copy(
+                                    statusMessage = resolvePostRestartCliStatusMessage(
+                                        it.cliUpdate.statusMessage,
+                                        client.agentVersion.ifBlank { it.cliUpdate.currentVersion },
+                                        ConnectionState.ERROR
+                                    )
+                                )
                             )
                         }
                     }
@@ -6491,18 +6567,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             res.onSuccess { file ->
+                val defer = hasActiveRunningSessions()
                 _uiState.update {
                     it.copy(
                         appUpdate = it.appUpdate.copy(
                             isDownloading = false,
                             downloadProgress = 1f,
                             downloadedApkPath = file.absolutePath,
+                            pendingInstallAfterIdle = defer,
                             errorMessage = null,
-                            statusMessage = AppI18n.tr("下载并校验完成", "Download verified")
+                            statusMessage = if (defer) {
+                                AppI18n.tr(
+                                    "已下载 v$targetVer，等待当前会话结束后自动安装",
+                                    "Downloaded v$targetVer. Will install once active sessions finish."
+                                )
+                            } else {
+                                AppI18n.tr("下载并校验完成", "Download verified")
+                            }
                         )
                     )
                 }
-                installDownloadedAppUpdate()
+                if (!defer) {
+                    installDownloadedAppUpdate()
+                }
             }.onFailure { e ->
                 _uiState.update {
                     it.copy(
@@ -6542,6 +6629,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currentlyGranted = false
             )
             return
+        }
+        _uiState.update {
+            it.copy(appUpdate = it.appUpdate.copy(pendingInstallAfterIdle = false))
         }
         updater.installDownloadedApk(file).onSuccess {
             _uiState.update {
@@ -6616,6 +6706,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun hasActiveRunningSessions(
+        st: MainUiState = _uiState.value,
+        lv: LiveVoiceState = LiveVoiceSessionManager.state.value
+    ): Boolean = shouldDeferUpdateForActiveSessions(
+        isStreaming = st.isStreaming,
+        runningSessionCount = st.runningSessionIds.size,
+        inFlightPromptCount = inFlightPrompts.size,
+        isSideQuestionStreaming = st.sideQuestion.isStreaming,
+        isLiveVoiceActive = lv.isActive || st.liveVoiceSessionIds.isNotEmpty()
+    )
+
     fun performCliUpdate(forceReinstall: Boolean = false) {
         if (_uiState.value.cliUpdate.isUpdating) return
         viewModelScope.launch {
@@ -6625,6 +6726,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     cliUpdate = it.cliUpdate.copy(
                         isUpdating = true,
                         progress = 0.01f,
+                        pendingApplyVersion = null,
                         errorMessage = null,
                         statusMessage = AppI18n.tr("正在获取更新清单...", "Fetching update manifest...")
                     )
@@ -6663,7 +6765,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val installRes = updater.downloadAndInstall(manifest, proxy) { frac, stage ->
+            val installRes = updater.downloadAndInstall(manifest, proxy, stageOnly = true) { frac, stage ->
                 _uiState.update {
                     it.copy(
                         cliUpdate = it.cliUpdate.copy(
@@ -6674,28 +6776,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             installRes.onSuccess { newVer ->
-                _uiState.update {
-                    it.copy(
-                        cliUpdate = it.cliUpdate.copy(
-                            currentVersion = newVer,
-                            previousVersion = AgyBinaryResolver.getPreviousVersion(getApplication()),
-                            isHotUpdated = true,
-                            isKernelMissing = false,
-                            latestVersion = newVer,
-                            hasUpdate = false,
-                            isUpdating = false,
-                            progress = 1f,
-                            errorMessage = null,
-                            statusMessage = AppI18n.tr("已安装 v$newVer，正在重启本地引擎...", "Installed v$newVer. Restarting local engine...")
+                if (hasActiveRunningSessions()) {
+                    _uiState.update {
+                        it.copy(
+                            cliUpdate = it.cliUpdate.copy(
+                                latestVersion = newVer,
+                                hasUpdate = true,
+                                isUpdating = false,
+                                progress = 1f,
+                                pendingApplyVersion = newVer,
+                                errorMessage = null,
+                                statusMessage = AppI18n.tr(
+                                    "已下载 v$newVer，等待当前会话结束后自动更新",
+                                    "Downloaded v$newVer. Will apply once active sessions finish."
+                                )
+                            )
                         )
-                    )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            cliUpdate = it.cliUpdate.copy(
+                                isUpdating = false,
+                                progress = 1f,
+                                pendingApplyVersion = newVer,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    applyPendingCliUpdate(forceNow = false)
                 }
-                _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("CLI 内核已更新至 v$newVer", "CLI kernel updated to v$newVer")) }
-                loadCliUpdateChangelog(force = true)
-                connectJob?.cancel()
-                connectJob = null
-                client.stop()
-                connectAndReady()
             }.onFailure { e ->
                 _uiState.update {
                     it.copy(
@@ -6708,6 +6818,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+        }
+    }
+
+    fun applyPendingCliUpdate(forceNow: Boolean = false) {
+        if (isApplyingPendingCliUpdate) return
+        if (!forceNow && hasActiveRunningSessions()) return
+        isApplyingPendingCliUpdate = true
+        try {
+            if (forceNow && hasActiveRunningSessions()) {
+                if (LiveVoiceSessionManager.state.value.isActive) {
+                    LiveVoiceSessionManager.stopSession(getApplication())
+                }
+                if (_uiState.value.sideQuestion.isStreaming) {
+                    cancelSideQuestion()
+                }
+                cancelGeneration()
+            }
+            val promotedVer = AgyBinaryResolver.promoteStagedBinary(getApplication())
+                ?: _uiState.value.cliUpdate.pendingApplyVersion
+                ?: return
+            _uiState.update {
+                it.copy(
+                    cliUpdate = it.cliUpdate.copy(
+                        currentVersion = promotedVer,
+                        previousVersion = AgyBinaryResolver.getPreviousVersion(getApplication()),
+                        isHotUpdated = true,
+                        isKernelMissing = false,
+                        latestVersion = promotedVer,
+                        hasUpdate = false,
+                        isUpdating = false,
+                        progress = 1f,
+                        pendingApplyVersion = null,
+                        errorMessage = null,
+                        statusMessage = AppI18n.tr("已安装 v$promotedVer，正在重启本地引擎...", "Installed v$promotedVer. Restarting local engine...")
+                    ),
+                    statusText = "${it.mode.label(AppI18n.isEnglish)} · ${AppI18n.tr("正在应用新内核 v$promotedVer", "Applying kernel v$promotedVer")}"
+                )
+            }
+            _settingsState.update { it.copy(feedbackMessage = AppI18n.tr("CLI 内核已更新至 v$promotedVer", "CLI kernel updated to v$promotedVer")) }
+            loadCliUpdateChangelog(force = true)
+            connectJob?.cancel()
+            connectJob = null
+            client.stop()
+            connectAndReady()
+        } finally {
+            isApplyingPendingCliUpdate = false
         }
     }
 
@@ -6755,7 +6911,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadCliUpdateChangelog(force: Boolean = false) {
-        val curVer = AgyBinaryResolver.resolve(getApplication()).version
+        val spec = AgyBinaryResolver.resolve(getApplication())
+        if (!spec.isAvailable) {
+            changelogJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    cliUpdate = it.cliUpdate.copy(
+                        isLoadingChangelog = false,
+                        changelogError = null
+                    )
+                )
+            }
+            return
+        }
+        val curVer = spec.version
         val curState = _uiState.value.cliUpdate
         if (!force && changelogLoadedForVersion == curVer && curState.changelogSections.isNotEmpty()) {
             return

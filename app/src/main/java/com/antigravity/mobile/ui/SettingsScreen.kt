@@ -110,6 +110,7 @@ import com.antigravity.mobile.ui.components.AgyPickerOptionRow
 import com.antigravity.mobile.ui.components.AgyPickerWell
 import com.antigravity.mobile.ui.components.AgySegmentedPill
 import com.antigravity.mobile.ui.components.AnimatedEllipsisText
+import com.antigravity.mobile.ui.components.verticalScrollEdgeFade
 import androidx.compose.animation.core.spring
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -1852,7 +1853,7 @@ private fun GeneralTab(
             }
         ) {
             AgyPickerWell(
-                modifier = Modifier.heightIn(max = 248.dp).verticalScroll(rememberScrollState())
+                maxScrollHeight = 248.dp
             ) {
                 AgyPickerOptionRow(
                     selected = selectedBase.isBlank(),
@@ -1950,7 +1951,7 @@ private fun GeneralTab(
             }
         ) {
             AgyPickerWell(
-                modifier = Modifier.heightIn(max = 228.dp).verticalScroll(rememberScrollState())
+                maxScrollHeight = 228.dp
             ) {
                 AgyPickerOptionRow(
                     selected = selectedBase.isBlank(),
@@ -2076,7 +2077,7 @@ private fun GeneralTab(
             }
         ) {
             AgyPickerWell(
-                modifier = Modifier.heightIn(max = 228.dp).verticalScroll(rememberScrollState())
+                maxScrollHeight = 228.dp
             ) {
                 AgyPickerOptionRow(
                     selected = selectedBase.isBlank(),
@@ -2171,7 +2172,7 @@ private fun GeneralTab(
             }
         ) {
             AgyPickerWell(
-                modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())
+                maxScrollHeight = 300.dp
             ) {
                 LiveVoiceSessionManager.AVAILABLE_VOICES.forEach { (id, label) ->
                     val isSelected = currentSpeaker.equals(id, ignoreCase = true)
@@ -2292,7 +2293,7 @@ private fun GeneralTab(
             }
             AgyAnimatedExpand(visible = showScannedList && scannedModels.isNotEmpty()) {
                 AgyPickerWell(
-                    modifier = Modifier.heightIn(max = 176.dp).verticalScroll(rememberScrollState())
+                    maxScrollHeight = 176.dp
                 ) {
                     scannedModels.forEach { sm ->
                         val tokTag = when {
@@ -2467,10 +2468,12 @@ private fun ParticleConfigEditorDialog(
                 .fillMaxWidth()
                 .appleDialogEntrance()
         ) {
+            val particleDialogScroll = rememberScrollState()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScrollEdgeFade(particleDialogScroll)
+                    .verticalScroll(particleDialogScroll)
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -2897,10 +2900,12 @@ private fun ThemePaletteEditorDialog(
                 .fillMaxWidth()
                 .appleDialogEntrance()
         ) {
+            val paletteDialogScroll = rememberScrollState()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScrollEdgeFade(paletteDialogScroll)
+                    .verticalScroll(paletteDialogScroll)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(11.dp)
             ) {
@@ -3733,7 +3738,8 @@ private fun PermissionsTab(
                             autoKeepAcc = true
                             prefs.autoKeepAccessibility = true
                             scope.launch {
-                                val ok = DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                val allowRootGrant = prefs.executionMode == ExecutionMode.ROOT || prefs.hasUsedRootMode || rootGranted == true
+                                val ok = DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context, allowRootGrant = allowRootGrant)
                                 localRefreshTick++
                                 if (ok) {
                                     Toast.makeText(context, AppI18n.tr("已开启无障碍服务", "Accessibility service enabled"), Toast.LENGTH_SHORT).show()
@@ -3750,8 +3756,12 @@ private fun PermissionsTab(
                 }
             }
         ) {
+            val accDialogScroll = rememberScrollState()
             Column(
-                modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScrollEdgeFade(accDialogScroll)
+                    .verticalScroll(accDialogScroll),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 AgyPickerWell {
@@ -3781,7 +3791,8 @@ private fun PermissionsTab(
                             prefs.autoKeepAccessibility = next
                             if (next) {
                                 scope.launch {
-                                    DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                    val allowRootGrant = prefs.executionMode == ExecutionMode.ROOT || prefs.hasUsedRootMode || rootGranted == true
+                                    DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context, allowRootGrant = allowRootGrant)
                                     localRefreshTick++
                                 }
                             }
@@ -3801,7 +3812,8 @@ private fun PermissionsTab(
                             prefs.autoKeepAccessibility = enabled
                             if (enabled) {
                                 scope.launch {
-                                    DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context)
+                                    val allowRootGrant = prefs.executionMode == ExecutionMode.ROOT || prefs.hasUsedRootMode || rootGranted == true
+                                    DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(context, allowRootGrant = allowRootGrant)
                                     localRefreshTick++
                                 }
                             }
@@ -4431,7 +4443,13 @@ private fun PluginsTab(
                 )
             }
         ) {
-            Box(modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
+            val pluginVerifyScroll = rememberScrollState()
+            Box(
+                modifier = Modifier
+                    .heightIn(max = 260.dp)
+                    .verticalScrollEdgeFade(pluginVerifyScroll)
+                    .verticalScroll(pluginVerifyScroll)
+            ) {
                 Text(res, fontSize = 11.5.sp, lineHeight = 16.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
             }
         }
@@ -5202,11 +5220,13 @@ private fun SshServerEditorDialog(
             )
         }
     ) {
+        val sshDialogScroll = rememberScrollState()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 440.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScrollEdgeFade(sshDialogScroll)
+                .verticalScroll(sshDialogScroll),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
             AgyCompactTextField(
@@ -5804,7 +5824,7 @@ private fun ApiKeyManagerDialog(
     ) {
         AgyAnimatedExpand(visible = entries.isNotEmpty()) {
             AgyPickerWell(
-                modifier = Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())
+                maxScrollHeight = 200.dp
             ) {
                 entries.forEach { entry ->
                     val isSelected = activeKey.trim() == entry.key
@@ -6219,7 +6239,11 @@ private fun AccountAndLogsTab(
             GroupedCard {
                 SettingValueRow(
                     title = trUi("版本与更新", "Versions & Updates"),
-                    subtitle = trUi("应用 v${appUpdate.currentVersion} · 内核 v${cliUpdate.currentVersion}", "App v${appUpdate.currentVersion} · Kernel v${cliUpdate.currentVersion}"),
+                    subtitle = if (cliUpdate.currentVersion.isBlank()) {
+                        trUi("应用 v${appUpdate.currentVersion} · 内核未安装", "App v${appUpdate.currentVersion} · Kernel not installed")
+                    } else {
+                        trUi("应用 v${appUpdate.currentVersion} · 内核 v${cliUpdate.currentVersion}", "App v${appUpdate.currentVersion} · Kernel v${cliUpdate.currentVersion}")
+                    },
                     valueText = when {
                         appUpdate.hasUpdate || cliUpdate.hasUpdate -> trUi("有新版本", "Update Available")
                         else -> trUi("已最新", "Up to Date")
@@ -6454,7 +6478,13 @@ private fun AccountAndLogsTab(
                 )
             }
         ) {
-            Box(modifier = Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState())) {
+            val cliLogScroll = rememberScrollState()
+            Box(
+                modifier = Modifier
+                    .heightIn(max = 340.dp)
+                    .verticalScrollEdgeFade(cliLogScroll)
+                    .verticalScroll(cliLogScroll)
+            ) {
                 Text(txt, fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
             }
         }

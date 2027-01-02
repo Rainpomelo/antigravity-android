@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -12,13 +13,16 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
@@ -26,10 +30,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
@@ -115,11 +126,66 @@ fun AgyAnimatedCheck(
 }
 
 /**
+ * Smooth top/bottom BlendMode.DstIn scroll edge fade pinned to the viewport.
+ * Always place BEFORE verticalScroll(scrollState) and INSIDE any rounded background box.
+ */
+fun Modifier.verticalScrollEdgeFade(
+    scrollState: ScrollState,
+    fadeHeight: Dp = 20.dp
+): Modifier = composed {
+    val topFade by animateFloatAsState(
+        targetValue = if (scrollState.canScrollBackward) 1f else 0f,
+        animationSpec = tween(140),
+        label = "vScrollTopFade"
+    )
+    val botFade by animateFloatAsState(
+        targetValue = if (scrollState.canScrollForward) 1f else 0f,
+        animationSpec = tween(140),
+        label = "vScrollBotFade"
+    )
+    this
+        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+        .drawWithContent {
+            drawContent()
+            val h = size.height
+            if (h > 4f) {
+                val fadePx = fadeHeight.toPx().coerceAtMost(h * 0.28f)
+                if (topFade > 0.01f) {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Black.copy(alpha = 1f - topFade), Color.Black),
+                            startY = 0f,
+                            endY = fadePx
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(size.width, fadePx),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+                if (botFade > 0.01f) {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Black, Color.Black.copy(alpha = 1f - botFade)),
+                            startY = h - fadePx,
+                            endY = h
+                        ),
+                        topLeft = Offset(0f, h - fadePx),
+                        size = Size(size.width, fadePx),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+            }
+        }
+}
+
+/**
  * Borderless tonal inset well for option lists inside compact dialogs (no wireframe box-inside-box clutter).
  */
 @Composable
 fun AgyPickerWell(
     modifier: Modifier = Modifier,
+    maxScrollHeight: Dp? = null,
+    scrollState: ScrollState? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val c = agyColors()
@@ -128,15 +194,36 @@ fun AgyPickerWell(
     } else {
         Color.Black.copy(alpha = 0.042f)
     }
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(wellBg)
-            .padding(4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-        content = content
-    )
+    if (maxScrollHeight != null || scrollState != null) {
+        val activeScroll = scrollState ?: rememberScrollState()
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(wellBg)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (maxScrollHeight != null) Modifier.heightIn(max = maxScrollHeight) else Modifier)
+                    .verticalScrollEdgeFade(activeScroll, fadeHeight = 20.dp)
+                    .verticalScroll(activeScroll)
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                content = content
+            )
+        }
+    } else {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(wellBg)
+                .padding(4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            content = content
+        )
+    }
 }
 
 /**

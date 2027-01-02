@@ -34,6 +34,15 @@ data class DevicePermissionItem(
 
 object DevicePermissionHelper {
 
+    internal fun shouldAutoRestoreAccessibility(
+        autoKeepAccessibility: Boolean,
+        mode: ExecutionMode,
+        hasWriteSecureSettings: Boolean,
+        isServiceRunning: Boolean
+    ): Boolean = autoKeepAccessibility &&
+        !isServiceRunning &&
+        (mode == ExecutionMode.ROOT || hasWriteSecureSettings)
+
     const val ID_ACCESSIBILITY = "accessibility"
     const val ID_WRITE_SETTINGS = "write_settings"
     const val ID_DND_POLICY = "dnd_policy"
@@ -246,7 +255,10 @@ object DevicePermissionHelper {
      * Self-grants WRITE_SECURE_SETTINGS via su once when available so later restores
      * run directly in-process in a few milliseconds.
      */
-    suspend fun ensureAccessibilityEnabledViaRoot(context: Context): Boolean = withContext(Dispatchers.IO) {
+    suspend fun ensureAccessibilityEnabledViaRoot(
+        context: Context,
+        allowRootGrant: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
         if (AgyAccessibilityService.instance != null && isAccessibilityServiceListedEnabled(context)) {
             return@withContext true
         }
@@ -280,15 +292,25 @@ object DevicePermissionHelper {
             val withoutSelf = others.joinToString(":")
             val withSelf = (others + targetEntry).joinToString(":")
 
-            if (!hasWriteSecureSettings(appCtx)) {
+            if (allowRootGrant && !hasWriteSecureSettings(appCtx)) {
                 runSuCommand("pm grant $pkg android.permission.WRITE_SECURE_SETTINGS")
             }
 
             if (alreadyListed && AgyAccessibilityService.instance == null) {
-                writeSecureAccessibility(appCtx, withoutSelf, enabledFlag = if (others.isNotEmpty()) 1 else 0)
+                writeSecureAccessibility(
+                    appCtx,
+                    withoutSelf,
+                    enabledFlag = if (others.isNotEmpty()) 1 else 0,
+                    allowRootFallback = allowRootGrant
+                )
                 delay(150L)
             }
-            return@withLock writeSecureAccessibility(appCtx, withSelf, enabledFlag = 1)
+            return@withLock writeSecureAccessibility(
+                appCtx,
+                withSelf,
+                enabledFlag = 1,
+                allowRootFallback = allowRootGrant
+            )
         }
     }
 
@@ -478,7 +500,8 @@ object DevicePermissionHelper {
     private fun writeSecureAccessibility(
         context: Context,
         servicesValue: String,
-        enabledFlag: Int = 1
+        enabledFlag: Int = 1,
+        allowRootFallback: Boolean = true
     ): Boolean {
         if (hasWriteSecureSettings(context)) {
             val directOk = runCatching {
@@ -496,6 +519,7 @@ object DevicePermissionHelper {
             }.getOrDefault(false)
             if (directOk) return true
         }
+        if (!allowRootFallback) return false
         val escaped = servicesValue.replace("'", "'\\''")
         val (code, _) = runSuCommand(
             "settings put secure enabled_accessibility_services '$escaped' && settings put secure accessibility_enabled $enabledFlag"

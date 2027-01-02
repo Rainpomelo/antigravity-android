@@ -35,6 +35,7 @@ import com.antigravity.mobile.core.AgyAccessibilityService
 import com.antigravity.mobile.core.AppI18n
 import com.antigravity.mobile.core.AppPrefs
 import com.antigravity.mobile.core.DevicePermissionHelper
+import com.antigravity.mobile.core.ExecutionMode
 import com.antigravity.mobile.core.LocalAppLanguage
 import com.antigravity.mobile.core.ThemeMode
 import com.antigravity.mobile.ui.MainScreen
@@ -88,9 +89,17 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (AppPrefs(this).autoKeepAccessibility && AgyAccessibilityService.instance == null) {
+        val appPrefs = AppPrefs(this)
+        if (DevicePermissionHelper.shouldAutoRestoreAccessibility(
+                autoKeepAccessibility = appPrefs.autoKeepAccessibility,
+                mode = appPrefs.executionMode,
+                hasWriteSecureSettings = DevicePermissionHelper.hasWriteSecureSettings(applicationContext),
+                isServiceRunning = AgyAccessibilityService.instance != null
+            )
+        ) {
+            val allowRoot = appPrefs.executionMode == ExecutionMode.ROOT
             lifecycleScope.launch {
-                DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(applicationContext)
+                DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(applicationContext, allowRootGrant = allowRoot)
             }
         }
 
@@ -165,9 +174,17 @@ class MainActivity : ComponentActivity() {
         com.antigravity.mobile.core.AgyEngineService.clearTaskDismissed()
         com.antigravity.mobile.core.AgyEngineService.setMainForeground(this, true)
         viewModel.onAppForegrounded()
-        if (AppPrefs(this).autoKeepAccessibility && AgyAccessibilityService.instance == null) {
+        val appPrefs = AppPrefs(this)
+        if (DevicePermissionHelper.shouldAutoRestoreAccessibility(
+                autoKeepAccessibility = appPrefs.autoKeepAccessibility,
+                mode = appPrefs.executionMode,
+                hasWriteSecureSettings = DevicePermissionHelper.hasWriteSecureSettings(applicationContext),
+                isServiceRunning = AgyAccessibilityService.instance != null
+            )
+        ) {
+            val allowRoot = appPrefs.executionMode == ExecutionMode.ROOT
             lifecycleScope.launch {
-                DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(applicationContext)
+                DevicePermissionHelper.ensureAccessibilityEnabledViaRoot(applicationContext, allowRootGrant = allowRoot)
             }
         }
     }

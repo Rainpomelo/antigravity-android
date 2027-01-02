@@ -278,7 +278,7 @@ class AgyCliManager(private val context: Context) {
             return List(length()) { i -> optString(i) }.filter { it.isNotBlank() }
         }
 
-        val defaultHostname = if (mode == ExecutionMode.ROOT) "Redmi-M098FE-root" else "Redmi-M098FE-app"
+        val defaultHostname = buildDefaultRemoteHostname(mode)
         val hostname = cJson.optJSONObject("userSettings")?.optString("cliRemoteControlHostname")
             ?.takeIf { it.isNotBlank() } ?: defaultHostname
 

@@ -4004,15 +4004,16 @@ private data class EffortStar(
 @Suppress("UNUSED_PARAMETER")
 @Composable
 fun ModelDropdownPopup(
-    expanded: Boolean = true,
-    currentModelName: String,
-    statusDotColor: Color,
+    backdrop: SoftGlassBackdropState,
+    isDark: Boolean,
+    baseBg: Color,
     options: List<ConfigOption>,
     orchestratorPlanner: String = "",
     availableModels: List<ModelOption> = emptyList(),
     onSelectOption: (configId: String, value: String) -> Unit,
     onSelectOrchestratorEffort: ((String) -> Unit)? = null,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val c = agyColors()
     val cfg = LocalConfiguration.current
@@ -4054,48 +4055,73 @@ fun ModelDropdownPopup(
         }
     }
 
-    val padH = 26.dp
-    val padTop = 18.dp
-    val padBottom = 30.dp
-    val padHPx = with(density) { padH.roundToPx() }
-    val offsetYPx = with(density) { (40 + 6 - 18).dp.roundToPx() }
+    val modelListScroll = rememberScrollState()
+    val mTopFade by animateFloatAsState(
+        targetValue = if (modelListScroll.canScrollBackward) 1f else 0f,
+        animationSpec = tween(140),
+        label = "mainModelTopFade"
+    )
+    val mBotFade by animateFloatAsState(
+        targetValue = if (modelListScroll.canScrollForward) 1f else 0f,
+        animationSpec = tween(140),
+        label = "mainModelBotFade"
+    )
 
-    AppleSpringPopup(
-        expanded = expanded,
-        onDismissRequest = onDismiss,
-        alignment = Alignment.TopStart,
-        offset = IntOffset(-padHPx, offsetYPx),
-        transformOrigin = TransformOrigin(0.22f, 0f)
+    HyperSoftGlassSurface(
+        backdrop = backdrop,
+        isDark = isDark,
+        baseBg = baseBg,
+        shape = RoundedCornerShape(18.dp),
+        cornerRadiusDp = 18.dp,
+        blurRadiusDp = 12.dp,
+        bodyVeilBoost = if (isDark) 0.16f else 0.14f,
+        transparentBackdrop = false,
+        lensRefraction = 0.25f,
+        showAmbientShadow = true,
+        contentAlignment = Alignment.TopStart,
+        modifier = modifier.width(menuWidth)
     ) {
-        Box(
-            modifier = Modifier.padding(
-                start = padH,
-                end = padH,
-                top = padTop,
-                bottom = padBottom
-            )
-        ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (c.isDark) c.surfaceElevated else c.bg,
-                shadowElevation = 0.dp,
-                border = BorderStroke(
-                    0.6.dp,
-                    c.border.copy(alpha = if (c.isDark) 0.70f else 0.85f)
-                ),
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
                 modifier = Modifier
-                    .width(menuWidth)
-                    .applePopoverShadow(cornerRadius = 16.dp, isDark = c.isDark)
+                    .fillMaxWidth()
+                    .heightIn(max = maxListHeight)
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        val h = size.height
+                        if (h > 4f) {
+                            val fadePx = 16.dp.toPx().coerceAtMost(h * 0.28f)
+                            if (mTopFade > 0.01f) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        listOf(Color.Black.copy(alpha = 1f - mTopFade), Color.Black),
+                                        startY = 0f,
+                                        endY = fadePx
+                                    ),
+                                    topLeft = Offset.Zero,
+                                    size = androidx.compose.ui.geometry.Size(size.width, fadePx),
+                                    blendMode = BlendMode.DstIn
+                                )
+                            }
+                            if (mBotFade > 0.01f) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        listOf(Color.Black, Color.Black.copy(alpha = 1f - mBotFade)),
+                                        startY = h - fadePx,
+                                        endY = h
+                                    ),
+                                    topLeft = Offset(0f, h - fadePx),
+                                    size = androidx.compose.ui.geometry.Size(size.width, fadePx),
+                                    blendMode = BlendMode.DstIn
+                                )
+                            }
+                        }
+                    }
+                    .verticalScroll(modelListScroll)
+                    .padding(6.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = maxListHeight)
-                            .verticalScroll(rememberScrollState())
-                            .padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
-                    ) {
                         if (modelOpt == null || modelOpt.choices.isEmpty()) {
                             Text(
                                 text = trUi("引擎就绪后可切换模型与推理强度", "Models and reasoning effort available when ready"),
@@ -4141,7 +4167,7 @@ fun ModelDropdownPopup(
                                             }
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(
-                                                c.accentContainer.copy(alpha = if (c.isDark) 0.85f else 0.72f)
+                                                if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.075f)
                                             )
                                     )
                                 }
@@ -4153,16 +4179,12 @@ fun ModelDropdownPopup(
                                     modelOpt.choices.forEachIndexed { idx, ch ->
                                         val selected = ch.value == optimisticModelVal
                                         val textColor by animateColorAsState(
-                                            targetValue = if (selected) c.onAccentContainer else c.textPrimary,
+                                            targetValue = if (selected) c.textPrimary else c.textSecondary,
                                             animationSpec = tween(150),
                                             label = "modelRowText"
                                         )
                                         val descColor by animateColorAsState(
-                                            targetValue = if (selected) {
-                                                c.onAccentContainer.copy(alpha = 0.78f)
-                                            } else {
-                                                c.textMuted
-                                            },
+                                            targetValue = if (selected) c.textSecondary else c.textMuted,
                                             animationSpec = tween(150),
                                             label = "modelRowDesc"
                                         )
@@ -4300,7 +4322,20 @@ fun ModelDropdownPopup(
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(999.dp))
-                                                    .background(if (sel) c.accentContainer else c.surfaceSubtle)
+                                                    .background(
+                                                        if (sel) {
+                                                            if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
+                                                        } else Color.Transparent
+                                                    )
+                                                    .border(
+                                                        0.5.dp,
+                                                        if (sel) {
+                                                            if (isDark) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.12f)
+                                                        } else {
+                                                            if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+                                                        },
+                                                        RoundedCornerShape(999.dp)
+                                                    )
                                                     .appleSpringPress(pressedScale = 0.94f) {
                                                         onSelectOption(opt.id, ch.value)
                                                     }
@@ -4310,7 +4345,7 @@ fun ModelDropdownPopup(
                                                     text = ch.name,
                                                     fontSize = 11.5.sp,
                                                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = if (sel) c.onAccentContainer else c.textPrimary
+                                                    color = if (sel) c.accent else c.textSecondary
                                                 )
                                             }
                                         }
@@ -4321,8 +4356,6 @@ fun ModelDropdownPopup(
                     }
                 }
             }
-        }
-    }
 }
 
 @Composable
@@ -5352,14 +5385,15 @@ fun CliUpdateSheet(
     onInstallAppUpdate: () -> Unit,
     onCheckUpdate: () -> Unit,
     onStartUpdate: (forceReinstall: Boolean) -> Unit,
+    onApplyPendingCliUpdate: () -> Unit = {},
     onResetToBundled: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val c = agyColors()
     val context = LocalContext.current
     val maxHeightDp = (LocalConfiguration.current.screenHeightDp * 0.86f).dp
-    var appExpanded by remember { mutableStateOf(false) }
-    var cliExpanded by remember { mutableStateOf(false) }
+    var appExpanded by remember { mutableStateOf(appUpdate.pendingInstallAfterIdle || appUpdate.isDownloading) }
+    var cliExpanded by remember { mutableStateOf(state.isKernelMissing || state.pendingApplyVersion != null || state.isUpdating) }
 
     AppleBottomSheet(
         onDismiss = onDismiss,
@@ -5436,7 +5470,21 @@ fun CliUpdateSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (appUpdate.hasUpdate && appUpdate.latestVersion != null) {
+                        if (appUpdate.pendingInstallAfterIdle && appUpdate.latestVersion != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accentContainer)
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp)
+                            ) {
+                                Text(
+                                    text = trUi("待安装", "Pending"),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.onAccentContainer
+                                )
+                            }
+                        } else if (appUpdate.hasUpdate && appUpdate.latestVersion != null) {
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
@@ -5604,11 +5652,13 @@ fun CliUpdateSheet(
                                 }
                                 appUpdate.releases.isNotEmpty() -> {
                                     val displayed = if (showAllAppReleases) appUpdate.releases else appUpdate.releases.take(1)
+                                    val appNotesScroll = rememberScrollState()
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(max = 240.dp)
-                                            .verticalScroll(rememberScrollState()),
+                                            .verticalScrollEdgeFade(appNotesScroll, fadeHeight = 18.dp)
+                                            .verticalScroll(appNotesScroll),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         displayed.forEachIndexed { secIdx, rel ->
@@ -5757,7 +5807,11 @@ fun CliUpdateSheet(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = trUi("安装新版本 v${appUpdate.latestVersion}", "Install v${appUpdate.latestVersion}"),
+                                        text = if (appUpdate.pendingInstallAfterIdle) {
+                                            trUi("立即安装 v${appUpdate.latestVersion}", "Install now v${appUpdate.latestVersion}")
+                                        } else {
+                                            trUi("安装新版本 v${appUpdate.latestVersion}", "Install v${appUpdate.latestVersion}")
+                                        },
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = c.onAccent
@@ -5882,7 +5936,7 @@ fun CliUpdateSheet(
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(trUi("内核版本", "CLI kernel version"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                             Text(
-                                text = "v${state.currentVersion}",
+                                text = if (state.currentVersion.isBlank()) trUi("未安装", "Not installed") else "v${state.currentVersion}",
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = c.textMuted
@@ -5893,27 +5947,32 @@ fun CliUpdateSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (state.isKernelMissing) {
+                        if (state.pendingApplyVersion != null) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(if (state.isUpdating) 0.5f else 1f)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(c.accent)
-                                    .clickable(enabled = !state.isUpdating) { onStartUpdate(true) }
-                                    .padding(vertical = 12.dp),
-                                contentAlignment = Alignment.Center
+                                    .background(c.accentContainer)
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp)
                             ) {
-                                AnimatedEllipsisText(
-                                    text = when {
-                                        state.isUpdating -> trUi("正在下载内核...", "Downloading kernel...")
-                                        state.latestVersion != null -> trUi("下载官方内核 v${state.latestVersion}", "Download kernel v${state.latestVersion}")
-                                        else -> trUi("下载官方 CLI 内核", "Download official CLI kernel")
-                                    },
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = c.onAccent,
-                                    animate = state.isUpdating
+                                Text(
+                                    text = trUi("待生效", "Pending"),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.onAccentContainer
+                                )
+                            }
+                        } else if (state.isKernelMissing) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accentContainer)
+                                    .padding(horizontal = 8.dp, vertical = 2.5.dp)
+                            ) {
+                                Text(
+                                    text = if (state.isUpdating) trUi("下载中", "Downloading") else trUi("待安装", "Missing"),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.onAccentContainer
                                 )
                             }
                         } else if (state.hasUpdate && state.latestVersion != null) {
@@ -5976,7 +6035,7 @@ fun CliUpdateSheet(
                         ) {
                             Text(trUi("当前内核", "Current kernel"), fontSize = 13.sp, color = c.textSecondary)
                             Text(
-                                text = "v${state.currentVersion}",
+                                text = if (state.currentVersion.isBlank()) trUi("未安装", "Not installed") else "v${state.currentVersion}",
                                 fontSize = 13.5.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
@@ -6039,6 +6098,7 @@ fun CliUpdateSheet(
                             color = c.textMuted
                         )
 
+                        if (!state.isKernelMissing) {
                         // Built-in CLI Release Notes Section
                         var showAllVersions by remember { mutableStateOf(false) }
                         var showRawEnglish by remember { mutableStateOf(false) }
@@ -6153,11 +6213,13 @@ fun CliUpdateSheet(
                                     } else {
                                         state.changelogSections.take(1)
                                     }
+                                    val cliNotesScroll = rememberScrollState()
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(max = 240.dp)
-                                            .verticalScroll(rememberScrollState()),
+                                            .verticalScrollEdgeFade(cliNotesScroll, fadeHeight = 18.dp)
+                                            .verticalScroll(cliNotesScroll),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         displayedSections.forEachIndexed { secIdx, sec ->
@@ -6248,8 +6310,26 @@ fun CliUpdateSheet(
                                 }
                             }
                         }
+                        }
 
-                        if (state.isKernelMissing) {
+                        if (state.pendingApplyVersion != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent)
+                                    .clickable(onClick = onApplyPendingCliUpdate)
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = trUi("立即更新至 v${state.pendingApplyVersion}", "Update now to v${state.pendingApplyVersion}"),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.onAccent
+                                )
+                            }
+                        } else if (state.isKernelMissing) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()

@@ -122,8 +122,16 @@ class AppPrefs(context: Context) {
             ExecutionMode.valueOf(prefs.getString("execution_mode", ExecutionMode.NORMAL.name)!!)
         }.getOrDefault(ExecutionMode.NORMAL)
         set(value) {
-            prefs.edit().putString("execution_mode", value.name).commit()
+            val editor = prefs.edit().putString("execution_mode", value.name)
+            if (value == ExecutionMode.ROOT) {
+                editor.putBoolean("has_used_root_mode", true)
+            }
+            editor.commit()
         }
+
+    var hasUsedRootMode: Boolean
+        get() = prefs.getBoolean("has_used_root_mode", false) || executionMode == ExecutionMode.ROOT
+        set(value) = prefs.edit().putBoolean("has_used_root_mode", value).apply()
 
     var workspaceCwd: String
         get() = prefs.getString("workspace_cwd", "/sdcard") ?: "/sdcard"
